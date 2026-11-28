@@ -177,6 +177,15 @@ export declare class LiteRepository {
         source: string;
         sourceWorkId: string;
     }>): Promise<number>;
+    /**
+     * Accelerates P0 monitoring watches for works observed in a source's Fast Path
+     * updated-works feed without duplicating existing `lite:catalog:` or
+     * `lite:p0-monitor:` rows and respecting a per-work `minRecheckMs` floor.
+     */
+    wakeP0MonitorsForSourceWorks(source: string, pairs: Array<{
+        workId: string;
+        sourceWorkId: string;
+    }>, minRecheckMs?: number): Promise<number>;
     refillP0MonitorCoverage(limit?: number): Promise<P0MonitorCoverageRefill>;
     /**
      * Admit at most two low-priority source-backed metadata reads at a time.

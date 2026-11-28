@@ -362,6 +362,83 @@ export class LiteRepository {
     return result.rowCount || 0;
   }
 
+  /**
+   * Accelerates P0 monitoring watches for works observed in a source's Fast Path
+   * updated-works feed without duplicating existing `lite:catalog:` or
+   * `lite:p0-monitor:` rows and respecting a per-work `minRecheckMs` floor.
+   */
+  async wakeP0MonitorsForSourceWorks(
+    source: string,
+    pairs: Array<{ workId: string; sourceWorkId: string }>,
+    minRecheckMs = 5 * 60_000,
+  ): Promise<number> {
+    const cleanSource = String(source || '').trim();
+    if (!cleanSource || !pairs.length) return 0;
+    const deduped = new Map<string, string>();
+    for (const pair of pairs) {
+      const swId = String(pair.sourceWorkId || '').trim();
+      const wId = String(pair.workId || '').trim();
+      if (!swId || !wId || deduped.has(swId)) continue;
+      if (cleanSource === 'nexus' && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(swId)) continue;
+      deduped.set(swId, wId);
+      if (deduped.size >= 100) break;
+    }
+    if (!deduped.size) return 0;
+    const swIds = [...deduped.keys()];
+    const workIds = swIds.map((k) => deduped.get(k)!);
+    const metaDb = this.sourceMetadataDb || this.db;
+    const cutoffIso = new Date(Date.now() - Math.max(60_000, minRecheckMs)).toISOString();
+    const res = await metaDb.query<{ woken: number }>(
+      `WITH input AS (
+         SELECT v.source_work_id, v.work_id::uuid AS work_id
+         FROM unnest($2::text[], $3::text[]) AS v(source_work_id, work_id)
+       ), existing AS (
+         UPDATE importer_lite_tasks t
+         SET state = 'READY',
+             priority = 0,
+             monitoring = true,
+             next_run_at = now(),
+             reason = NULL,
+             payload = t.payload || '{"fastPathWake":true}'::jsonb,
+             updated_at = now()
+         FROM input i
+         WHERE t.task_type = 'CATALOG'
+           AND t.idempotency_key IN ('lite:catalog:' || $1 || ':' || i.source_work_id,
+                                     'lite:p0-monitor:' || $1 || ':' || i.source_work_id)
+           AND t.state IN ('READY', 'RETRY_WAIT', 'DONE')
+           AND NOT (t.state = 'BLOCKED' AND COALESCE(t.reason, '') IN ('CATALOG_INPUT_INVALID', 'SOURCE_DISABLED'))
+           AND (
+             (t.checkpoint->>'lastCheckedAt') IS NULL
+             OR (t.checkpoint->>'lastCheckedAt') < $4
+           )
+         RETURNING t.work_id
+       ), missing AS (
+         SELECT i.source_work_id, i.work_id
+         FROM input i
+         JOIN works w ON w.id = i.work_id AND COALESCE(w.status, 'ONGOING') <> 'CANCELLED'
+         WHERE NOT EXISTS (
+           SELECT 1 FROM importer_lite_tasks t
+           WHERE t.idempotency_key IN ('lite:catalog:' || $1 || ':' || i.source_work_id,
+                                       'lite:p0-monitor:' || $1 || ':' || i.source_work_id)
+         )
+       ), inserted AS (
+         INSERT INTO importer_lite_tasks
+           (task_type, work_id, work_key, priority, base_priority, idempotency_key, state, next_run_at, max_attempts, payload, checkpoint, monitoring)
+         SELECT 'CATALOG', m.work_id, 'work:' || m.work_id::text, 0, 3,
+                'lite:p0-monitor:' || $1 || ':' || m.source_work_id,
+                'READY', now(), 32,
+                jsonb_build_object('source', $1::text, 'sourceWorkId', m.source_work_id, 'p0MonitorCoverage', true, 'fastPathWake', true),
+                jsonb_build_object('workId', m.work_id::text, 'enrolledBy', 'p0-fast-path'), true
+         FROM missing m
+         ON CONFLICT (idempotency_key) DO NOTHING
+         RETURNING work_id
+       )
+       SELECT ((SELECT count(*) FROM existing) + (SELECT count(*) FROM inserted))::int AS woken`,
+      [cleanSource, swIds, workIds, cutoffIso],
+    );
+    return Number(res.rows[0]?.woken || 0);
+  }
+
   async refillP0MonitorCoverage(limit = 16): Promise<P0MonitorCoverageRefill> {
     const maximum = Math.max(1, Math.min(256, Math.floor(limit)));
     const client = await this.sourceMetadataDb.connect();
@@ -2847,7 +2924,7 @@ export class LiteRepository {
 
   /** A small, fenced batch amortizes the source cursor and SQL round trip. */
   async claimMonitorBatch(workerId: string, leaseSeconds: number, limit: number, preferOldest = false, busySources: string[] = []): Promise<LiteTask[]> {
-    const maximum = Math.max(1, Math.min(8, Math.floor(limit) || 1));
+    const maximum = Math.max(1, Math.min(12, Math.floor(limit) || 1));
     const metaDb = this.sourceMetadataDb || this.db;
     if (!this.p0MonitorCursorEnsured) {
       await metaDb.query(
@@ -4465,9 +4542,8 @@ export class LiteRepository {
            updated_at=now()
          FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [limit],
       );
-      // A monitor claim turn consumes at most eight rows. Reopen at most eight due
-      // monitors per reconciler turn to keep queries sub-second.
-      const dueMonitorLimit = Math.min(limit, 8);
+      // Reopen due monitors in bounded sub-second batches so P0 stale backlog drains quickly.
+      const dueMonitorLimit = Math.min(Math.max(limit, 64), 64);
       const dueMonitors = await client.query<Row>(
         `/*+ IndexScan(t importer_lite_tasks_generic_retry_due_idx) */ WITH blocked_sources AS MATERIALIZED (
            SELECT s.id
@@ -4489,7 +4565,7 @@ export class LiteRepository {
              AND t.task_type='CATALOG'
              AND t.next_run_at<=now()
              AND COALESCE(t.reason,'')<>'SOURCE_RATE_LIMITED'
-           ORDER BY t.next_run_at LIMIT 64
+           ORDER BY t.next_run_at LIMIT 256
          ), picked AS (
            SELECT t.id
            FROM raw_due t
