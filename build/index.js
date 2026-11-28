@@ -29,6 +29,8 @@ import { diagnostics } from './core/diagnostics.js';
 import { telemetryCollector } from './core/telemetry-collector.js';
 import { ImporterLiteRuntime } from './lite/runtime.js';
 import { reconcileAuditedSources } from './core/source-audit-bootstrap.js';
+import { MediocreToonsAdapter } from './sources/mediocretoons/mediocretoons-adapter.js';
+import { runMediocreStartupDiagnostic } from './sources/mediocretoons/mediocretoons-diagnostic.js';
 async function main() {
     // This is intentionally a release-observability marker, not a scheduling
     // knob.  It lets the durable Lite heartbeat distinguish a rebuilt rollout
@@ -119,7 +121,14 @@ async function main() {
     // Keep the narrow, audited source set coherent with the durable source
     // policy. This is idempotent and never resets a future source cooldown.
     if (config.IMPORTER_DB_MODE === 'direct') {
-        await reconcileAuditedSources(supabase.getPool());
+        const directPool = supabase.getPool();
+        await reconcileAuditedSources(directPool);
+        const mediocreAdapter = registry.get('mediocretoons');
+        if (mediocreAdapter instanceof MediocreToonsAdapter) {
+            void runMediocreStartupDiagnostic(directPool, mediocreAdapter).catch((err) => {
+                rootLogger.warn('Mediocre startup diagnostic deferred', { error: err?.message || 'diagnostic_failed' });
+            });
+        }
     }
     // 5. Lite is the default in the approved cutover artifact. Both runtimes
     // share a durable leadership lease, so a rolling deploy cannot publish from

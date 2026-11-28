@@ -23,6 +23,7 @@ import { CoverVisionQueue } from '../core/cover-vision-queue.js';
 import { PageByteBudget, LITE_PAGE_BUFFER_BUDGET_BYTES } from './page-byte-budget.js';
 import { detectContainerRamMiB, LiteMemoryPressureGuard } from './memory-pressure.js';
 import { SourcePerformanceTracker } from './source-performance.js';
+import { isMediocrePreferredEnv, resolveMediocrePreferred } from '../sources/mediocretoons/mediocretoons-diagnostic.js';
 import { ALIAS_ONLY_SOURCE_IDS, AliasOnlyEnrichmentService, AliasOnlyRepository, } from '../alias-sources/index.js';
 import { P0CycleCoordinator, SourceCatalogMatcher, SqlP0CyclePersistence, SettingsP0CyclePersistence, ResilientP0CyclePersistence, } from './p0-cycle-coordinator.js';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -50,7 +51,14 @@ function hasQueryTokenOverlap(candidateTitle, candidateSlug, query) {
     const words = query.toLowerCase().split(/[\s:,\-_./+]+/).filter((w) => w.length >= 3 && !QUERY_TOKEN_STOP_WORDS.has(w));
     return words.some((w) => normCand.includes(w));
 }
-const rankForSource = (source) => source === 'mangaflix' ? 10 : source === 'manhastro' ? 20 : 100;
+export const resolveRankForSource = (source, mediocrePreferred = isMediocrePreferredEnv()) => (mediocrePreferred && source === 'mediocretoons')
+    ? 5
+    : source === 'mangaflix'
+        ? 10
+        : source === 'manhastro'
+            ? 20
+            : 100;
+const rankForSource = (source) => resolveRankForSource(source);
 // Deliberately shared with the legacy runtime.  This fences a rolling
 // cutover: Lite must stand by while v1 owns the producer lease (and vice
 // versa), rather than merely avoiding duplicate Lite claims.
@@ -317,6 +325,8 @@ export class ImporterLiteRuntime {
     lastMetadataReplayV4ExclusiveRefreshAt = 0;
     metadataTurboMode = { enabled: false };
     lastMetadataTurboModeRefreshAt = 0;
+    mediocrePreferred = isMediocrePreferredEnv();
+    lastMediocrePreferredRefreshAt = 0;
     metadataReplayV4WorkTails = new Map();
     sourcePoliciesCache = null;
     // The historical producer is intentionally low-rate. Persist its last
@@ -1692,9 +1702,19 @@ export class ImporterLiteRuntime {
             this.recoveryTurnGate.release();
         }
     }
+    async refreshMediocrePreferredMode() {
+        const now = Date.now();
+        if (now - this.lastMediocrePreferredRefreshAt < 60_000)
+            return;
+        this.lastMediocrePreferredRefreshAt = now;
+        const enabled = await resolveMediocrePreferred(this.pool);
+        this.mediocrePreferred = enabled;
+        this.executor.setMediocrePreferred(enabled);
+    }
     async runRecoveryTurnSingleFlight() {
         await this.refreshMetadataReplayV4ExclusiveMode();
         await this.refreshMetadataTurboMode();
+        await this.refreshMediocrePreferredMode();
         // P0 discovery is not P2 metadata work.  Even an operator-selected
         // metadata campaign must not silently freeze the enrolment of existing
         // ongoing works; this tiny producer still yields under real pool pressure
@@ -4724,7 +4744,7 @@ export class ImporterLiteRuntime {
                     : sourceChapterIds.size === 1);
                 const chapterPriority = ((p0Monitoring && !historicalRepair && isNewestManifestRelease && !workHasPendingBacklog) || isNewWorkOpeningRelease) ? 'P0' : 'P1';
                 sourceRows.push({ workId: resolved.workId, chapterKey, source, sourceWorkId, sourceChapterId: chapter.sourceChapterId,
-                    language, edition, orderKey, sourceRank: rankForSource(source) });
+                    language, edition, orderKey, sourceRank: resolveRankForSource(source, this.mediocrePreferred) });
                 const legacyChapterId = legacyPublished.get(String(chapter.sourceChapterId))
                     || legacyPublishedWholeNumbers.get(chapterKey);
                 if (legacyChapterId) {

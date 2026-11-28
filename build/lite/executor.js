@@ -428,6 +428,13 @@ export class LiteExecutor {
         this.slowBackgroundGate = new AsyncSemaphore(Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.25)), 'lite_slow_source_background_pool');
     }
     onTierChanged;
+    mediocrePreferred = String(process.env.MEDIOCRE_PREFERRED || '').trim().toLowerCase() === 'true';
+    setMediocrePreferred(enabled) {
+        this.mediocrePreferred = Boolean(enabled);
+    }
+    isMediocrePreferred() {
+        return this.mediocrePreferred;
+    }
     setPerformanceTracker(tracker, onTierChanged) {
         this.performanceTracker = tracker;
         this.onTierChanged = onTierChanged;
@@ -1164,7 +1171,13 @@ export class LiteExecutor {
             : new Map();
         const hasPersistedUpload = [...uploadReceipts.values()].some((receipt) => receipt.state === 'PERSISTED');
         const routeSet = routeSnapshot.routes;
-        const speedRank = this.performanceTracker ? (s) => this.performanceTracker.getSpeedRank(s) : undefined;
+        const speedRank = (s) => {
+            const trackerRank = this.performanceTracker ? this.performanceTracker.getSpeedRank(s) : 0;
+            if (this.mediocrePreferred && s === 'mediocretoons' && (!this.performanceTracker || this.performanceTracker.getTier(s) !== 'SLOW')) {
+                return -1;
+            }
+            return trackerRank;
+        };
         const selection = selectableChapterSources(routeSet, { language: String(task.payload.language || 'und'), edition: String(task.payload.edition || 'default') }, new Date(), speedRank);
         if (!selection.routes.length) {
             const until = routeSet.map((route) => route.cooldownUntil?.getTime() || 0).filter(Boolean).sort()[0];

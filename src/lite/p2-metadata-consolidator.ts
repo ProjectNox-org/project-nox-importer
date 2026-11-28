@@ -36,6 +36,7 @@ export const P2_MAX_SYNTHETIC_BYPASS_SOURCES = new Set<string>(ALIAS_ONLY_SOURCE
  */
 export const BRAZILIAN_TRUSTED_SOURCES = new Set<string>([
   'nexus',
+  'mediocretoons',
   'manhastro',
   'mangaflix',
   'pizzariascan',
