@@ -26,6 +26,12 @@ declare const ConfigSchema: z.ZodObject<{
     TELEGRAM_MEDIA_CONCURRENCY: z.ZodDefault<z.ZodNumber>;
     DOWNLOAD_INFLIGHT_CONCURRENCY: z.ZodDefault<z.ZodNumber>;
     BUFFERED_PAGE_CONCURRENCY: z.ZodDefault<z.ZodNumber>;
+    MEMORY_NORMAL_RSS_MIB: z.ZodOptional<z.ZodNumber>;
+    MEMORY_CRITICAL_RSS_MIB: z.ZodOptional<z.ZodNumber>;
+    MEMORY_WEBP_BYPASS_RSS_MIB: z.ZodOptional<z.ZodNumber>;
+    MEMORY_COVER_VISION_MAX_RSS_MIB: z.ZodOptional<z.ZodNumber>;
+    MEMORY_PAGE_BYTE_BUDGET_MIB: z.ZodOptional<z.ZodNumber>;
+    MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB: z.ZodOptional<z.ZodNumber>;
     SOURCE_OPERATION_TIMEOUT_MS: z.ZodDefault<z.ZodNumber>;
     LOG_LEVEL: z.ZodDefault<z.ZodEnum<["debug", "info", "warn", "error"]>>;
     IMPORTER_DB_MODE: z.ZodDefault<z.ZodEnum<["direct", "gateway"]>>;
@@ -82,6 +88,12 @@ declare const ConfigSchema: z.ZodObject<{
     TELEGRAM_BOT_TOKEN?: string | undefined;
     TELEGRAM_CHAT_ID?: string | undefined;
     IMPORTER_USER_ID?: string | undefined;
+    MEMORY_NORMAL_RSS_MIB?: number | undefined;
+    MEMORY_CRITICAL_RSS_MIB?: number | undefined;
+    MEMORY_WEBP_BYPASS_RSS_MIB?: number | undefined;
+    MEMORY_COVER_VISION_MAX_RSS_MIB?: number | undefined;
+    MEMORY_PAGE_BYTE_BUDGET_MIB?: number | undefined;
+    MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB?: number | undefined;
     DB_MTLS_CA_CERT?: string | undefined;
     DB_MTLS_CLIENT_CERT?: string | undefined;
     DB_MTLS_CLIENT_KEY?: string | undefined;
@@ -113,6 +125,12 @@ declare const ConfigSchema: z.ZodObject<{
     TELEGRAM_MEDIA_CONCURRENCY?: number | undefined;
     DOWNLOAD_INFLIGHT_CONCURRENCY?: number | undefined;
     BUFFERED_PAGE_CONCURRENCY?: number | undefined;
+    MEMORY_NORMAL_RSS_MIB?: number | undefined;
+    MEMORY_CRITICAL_RSS_MIB?: number | undefined;
+    MEMORY_WEBP_BYPASS_RSS_MIB?: number | undefined;
+    MEMORY_COVER_VISION_MAX_RSS_MIB?: number | undefined;
+    MEMORY_PAGE_BYTE_BUDGET_MIB?: number | undefined;
+    MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB?: number | undefined;
     SOURCE_OPERATION_TIMEOUT_MS?: number | undefined;
     LOG_LEVEL?: "debug" | "info" | "warn" | "error" | undefined;
     IMPORTER_DB_MODE?: "direct" | "gateway" | undefined;

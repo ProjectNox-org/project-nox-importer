@@ -81,4 +81,31 @@ describe('V3 throughput optimization guarantees', () => {
     expect(buffers.capacity).toBe(1);
     expect(bytes.capacityBytes).toBe(20 * MIB);
   });
+
+  it('scales Platinum (~1600 MiB) memory thresholds proportionally, honors overrides, and steps admission dynamically', async () => {
+    const { AsyncSemaphore } = await import('../src/core/concurrency.js');
+    const { PageByteBudget } = await import('../src/lite/page-byte-budget.js');
+    const { LiteMemoryPressureGuard } = await import('../src/lite/memory-pressure.js');
+
+    const MIB = 1024 * 1024;
+    const buffers = new AsyncSemaphore(64, 'test-plat-buffers');
+    const bytes = new PageByteBudget(128 * MIB);
+    const platGuard = new LiteMemoryPressureGuard(buffers, bytes, 64, 128 * MIB, 1600);
+
+    const n = platGuard.sample({ rss: 950 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 30 * MIB, arrayBuffers: 20 * MIB });
+    expect(n.state).toBe('NORMAL');
+    expect(n.containerRamMiB).toBe(1600);
+    expect(n.normalRssMiB).toBe(1152);
+    expect(n.criticalRssMiB).toBe(1344);
+
+    const r = platGuard.sample({ rss: 1200 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 40 * MIB, arrayBuffers: 25 * MIB });
+    expect(r.state).toBe('REDUCED');
+    expect(buffers.capacity).toBe(48);
+    expect(bytes.capacityBytes).toBe(96 * MIB);
+
+    const c = platGuard.sample({ rss: 1360 * MIB, heapUsed: 220 * MIB, heapTotal: 300 * MIB, external: 50 * MIB, arrayBuffers: 30 * MIB });
+    expect(c.state).toBe('CRITICAL');
+    expect(buffers.capacity).toBe(1);
+    expect(bytes.capacityBytes).toBe(20 * MIB);
+  });
 });

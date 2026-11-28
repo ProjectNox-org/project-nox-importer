@@ -241,6 +241,16 @@ describe('Gate G3 — Adaptive WebP Optimizer, ProcessMedia & Site Protection', 
     expect(opt.skippedReason).toBe('RSS_PRESSURE_BYPASS');
     expect(opt.encodeMs).toBe(0);
     expect(opt.mime).toBe('image/png');
-    vi.restoreAllMocks();
+
+    // Platinum override: raising MEMORY_WEBP_BYPASS_RSS_MIB allows encoding at 470 MiB, skipping at >= bypass
+    process.env.MEMORY_WEBP_BYPASS_RSS_MIB = '1200';
+    try {
+      const optPlatinum = await optimizePageToWebp(heavyPng, { pageCount: 20 });
+      expect(optPlatinum.reencoded).toBe(true);
+      expect(optPlatinum.mime).toBe('image/webp');
+    } finally {
+      delete process.env.MEMORY_WEBP_BYPASS_RSS_MIB;
+      vi.restoreAllMocks();
+    }
   });
 });

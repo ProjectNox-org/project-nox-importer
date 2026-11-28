@@ -109,7 +109,7 @@ export class DirectTelegramStorageProvider implements StorageProvider {
   // Bounded queue backpressure
   // Runtime-wide, never a per-chapter multiplier. The Lite executor also has
   // its own bounded page workers; this is the final shared Telegram fence.
-  private maxGlobalConcurrent = Math.max(1, Math.min(32, Number(process.env.TELEGRAM_MEDIA_CONCURRENCY || 24)));
+  private maxGlobalConcurrent = Math.max(1, Math.min(40, Number(process.env.TELEGRAM_MEDIA_CONCURRENCY || 24)));
   private currentGlobalActive = 0;
   private waitingQueue: Array<{ resolve: () => void; reject: (reason?: unknown) => void }> = [];
 

@@ -55,9 +55,9 @@ const ConfigSchema = z.object({
   BATCH_PAGE_DOWNLOAD_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(4),
   WEBP_MAX_CONCURRENT: z.coerce.number().int().min(1).max(4).default(3),
   WEBP_MAX_CONCURRENT_HEAVY: z.coerce.number().int().min(1).max(2).default(1),
-  // V3 PostgreSQL OVH pool headroom: up to 4 connections default (max 6) eliminates poolMax=1
+  // V3 PostgreSQL OVH pool headroom: up to 4 connections default (max 12 on Platinum) eliminates poolMax=1
   // serialization bottleneck while protecting public Reader/Lançamentos queries.
-  DIRECT_DB_POOL_MAX: z.coerce.number().int().min(1).max(8).default(4),
+  DIRECT_DB_POOL_MAX: z.coerce.number().int().min(1).max(12).default(4),
   METADATA_DB_POOL_MAX: z.coerce.number().int().min(1).max(1).default(1),
   // At the measured 52.75 MiB median chapter size, the former 4 MiB/s global
   // ceiling could never reach the 8/min acceptance floor (4.55/min before
@@ -65,9 +65,16 @@ const ConfigSchema = z.object({
   // ramp; bot, shard, request and global-media limits still apply.
   UPLOAD_RATE_LIMIT_BYTES_PER_SEC: z.coerce.number().int().default(8 * 1024 * 1024),
   // Bounded media concurrency to protect DB connection manager and CPU.
-  TELEGRAM_MEDIA_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(6),
-  DOWNLOAD_INFLIGHT_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(12),
-  BUFFERED_PAGE_CONCURRENCY: z.coerce.number().int().min(1).max(96).default(24),
+  TELEGRAM_MEDIA_CONCURRENCY: z.coerce.number().int().min(1).max(40).default(6),
+  DOWNLOAD_INFLIGHT_CONCURRENCY: z.coerce.number().int().min(1).max(96).default(12),
+  BUFFERED_PAGE_CONCURRENCY: z.coerce.number().int().min(1).max(128).default(24),
+  // Optional dynamic memory envelope overrides (calibrated for Gold 624 MiB vs Platinum 1600+ MiB).
+  MEMORY_NORMAL_RSS_MIB: z.coerce.number().int().min(360).max(4096).optional(),
+  MEMORY_CRITICAL_RSS_MIB: z.coerce.number().int().min(400).max(4096).optional(),
+  MEMORY_WEBP_BYPASS_RSS_MIB: z.coerce.number().int().min(380).max(4096).optional(),
+  MEMORY_COVER_VISION_MAX_RSS_MIB: z.coerce.number().int().min(360).max(4096).optional(),
+  MEMORY_PAGE_BYTE_BUDGET_MIB: z.coerce.number().int().min(32).max(256).optional(),
+  MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB: z.coerce.number().int().min(24).max(160).optional(),
   // Upstream adapter calls are network work, not a reason to monopolize a
   // chapter slot. The timeout is deliberately independent from the durable
   // task lease and results in capped retry/cooldown handling.
