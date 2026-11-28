@@ -10,6 +10,16 @@
 import { performance } from 'node:perf_hooks';
 import sharp from 'sharp';
 import { inspectImage } from './media.js';
+import { detectContainerRamMiB } from '../lite/memory-pressure.js';
+function resolveRssBypassBytes() {
+    const explicit = Number(process.env.MEMORY_WEBP_BYPASS_RSS_MIB || '');
+    if (Number.isFinite(explicit) && explicit >= 380) {
+        return Math.floor(explicit) * 1024 * 1024;
+    }
+    const containerMiB = detectContainerRamMiB();
+    const mib = containerMiB >= 900 ? Math.round(containerMiB * 0.76) : 460;
+    return mib * 1024 * 1024;
+}
 sharp.cache(false);
 sharp.concurrency(1);
 // Bounds simultaneous native libvips decodes/encodes so worker RSS stays inside 624 MiB.
@@ -234,8 +244,8 @@ export async function optimizePageToWebp(inputBytes, options = {}) {
             skippedReason: 'OVERSIZED_DIMENSIONS_PRESERVED',
         };
     }
-    // Under high RSS on a 624 MiB container, skip native libvips allocations for already-valid images <= 8 MB
-    if (process.memoryUsage().rss >= 460 * 1024 * 1024 && bytesIn <= 8_000_000) {
+    // Under high RSS for the container envelope, skip native libvips allocations for already-valid images <= 8 MB
+    if (process.memoryUsage().rss >= resolveRssBypassBytes() && bytesIn <= 8_000_000) {
         return {
             bytes: inputBytes,
             info: preInfo,

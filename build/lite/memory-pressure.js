@@ -3,17 +3,18 @@ import { LITE_PAGE_BUFFER_BUDGET_BYTES } from './page-byte-budget.js';
 const MIB = 1024 * 1024;
 const BASELINE_CONTAINER_RAM_MIB = 512;
 export function detectContainerRamMiB() {
-    const explicit = Number(process.env.DISCLOUD_RAM_MB || '');
-    if (Number.isFinite(explicit) && explicit >= BASELINE_CONTAINER_RAM_MIB) {
-        return Math.min(4096, Math.floor(explicit));
-    }
-    if (process.env.NODE_ENV === 'production') {
+    const explicitRaw = Number(process.env.DISCLOUD_RAM_MB || '');
+    const explicit = Number.isFinite(explicitRaw) && explicitRaw >= BASELINE_CONTAINER_RAM_MIB
+        ? Math.min(8192, Math.floor(explicitRaw))
+        : null;
+    if (process.env.NODE_ENV !== 'test') {
         for (const cgroupPath of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
             try {
                 const raw = readFileSync(cgroupPath, 'utf8').trim();
                 const bytes = Number(raw);
-                if (Number.isFinite(bytes) && bytes >= BASELINE_CONTAINER_RAM_MIB * MIB && bytes <= 4096 * MIB) {
-                    return Math.floor(bytes / MIB);
+                if (Number.isFinite(bytes) && bytes >= BASELINE_CONTAINER_RAM_MIB * MIB && bytes <= 8192 * MIB) {
+                    const cgroupMiB = Math.floor(bytes / MIB);
+                    return explicit !== null ? Math.max(explicit, cgroupMiB) : cgroupMiB;
                 }
             }
             catch {
@@ -21,6 +22,8 @@ export function detectContainerRamMiB() {
             }
         }
     }
+    if (explicit !== null)
+        return explicit;
     return BASELINE_CONTAINER_RAM_MIB;
 }
 // A 512 MiB container exists to absorb a bounded media wave.  Production has
@@ -80,19 +83,44 @@ export class LiteMemoryPressureGuard {
     idleGcRssMiB;
     reducedPageBufferCap;
     reducedPageByteCap;
-    constructor(pageBuffers, pageBytes, normalPageBufferCapacity, normalPageByteCapacity = LITE_PAGE_BUFFER_BUDGET_BYTES, containerRamMiB = BASELINE_CONTAINER_RAM_MIB) {
+    containerRamMiB;
+    constructor(pageBuffers, pageBytes, normalPageBufferCapacity, normalPageByteCapacity = LITE_PAGE_BUFFER_BUDGET_BYTES, containerRamMiB = BASELINE_CONTAINER_RAM_MIB, overrides) {
         this.pageBuffers = pageBuffers;
         this.pageBytes = pageBytes;
-        const extraMiB = Math.max(0, Math.min(1024, Math.floor(containerRamMiB) - BASELINE_CONTAINER_RAM_MIB));
-        const is600Plus = containerRamMiB >= 600;
-        this.normalRssMiB = is600Plus ? 450 : NORMAL_RSS_MIB;
-        this.reducedRecoveryRssMiB = is600Plus ? 425 : REDUCED_RECOVERY_RSS_MIB;
-        this.criticalRssMiB = is600Plus ? 505 : CRITICAL_RSS_MIB;
-        this.criticalRecoveryRssMiB = is600Plus ? 475 : CRITICAL_RECOVERY_RSS_MIB;
-        this.retainedRssMetadataMaxMiB = is600Plus ? 525 : RETAINED_RSS_METADATA_MAX_MIB;
-        this.idleGcRssMiB = 330 + Math.round(extraMiB * 0.75);
-        this.reducedPageBufferCap = is600Plus ? 48 : 40;
-        this.reducedPageByteCap = (is600Plus ? 64 : 48) * MIB;
+        this.containerRamMiB = Math.max(BASELINE_CONTAINER_RAM_MIB, Math.floor(containerRamMiB));
+        const extraMiB = Math.max(0, Math.min(1024, this.containerRamMiB - BASELINE_CONTAINER_RAM_MIB));
+        const isPlatinum = this.containerRamMiB >= 900;
+        const is600Plus = this.containerRamMiB >= 600;
+        const defaultNormal = isPlatinum
+            ? Math.round(this.containerRamMiB * 0.72)
+            : (is600Plus ? 450 : NORMAL_RSS_MIB);
+        const defaultCritical = isPlatinum
+            ? Math.round(this.containerRamMiB * 0.84)
+            : (is600Plus ? 505 : CRITICAL_RSS_MIB);
+        this.normalRssMiB = overrides?.normalRssMiB
+            ? Math.max(360, Math.min(this.containerRamMiB - 40, Math.floor(overrides.normalRssMiB)))
+            : defaultNormal;
+        this.criticalRssMiB = overrides?.criticalRssMiB
+            ? Math.max(this.normalRssMiB + 20, Math.min(this.containerRamMiB - 14, Math.floor(overrides.criticalRssMiB)))
+            : defaultCritical;
+        this.reducedRecoveryRssMiB = overrides?.normalRssMiB
+            ? this.normalRssMiB - 20
+            : (isPlatinum ? this.normalRssMiB - 60 : (is600Plus ? 425 : REDUCED_RECOVERY_RSS_MIB));
+        this.criticalRecoveryRssMiB = overrides?.criticalRssMiB
+            ? this.criticalRssMiB - 20
+            : (isPlatinum ? this.criticalRssMiB - 60 : (is600Plus ? 475 : CRITICAL_RECOVERY_RSS_MIB));
+        this.retainedRssMetadataMaxMiB = overrides?.criticalRssMiB
+            ? Math.min(this.containerRamMiB - 8, this.criticalRssMiB + 15)
+            : (isPlatinum ? Math.round(this.containerRamMiB * 0.88) : (is600Plus ? 525 : RETAINED_RSS_METADATA_MAX_MIB));
+        this.idleGcRssMiB = isPlatinum
+            ? Math.round(this.containerRamMiB * 0.55)
+            : (330 + Math.round(extraMiB * 0.75));
+        this.reducedPageBufferCap = overrides?.reducedPageBufferCap
+            ? Math.max(4, Math.floor(overrides.reducedPageBufferCap))
+            : (is600Plus ? 48 : 40);
+        this.reducedPageByteCap = overrides?.reducedPageByteCapMiB
+            ? Math.max(24, Math.floor(overrides.reducedPageByteCapMiB)) * MIB
+            : (isPlatinum ? 96 : (is600Plus ? 64 : 48)) * MIB;
         this.normalPageBufferCapacity = normalPageBufferCapacity;
         this.normalPageByteCapacity = normalPageByteCapacity;
         this.snapshotValue = this.buildSnapshot(process.memoryUsage());
@@ -204,8 +232,10 @@ export class LiteMemoryPressureGuard {
             }
             if (this.normalPageByteCapacity <= this.reducedPageByteCap) {
                 return {
-                    pageBufferCapacity: Math.max(4, Math.floor(this.normalPageBufferCapacity / 2)),
-                    pageByteCapacity: Math.min(this.normalPageByteCapacity, 36 * MIB),
+                    pageBufferCapacity: Math.max(this.containerRamMiB >= 900 ? 8 : 4, Math.floor(this.normalPageBufferCapacity / 2)),
+                    pageByteCapacity: this.containerRamMiB >= 900
+                        ? Math.round(this.normalPageByteCapacity * 0.6)
+                        : Math.min(this.normalPageByteCapacity, 36 * MIB),
                 };
             }
             return {
@@ -285,6 +315,9 @@ export class LiteMemoryPressureGuard {
             // turn a short media burst into a permanent metadata freeze.
             retainedRssMetadataResume: this.retainedRssMetadataResume,
             pauseLowPriorityMetadata: this.state === 'CRITICAL' && !this.retainedRssMetadataResume,
+            containerRamMiB: this.containerRamMiB,
+            normalRssMiB: this.normalRssMiB,
+            criticalRssMiB: this.criticalRssMiB,
         };
     }
 }

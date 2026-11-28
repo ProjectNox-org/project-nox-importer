@@ -16,6 +16,15 @@ export type LiteMemoryPressureSnapshot = {
     /** A high but stable native-RSS plateau may admit one metadata seat only. */
     retainedRssMetadataResume: boolean;
     pauseLowPriorityMetadata: boolean;
+    containerRamMiB?: number;
+    normalRssMiB?: number;
+    criticalRssMiB?: number;
+};
+export type LiteMemoryGuardOverrides = {
+    normalRssMiB?: number;
+    criticalRssMiB?: number;
+    reducedPageByteCapMiB?: number;
+    reducedPageBufferCap?: number;
 };
 export type LiteNormalMediaProfile = {
     pageBufferCapacity: number;
@@ -47,7 +56,8 @@ export declare class LiteMemoryPressureGuard {
     private readonly idleGcRssMiB;
     private readonly reducedPageBufferCap;
     private readonly reducedPageByteCap;
-    constructor(pageBuffers: AsyncSemaphore, pageBytes: PageByteBudget, normalPageBufferCapacity: number, normalPageByteCapacity?: number, containerRamMiB?: number);
+    private readonly containerRamMiB;
+    constructor(pageBuffers: AsyncSemaphore, pageBytes: PageByteBudget, normalPageBufferCapacity: number, normalPageByteCapacity?: number, containerRamMiB?: number, overrides?: LiteMemoryGuardOverrides);
     /**
      * The durable chapter-admission cap bounds how many page waves can exist at
      * once. Keep the normal media profile no wider than that cap needs, while

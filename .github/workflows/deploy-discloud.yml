@@ -114,6 +114,18 @@ jobs:
           BATCH_PAGE_DOWNLOAD_CONCURRENCY=${V3_BATCH_PAGE_DOWNLOAD_CONCURRENCY}
           BUFFERED_PAGE_CONCURRENCY=${V3_BUFFERED_PAGE_CONCURRENCY}
           EOF
+          for pair in \
+            "MEMORY_NORMAL_RSS_MIB=${{ vars.V3_MEMORY_NORMAL_RSS_MIB || '' }}" \
+            "MEMORY_CRITICAL_RSS_MIB=${{ vars.V3_MEMORY_CRITICAL_RSS_MIB || '' }}" \
+            "MEMORY_WEBP_BYPASS_RSS_MIB=${{ vars.V3_MEMORY_WEBP_BYPASS_RSS_MIB || '' }}" \
+            "MEMORY_COVER_VISION_MAX_RSS_MIB=${{ vars.V3_MEMORY_COVER_VISION_MAX_RSS_MIB || '' }}" \
+            "MEMORY_PAGE_BYTE_BUDGET_MIB=${{ vars.V3_MEMORY_PAGE_BYTE_BUDGET_MIB || '' }}" \
+            "MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB=${{ vars.V3_MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB || '' }}"; do
+            val="${pair#*=}"
+            if [ -n "$val" ]; then
+              printf '%s\n' "$pair" >> .env.pg18.override
+            fi
+          done
           echo "Generated .env.pg18.override cleanly"
 
       - name: Commit reviewed runtime artifact to DIScloud

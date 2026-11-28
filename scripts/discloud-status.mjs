@@ -94,7 +94,136 @@ function appendStepSummary(lines) {
   }
 }
 
+async function fetchAllDiscloudApps(primaryAppId, userApps) {
+  const allRes = await fetchJsonFromDiscloud('https://api.discloud.app/v2/app/all');
+  const rawApps = Array.isArray(allRes?.data?.apps)
+    ? allRes.data.apps
+    : Array.isArray(allRes?.data)
+      ? allRes.data
+      : [];
+  const byId = new Map();
+  for (const item of rawApps) {
+    const id = String(item?.id || item?.appID || '');
+    if (id) byId.set(id, item);
+  }
+  const ids = new Set([
+    ...byId.keys(),
+    ...(Array.isArray(userApps) ? userApps.map((x) => String(x || '')) : []),
+    primaryAppId,
+  ].filter(Boolean));
+
+  const detailed = [];
+  for (const id of ids) {
+    const base = byId.get(id) || {};
+    const st = await fetchJsonFromDiscloud(`https://api.discloud.app/v2/app/${id}/status`);
+    const appSt = st?.data?.apps || st?.data || {};
+    const parsedMem = parseRamUsage(appSt.memory || base.memory);
+    const ramMb = Number(base.ram ?? appSt.ram ?? parsedMem?.totalMb ?? 0) || null;
+    detailed.push({
+      id,
+      name: base.name || appSt.name || (id === primaryAppId ? 'Project Nox Importer' : 'secondary-app'),
+      online: appSt.online ?? base.online ?? null,
+      container: appSt.container || appSt.status || base.container || null,
+      ramMb,
+      memory: appSt.memory || base.memory || null,
+      cpu: appSt.cpu || base.cpu || null,
+      vcpu: base.vcpu ?? appSt.vcpu ?? null,
+    });
+  }
+  return detailed;
+}
+
+async function fetchJsonFromDiscloud(url, method = 'GET', bodyObj = null) {
+  const opts = {
+    method,
+    headers: bodyObj ? { ...headers, 'Content-Type': 'application/json' } : headers,
+    signal: AbortSignal.timeout(15_000),
+  };
+  if (bodyObj) opts.body = JSON.stringify(bodyObj);
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = text; }
+  return { ok: res.ok, status: res.status, data, rawText: text };
+}
+
+async function handleResourceAuditOrAllocate(action) {
+  const userRes = await fetchJsonFromDiscloud('https://api.discloud.app/v2/user');
+  if (!userRes.ok) {
+    throw new Error(`Discloud /v2/user failed: HTTP ${userRes.status} ${userRes.rawText}`);
+  }
+  const u = userRes.data?.user || userRes.data || {};
+  const totalRamMb = Number(u.totalRamMb ?? u.ram ?? 0);
+  const ramUsedMb = Number(u.ramUsedMb ?? 0);
+  const plan = u.plan || 'unknown';
+  const appsBefore = await fetchAllDiscloudApps(appId, u.apps);
+  const targetBefore = appsBefore.find((a) => a.id === appId);
+  const otherApps = appsBefore.filter((a) => a.id !== appId);
+  const otherAppsRamMb = otherApps.reduce((sum, a) => sum + Number(a.ramMb || 0), 0);
+
+  console.log('=== DISCLOUD RESOURCES BEFORE ===');
+  console.log(JSON.stringify({
+    plan,
+    totalRamMb,
+    ramUsedMb,
+    freeUnallocatedMb: Math.max(0, totalRamMb - ramUsedMb),
+    otherAppsRamMb,
+    otherAppsCount: otherApps.length,
+    apps: appsBefore,
+  }, null, 2));
+
+  if (action === 'audit_resources') return;
+
+  if (appId !== '1788873398156') {
+    throw new Error(`Refusing allocation: unexpected target appId=${appId}`);
+  }
+  const explicitTarget = Number(process.env.DISCLOUD_TARGET_RAM_MB || '');
+  const importerCurrentRamMb = Number(targetBefore?.ramMb || 0);
+  const computedByOthers = totalRamMb > 0 ? totalRamMb - otherAppsRamMb : 0;
+  const computedByUsed = totalRamMb > 0 && importerCurrentRamMb > 0
+    ? totalRamMb - ramUsedMb + importerCurrentRamMb
+    : computedByOthers;
+  let desiredRamMb = Number.isFinite(explicitTarget) && explicitTarget >= 100
+    ? Math.floor(explicitTarget)
+    : Math.max(importerCurrentRamMb || 624, Math.min(computedByOthers || computedByUsed, computedByUsed || computedByOthers));
+
+  console.log(`[Discloud Allocate] Target App ${appId} | Current=${importerCurrentRamMb} MB | Desired=${desiredRamMb} MB`);
+  let putRes = await fetchJsonFromDiscloud(`https://api.discloud.app/v2/app/${appId}/ram`, 'PUT', { ramMB: desiredRamMb });
+  console.log('[Discloud Allocate] PUT /ram response:', putRes.status, putRes.rawText);
+
+  if (!putRes.ok && desiredRamMb % 100 !== 0) {
+    const rounded = Math.floor(desiredRamMb / 100) * 100;
+    if (rounded >= 100) {
+      console.log(`[Discloud Allocate] Retrying with 100-MB step: ${rounded} MB`);
+      desiredRamMb = rounded;
+      putRes = await fetchJsonFromDiscloud(`https://api.discloud.app/v2/app/${appId}/ram`, 'PUT', { ramMB: desiredRamMb });
+      console.log('[Discloud Allocate] Retry PUT /ram response:', putRes.status, putRes.rawText);
+    }
+  }
+  if (!putRes.ok) {
+    throw new Error(`Discloud RAM allocation failed: HTTP ${putRes.status} ${putRes.rawText}`);
+  }
+
+  await new Promise((r) => setTimeout(r, 6000));
+  const afterUser = await fetchJsonFromDiscloud('https://api.discloud.app/v2/user');
+  const ua = afterUser.data?.user || afterUser.data || {};
+  const appsAfter = await fetchAllDiscloudApps(appId, ua.apps);
+  console.log('=== DISCLOUD RESOURCES AFTER ===');
+  console.log(JSON.stringify({
+    plan: ua.plan || plan,
+    totalRamMb: Number(ua.totalRamMb ?? totalRamMb),
+    ramUsedMb: Number(ua.ramUsedMb ?? 0),
+    freeUnallocatedMb: Math.max(0, Number(ua.totalRamMb ?? totalRamMb) - Number(ua.ramUsedMb ?? 0)),
+    apps: appsAfter,
+  }, null, 2));
+}
+
 async function check() {
+  const action = (process.env.DISCLOUD_ACTION || 'status').toLowerCase();
+  if (action === 'audit_resources' || action === 'allocate_max_ram') {
+    await handleResourceAuditOrAllocate(action);
+    return;
+  }
   console.log(`Checking Discloud App ${appId}...`);
   const statusRes = await fetch(`https://api.discloud.app/v2/app/${appId}/status`, {
     headers,
@@ -127,7 +256,6 @@ async function check() {
   console.log('Reader Probe:', JSON.stringify(reader));
 
   const recentFatalOom = terminalLines.slice(-60).some(l => /JavaScript heap out of memory|FATAL ERROR:/i.test(l));
-  const action = (process.env.DISCLOUD_ACTION || 'status').toLowerCase();
   const force = process.env.FORCE_RESTART === 'true' || action === 'restart';
   const maintenanceHold = process.env.DISCLOUD_MAINTENANCE_HOLD === 'true';
   let restarted = false;

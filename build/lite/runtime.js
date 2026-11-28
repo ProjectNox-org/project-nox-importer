@@ -573,7 +573,32 @@ export class ImporterLiteRuntime {
         const dbSnap = telemetryCollector.getSnapshotReport()?.database || {};
         const sqlP95Ms = Number(dbSnap.sqlP95Ms || 0);
         const poolWaiting = Number(this.pool.waitingCount || 0);
-        const memState = this.memoryPressureGuard.snapshot().state;
+        const memSnap = this.memoryPressureGuard.snapshot();
+        const memState = memSnap.state;
+        const memNormalCeil = memSnap.normalRssMiB ?? 450;
+        const memCriticalCeil = memSnap.criticalRssMiB ?? 505;
+        if (memState === 'CRITICAL') {
+            this.adaptiveHealthyStreak = 0;
+            const memFloor = Math.min(2, ceiling);
+            const reduced = Math.max(memFloor, Math.min(current - 2, Math.floor(current * 0.6)));
+            this.adaptiveAdmissionReason = 'adaptive-memory-critical';
+            if (reduced < current) {
+                this.adaptiveChapterAdmissionCap = reduced;
+                this.applyEffectiveChapterAdmissionCap(reduced, this.adaptiveAdmissionReason, current);
+            }
+            return;
+        }
+        if (memState === 'REDUCED' && memSnap.rssMiB >= memCriticalCeil - 25) {
+            this.adaptiveHealthyStreak = 0;
+            const memFloor = Math.min(4, ceiling);
+            const reduced = Math.max(memFloor, current - 1);
+            this.adaptiveAdmissionReason = 'adaptive-memory-reduced';
+            if (reduced < current) {
+                this.adaptiveChapterAdmissionCap = reduced;
+                this.applyEffectiveChapterAdmissionCap(reduced, this.adaptiveAdmissionReason, current);
+            }
+            return;
+        }
         const highSitePressure = this.lastSiteProbe.state === 'PAUSED'
             || (this.lastSiteProbe.state !== 'HEALTHY' && typeof siteLatencyMs === 'number' && siteLatencyMs > 5_000)
             || (typeof siteLatencyMs === 'number' && siteLatencyMs > 4_500);
@@ -592,12 +617,14 @@ export class ImporterLiteRuntime {
         const healthyForRamp = (this.lastSiteProbe.state === 'HEALTHY' || this.lastSiteProbe.state === 'UNKNOWN' || this.lastSiteProbe.state === 'DEGRADED')
             && (siteLatencyMs === null || siteLatencyMs <= 3_800)
             && !highYsqlPressure
-            && memState === 'NORMAL';
+            && memState === 'NORMAL'
+            && memSnap.rssMiB <= memNormalCeil - 20;
         if (healthyForRamp) {
             this.adaptiveHealthyStreak++;
             if (current < ceiling && this.adaptiveHealthyStreak >= 1) {
                 this.adaptiveHealthyStreak = 0;
-                const steppedUp = Math.min(ceiling, current + 3);
+                const step = memSnap.rssMiB <= memNormalCeil - 60 ? 2 : 1;
+                const steppedUp = Math.min(ceiling, current + step);
                 this.adaptiveChapterAdmissionCap = steppedUp;
                 this.adaptiveAdmissionReason = steppedUp === ceiling ? 'adaptive-restored-ceiling' : 'adaptive-step-up';
                 this.applyEffectiveChapterAdmissionCap(steppedUp, this.adaptiveAdmissionReason, current);
@@ -665,18 +692,26 @@ export class ImporterLiteRuntime {
      */
     mediaProfileForChapterAdmissionCap(cap) {
         const normalizedCap = Math.max(1, Math.floor(cap));
+        const configuredByteCapMiB = this.config.MEMORY_PAGE_BYTE_BUDGET_MIB;
         if (normalizedCap >= 3 && normalizedCap <= 7) {
+            const platinum = this.containerRamMiB >= 900;
             const highRam = this.containerRamMiB >= 600 && normalizedCap >= 5;
+            const defaultMiB = platinum ? 96 : (highRam ? 64 : (normalizedCap >= 5 ? 56 : 40));
             return {
-                pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, highRam ? 32 : (normalizedCap >= 5 ? 32 : 20)),
-                pageByteCapacity: (highRam ? 64 : (normalizedCap >= 5 ? 56 : 40)) * 1024 * 1024,
+                pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, platinum ? 48 : (highRam ? 32 : (normalizedCap >= 5 ? 32 : 20))),
+                pageByteCapacity: (configuredByteCapMiB ?? defaultMiB) * 1024 * 1024,
             };
         }
+        const platinum = this.containerRamMiB >= 900;
         return {
             pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, Math.max(8, normalizedCap * 8)),
             pageByteCapacity: normalizedCap <= 2
                 ? 48 * 1024 * 1024
-                : (this.containerRamMiB >= 600 ? 64 * 1024 * 1024 : LITE_PAGE_BUFFER_BUDGET_BYTES),
+                : platinum
+                    ? (configuredByteCapMiB ?? 128) * 1024 * 1024
+                    : this.containerRamMiB >= 600
+                        ? (configuredByteCapMiB ?? 64) * 1024 * 1024
+                        : LITE_PAGE_BUFFER_BUDGET_BYTES,
         };
     }
     constructor(pool, catalogClient, registry, storage, config, sourceRateLimiter = new HostRateLimiter(5.0), sourceMetadataPool = pool) {
@@ -697,11 +732,14 @@ export class ImporterLiteRuntime {
         this.configuredPageBufferCapacity = Math.min(config.BUFFERED_PAGE_CONCURRENCY, SAFE_BUFFERED_PAGE_CAP);
         this.bufferedPages = new AsyncSemaphore(this.configuredPageBufferCapacity, 'lite_global_page_buffers');
         this.containerRamMiB = detectContainerRamMiB();
-        const initialNormalPageBytes = this.containerRamMiB >= 600
-            ? 64 * 1024 * 1024
-            : LITE_PAGE_BUFFER_BUDGET_BYTES;
+        const initialNormalPageBytes = (config.MEMORY_PAGE_BYTE_BUDGET_MIB
+            ?? (this.containerRamMiB >= 900 ? 128 : (this.containerRamMiB >= 600 ? 64 : 96))) * 1024 * 1024;
         this.bufferedPageBytes = new PageByteBudget(initialNormalPageBytes);
-        this.memoryPressureGuard = new LiteMemoryPressureGuard(this.bufferedPages, this.bufferedPageBytes, this.bufferedPages.capacity, initialNormalPageBytes, this.containerRamMiB);
+        this.memoryPressureGuard = new LiteMemoryPressureGuard(this.bufferedPages, this.bufferedPageBytes, this.bufferedPages.capacity, initialNormalPageBytes, this.containerRamMiB, {
+            normalRssMiB: config.MEMORY_NORMAL_RSS_MIB,
+            criticalRssMiB: config.MEMORY_CRITICAL_RSS_MIB,
+            reducedPageByteCapMiB: config.MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB,
+        });
         this.chapterWorkerCapacity = Math.max(1, Math.min(config.LITE_CHAPTER_WORKERS ?? 1, config.MAX_CONCURRENT_CHAPTERS, config.TESTED_CONCURRENCY_CEILING));
         this.operatorChapterAdmissionCap = this.chapterWorkerCapacity;
         this.chapterAdmissionGate = new AsyncSemaphore(this.chapterWorkerCapacity, 'lite_chapter_admission');
@@ -2171,7 +2209,9 @@ export class ImporterLiteRuntime {
         if (this.metadataReplayV4Exclusive.enabled || this.shouldPauseLowPriorityMetadata())
             return 0;
         const mem = this.refreshMemoryPressure();
-        if (mem.state !== 'NORMAL' || mem.rssMiB >= 420)
+        const coverVisionMaxRssMiB = this.config.MEMORY_COVER_VISION_MAX_RSS_MIB
+            ?? (this.containerRamMiB >= 900 ? Math.round(this.containerRamMiB * 0.70) : 420);
+        if (mem.state !== 'NORMAL' || mem.rssMiB >= coverVisionMaxRssMiB)
             return 0;
         if (this.hasSustainedSourceMetadataPoolPressure())
             return 0;

@@ -11,7 +11,7 @@ on:
         default: 'false'
         type: boolean
       action:
-        description: 'Lifecycle action: status, stop, start, restart'
+        description: 'Lifecycle action: status, stop, start, restart, audit_resources, allocate_max_ram'
         required: false
         default: 'status'
         type: choice
@@ -20,6 +20,13 @@ on:
           - stop
           - start
           - restart
+          - audit_resources
+          - allocate_max_ram
+      ram_mb:
+        description: 'Optional target RAM in MB for allocate_max_ram (blank = auto max available)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -41,6 +48,7 @@ jobs:
           DISCLOUD_APP_ID: '1788873398156'
           FORCE_RESTART: ${{ inputs.force_restart }}
           DISCLOUD_ACTION: ${{ inputs.action || 'status' }}
+          DISCLOUD_TARGET_RAM_MB: ${{ inputs.ram_mb || '' }}
           DISCLOUD_MAINTENANCE_HOLD: ${{ vars.DISCLOUD_MAINTENANCE_HOLD || 'false' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/discloud-status.mjs
