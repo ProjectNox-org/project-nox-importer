@@ -55,6 +55,8 @@ export async function runMediocreStartupDiagnostic(pool, adapter) {
         tokenPresent: adapter.hasTokenConfigured(),
         baseUrl: adapter.baseUrl,
         preferredEnv: isMediocrePreferredEnv(),
+        egress: null,
+        hostProbes: [],
         auth: null,
         catalog: null,
         latest: null,
@@ -70,6 +72,51 @@ export async function runMediocreStartupDiagnostic(pool, adapter) {
         return safe;
     }
     try {
+        // 0. Public egress IP & per-host connectivity check (non-blocking diagnostics, zero secrets)
+        try {
+            const traceRes = await fetch('https://cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(5_000) });
+            if (traceRes.ok) {
+                const text = await traceRes.text();
+                const kv = {};
+                for (const line of text.split(/\r?\n/)) {
+                    const eq = line.indexOf('=');
+                    if (eq > 0)
+                        kv[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+                }
+                report.egress = {
+                    ip: kv.ip || null,
+                    loc: kv.loc || null,
+                    colo: kv.colo || null,
+                    warp: kv.warp || null,
+                };
+            }
+        }
+        catch (err) {
+            report.egress = { error: redactMediocreToken(err?.message || 'trace_failed') };
+        }
+        for (const probeUrl of [
+            'https://api.laranjatoons.com/obras/atualizadas-recentes?limit=1&offset=0',
+            'https://laranjatoons.com',
+            'https://cdn.laranjatoons.com',
+        ]) {
+            const h0 = performance.now();
+            try {
+                const r = await fetch(probeUrl, {
+                    headers: { 'User-Agent': 'Mozilla/5.0' },
+                    signal: AbortSignal.timeout(8_000),
+                });
+                await r.body?.cancel().catch(() => { });
+                report.hostProbes.push({ url: probeUrl, status: r.status, latencyMs: Math.round(performance.now() - h0) });
+            }
+            catch (err) {
+                report.hostProbes.push({
+                    url: probeUrl,
+                    status: null,
+                    latencyMs: Math.round(performance.now() - h0),
+                    error: redactMediocreToken(err?.message || 'probe_failed'),
+                });
+            }
+        }
         // 1. Auth & admission probe
         const authStarted = performance.now();
         const probeRes = await adapter.admissionProbe.request();

@@ -29,6 +29,7 @@ import { PageByteBudget, LITE_PAGE_BUFFER_BUDGET_BYTES } from './page-byte-budge
 import { detectContainerRamMiB, LiteMemoryPressureGuard, type LiteMemoryPressureSnapshot } from './memory-pressure.js';
 import { SourcePerformanceTracker } from './source-performance.js';
 import { isMediocrePreferredEnv, resolveMediocrePreferred } from '../sources/mediocretoons/mediocretoons-diagnostic.js';
+import { classifyWorkContentRating } from '../core/content-rating.js';
 import {
   ALIAS_ONLY_SOURCE_IDS,
   AliasOnlyEnrichmentService,
@@ -3051,6 +3052,13 @@ export class ImporterLiteRuntime {
 
             await this.sourceMetadataPersistenceGate.runExclusive(async () => {
               const rawContentRating = String((rawDetails as any).contentRating || (rawDetails as any).content_rating || '').toUpperCase();
+              const ratingCls = classifyWorkContentRating({
+                source,
+                ageRating: details.ageRating,
+                contentRating: rawContentRating || undefined,
+                genres: extracted.genres,
+                rawMetadata: sourceMetadata,
+              });
               const alreadyInTargetAliases = (target.aliases || []).some(
                 (a) => normalizeTitle(a) === normalizeTitle(details.title)
               );
@@ -3064,8 +3072,8 @@ export class ImporterLiteRuntime {
                 source, sourceWorkId: details.sourceWorkId, title: details.title, slug: details.slug,
                 aliases: providerAliases, genres: extracted.genres, author: details.author, artist: details.artist,
                 synopsis: sanitizeSynopsis(details.synopsis) || undefined, kind: details.kind, status: details.status,
-                year: details.year, ageRating: details.ageRating,
-                contentRating: rawContentRating === 'ADULT_18' || Number(details.ageRating || 0) >= 18 ? 'ADULT_18' : undefined,
+                year: details.year, ageRating: ratingCls.decision === 'UNKNOWN' ? details.ageRating : ratingCls.ageRating,
+                contentRating: ratingCls.decision === 'CONFIRMED_ADULT_18' ? 'ADULT_18' : undefined,
                 rawMetadata: sourceMetadata,
               }, input.workId, source);
               if (attached.workId !== input.workId && attached.reason !== 'CROSS_SOURCE_MAPPING_OWNED_BY_ANOTHER_WORK_ALIASED') return;
@@ -4537,11 +4545,19 @@ export class ImporterLiteRuntime {
       };
       const sourceMetadataClassification = classifyExplicitSourceMetadata(sourceMetadata, snapshot.details.title);
       const rawContentRating = String((rawDetails as any).contentRating || (rawDetails as any).content_rating || '').toUpperCase();
+      const snapshotRatingCls = classifyWorkContentRating({
+        source,
+        ageRating: snapshot.details.ageRating,
+        contentRating: rawContentRating || undefined,
+        genres: sourceMetadataClassification.genres,
+        rawMetadata: sourceMetadata,
+      });
       const resolved = await this.dedupe.resolveWork({ source, sourceWorkId, title: snapshot.details.title, slug: snapshot.details.slug,
         aliases: sourceMetadataClassification.aliases, genres: sourceMetadataClassification.genres, author: snapshot.details.author,
         artist: snapshot.details.artist, synopsis: sanitizeSynopsis(snapshot.details.synopsis) || undefined, kind: snapshot.details.kind,
-        status: snapshot.details.status, year: snapshot.details.year, ageRating: snapshot.details.ageRating,
-        contentRating: rawContentRating === 'ADULT_18' || Number(snapshot.details.ageRating || 0) >= 18 ? 'ADULT_18' : undefined,
+        status: snapshot.details.status, year: snapshot.details.year,
+        ageRating: snapshotRatingCls.decision === 'UNKNOWN' ? snapshot.details.ageRating : snapshotRatingCls.ageRating,
+        contentRating: snapshotRatingCls.decision === 'CONFIRMED_ADULT_18' ? 'ADULT_18' : undefined,
         rawMetadata: sourceMetadata,
         loadCoverId: snapshot.details.coverUrl ? async () => {
           const primaryId = await this.loadCover(adapter, snapshot.details.coverUrl!);
@@ -4607,8 +4623,8 @@ export class ImporterLiteRuntime {
               artist: snapshot.details.artist ?? null,
               kind: snapshot.details.kind ?? null,
               year: snapshot.details.year ?? null,
-              ageRating: snapshot.details.ageRating ?? null,
-              contentRating: rawContentRating === 'ADULT_18' || Number(snapshot.details.ageRating || 0) >= 18 ? 'ADULT_18' : null,
+              ageRating: snapshotRatingCls.decision === 'UNKNOWN' ? (snapshot.details.ageRating ?? null) : snapshotRatingCls.ageRating,
+              contentRating: snapshotRatingCls.decision === 'CONFIRMED_ADULT_18' ? 'ADULT_18' : null,
             };
             const aliasOnlyOutcome = await withTimeout(
               this.aliasOnlyService.enrichWork(aliasOnlyTarget),
@@ -4720,8 +4736,8 @@ export class ImporterLiteRuntime {
               artist: snapshot.details.artist ?? null,
               kind: snapshot.details.kind ?? null,
               year: snapshot.details.year ?? null,
-              ageRating: snapshot.details.ageRating ?? null,
-              contentRating: rawContentRating === 'ADULT_18' || Number(snapshot.details.ageRating || 0) >= 18 ? 'ADULT_18' : null,
+              ageRating: snapshotRatingCls.decision === 'UNKNOWN' ? (snapshot.details.ageRating ?? null) : snapshotRatingCls.ageRating,
+              contentRating: snapshotRatingCls.decision === 'CONFIRMED_ADULT_18' ? 'ADULT_18' : null,
             };
             const wave2Outcome = await withTimeout(
               this.aliasOnlyService.enrichWork(wave2Target, initialNotFoundAliasOnly),

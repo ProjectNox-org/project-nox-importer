@@ -18,6 +18,7 @@ export interface SourceWorkDetails {
   status?: 'ONGOING' | 'COMPLETED' | 'HIATUS' | 'CANCELLED' | 'UNKNOWN';
   year?: number;
   ageRating?: number;
+  contentRating?: 'GENERAL' | 'ADULT_18';
   /** BCP-47 when the adapter can prove it; Lite keeps editions separate. */
   language?: string;
   edition?: string;

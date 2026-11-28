@@ -183,6 +183,8 @@ export class MangaWorkAdapter {
                 alternativeTitles.push(parts[1]);
             }
         }
+        const isExplicitAdultHtml = /class="[^"]*\b(?:adult-badge|badge-18|nsfw-badge)\b[^"]*"/i.test(html) ||
+            /(?:Classifica[çc][ãa]o|Conte[úu]do)\s*:\s*[^<\n]{0,40}(?:\+18|18\+|Adulto|NSFW)/i.test(html);
         return {
             sourceWorkId,
             title,
@@ -192,7 +194,9 @@ export class MangaWorkAdapter {
             genres,
             kind,
             status: 'ONGOING',
+            ageRating: isExplicitAdultHtml ? 18 : undefined,
             alternativeTitles: alternativeTitles.length ? alternativeTitles : undefined,
+            raw: isExplicitAdultHtml ? { adult_badge: true } : undefined,
         };
     }
     async fetchChapters(sourceWorkId) {

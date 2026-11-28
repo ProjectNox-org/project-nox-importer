@@ -288,6 +288,13 @@ export class ManhastroAdapter {
             status = 'CANCELLED';
         else if (st.includes('ongo') || st.includes('andamento') || st.includes('releasing') || st.includes('ativo') || st.includes('lanc'))
             status = 'ONGOING';
+        const isExplicitAdult = item.adulto === true ||
+            item.adulto === 1 ||
+            String(item.adulto || '').toLowerCase() === 'true' ||
+            item.is_adult === true ||
+            item.nsfw === true ||
+            Number(item.age_rating || 0) >= 18 ||
+            ['ADULT_18', 'PORNOGRAPHIC', 'EROTICA', 'ADULT', 'NSFW', '18+', '+18'].includes(String(item.content_rating || '').trim().toUpperCase());
         return {
             sourceWorkId: String(item.manga_id),
             title,
@@ -297,6 +304,7 @@ export class ManhastroAdapter {
             kind,
             status,
             language: 'pt-BR',
+            ageRating: isExplicitAdult ? 18 : (item.age_rating ?? undefined),
             genres: item.generos || [],
             alternativeTitles,
             raw: item,

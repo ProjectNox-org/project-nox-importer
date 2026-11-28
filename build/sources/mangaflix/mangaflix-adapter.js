@@ -177,6 +177,11 @@ export class MangaFlixAdapter {
                 alternativeTitles.push(parts[1]);
             }
         }
+        const isExplicitAdult = data.is_adult === true ||
+            data.adult === true ||
+            data.nsfw === true ||
+            Number(data.age_rating || 0) >= 18 ||
+            ['ADULT_18', 'PORNOGRAPHIC', 'EROTICA', 'ADULT', 'NSFW', '18+', '+18'].includes(String(data.content_rating || '').trim().toUpperCase());
         return {
             sourceWorkId: data._id,
             title: primaryTitle,
@@ -187,6 +192,7 @@ export class MangaFlixAdapter {
             kind,
             status: 'ONGOING',
             language: 'pt-BR',
+            ageRating: isExplicitAdult ? 18 : data.age_rating,
             genres: data.genres?.map((g) => g.name) || [],
             alternativeTitles: alternativeTitles.length ? alternativeTitles : undefined,
             raw: data,

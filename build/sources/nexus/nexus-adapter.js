@@ -260,6 +260,13 @@ export class NexusAdapter {
             }
         }
         const year = row.release_year ? parseInt(String(row.release_year), 10) : undefined;
+        const rawRating = String(row.content_rating || '').trim().toUpperCase();
+        const ageRating = ['ADULT_18', 'PORNOGRAPHIC', 'EROTICA', 'ADULT', 'NSFW', '18+', '+18'].includes(rawRating)
+            ? 18
+            : rawRating === 'SAFE' || rawRating === 'GENERAL'
+                ? 12
+                : undefined;
+        const contentRating = ageRating === 18 ? 'ADULT_18' : ageRating === 12 ? 'GENERAL' : undefined;
         return {
             sourceWorkId: row.id,
             title: row.title,
@@ -271,6 +278,8 @@ export class NexusAdapter {
             kind,
             status,
             year: isNaN(year) ? undefined : year,
+            ageRating,
+            contentRating,
             genres,
             alternativeTitles,
             raw: row,

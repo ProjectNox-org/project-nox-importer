@@ -225,6 +225,8 @@ export class ZeistMangaAdapter {
                 .map((s) => cleanAlternativeTitle(s))
                 .filter((s) => typeof s === 'string' && s.length > 0 && !/^(?:n\/a|none|sem\s+t[ií]tulo|-)$/i.test(s));
         }
+        const isExplicitAdultHtml = /class="[^"]*\b(?:adult-badge|badge-18|nsfw-badge)\b[^"]*"/i.test(html) ||
+            /(?:Classifica[çc][ãa]o|Age\s*Rating)\s*:\s*[^<\n]{0,40}(?:\+18|18\+|Adulto|NSFW)/i.test(html);
         return {
             sourceWorkId,
             title,
@@ -234,6 +236,8 @@ export class ZeistMangaAdapter {
             genres: genres.length > 0 ? genres : undefined,
             alternativeTitles: alternativeTitles.length > 0 ? alternativeTitles : undefined,
             status: 'ONGOING',
+            ageRating: isExplicitAdultHtml ? 18 : undefined,
+            raw: isExplicitAdultHtml ? { adult_badge: true } : undefined,
         };
     }
     async fetchChaptersFromHtmlAndFeed(sourceWorkId, targetUrl, html, labelHint) {
