@@ -268,6 +268,7 @@ export declare class ImporterLiteRuntime {
     getP0CycleCoordinator(): P0CycleCoordinator | null;
     setP0CycleCoordinator(coordinator: P0CycleCoordinator): void;
     runP0CycleTurn(): Promise<boolean>;
+    private persistP0PairCoverageCheckpoint;
     private refreshP1FocusGroupNow;
     private runHistoricalP1CatalogTurn;
     private runRecoveryTurn;

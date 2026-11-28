@@ -461,7 +461,10 @@ export class ImporterLiteRuntime {
   // source watches current across 43 sources while chapters run. Only one
   // short SQL claim is ever in flight (monitorClaimGate); the remaining slots
   // run independent source network fetches in parallel without YSQL contention.
-  private readonly monitorGate = new AsyncSemaphore(3, 'lite_p0_monitor');
+  private readonly monitorGate = new AsyncSemaphore(
+    Math.max(3, Math.min(12, Number(process.env.V3_MONITOR_CONCURRENCY || 8) || 8)),
+    'lite_p0_monitor',
+  );
   private readonly monitorClaimGate = new AsyncSemaphore(1, 'lite_p0_monitor_claim');
   private readonly monitorClaimBuffer: LiteTask[] = [];
   private readonly monitorActiveBySource = new Map<string, number>();
@@ -968,7 +971,7 @@ export class ImporterLiteRuntime {
       if (this.isRuntimeLeader) void this.runP0CycleTurn().catch((err: any) => {
         this.logger.warn('P0 cycle turn failed', { error: err?.message });
       });
-    }, 60_000);
+    }, 15_000);
     p0CycleTimer.unref(); this.timers.push(p0CycleTimer);
     const healthTimer = setInterval(() => void this.probeSharedResources(), 120_000);
     healthTimer.unref(); this.timers.push(healthTimer);
@@ -1660,15 +1663,118 @@ export class ImporterLiteRuntime {
       }
 
       await coordinator.recordSourceCatalog(source, items, { isFullCatalog: false });
-      await coordinator.matchCandidateWorks(items, { isFullCatalog: false });
+      const matches = await coordinator.matchCandidateWorks(items, { isFullCatalog: false });
+
+      const fastPathPairs = new Map<string, string>();
+      for (const match of matches) {
+        if (match?.item?.sourceWorkId && match?.work?.id) {
+          fastPathPairs.set(String(match.item.sourceWorkId), String(match.work.id));
+        }
+      }
+      if (typeof (this.queue as any).existingSourceWorkMappings === 'function' && items.length > 0) {
+        try {
+          const existingMap = await (this.queue as any).existingSourceWorkMappings(
+            source,
+            items.map((w) => w.sourceWorkId),
+          );
+          if (existingMap instanceof Map) {
+            for (const [swId, workId] of existingMap.entries()) {
+              if (!fastPathPairs.has(swId)) fastPathPairs.set(swId, workId);
+            }
+          }
+        } catch (mapErr: any) {
+          this.logger.warn('Fast path mapping lookup failed non-fatally', { source, error: mapErr?.message });
+        }
+      }
+      let fastPathWoken = 0;
+      if (fastPathPairs.size > 0 && typeof (this.queue as any).wakeP0MonitorsForSourceWorks === 'function') {
+        try {
+          fastPathWoken = await (this.queue as any).wakeP0MonitorsForSourceWorks(
+            source,
+            [...fastPathPairs.entries()].map(([sourceWorkId, workId]) => ({ sourceWorkId, workId })),
+          );
+        } catch (wakeErr: any) {
+          this.logger.warn('Fast path monitor wake failed non-fatally', { source, error: wakeErr?.message });
+        }
+      }
 
       await checkCycleAdvancement();
+      await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
+        source,
+        fastPathMatches: fastPathPairs.size,
+        fastPathWoken,
+      });
       return true;
     } catch (err: any) {
       this.logger.warn('P0 cycle turn encountered non-fatal error', { error: err?.message });
       return false;
     } finally {
       this.p0CycleRunnerGate.release();
+    }
+  }
+
+  private async persistP0PairCoverageCheckpoint(
+    coordinator: P0CycleCoordinator,
+    enabledSources: readonly string[],
+    fastPathMeta: { source: string; fastPathMatches: number; fastPathWoken: number },
+  ): Promise<void> {
+    const dbPool = this.sourceMetadataPool || this.pool;
+    if (!dbPool || typeof (dbPool as any).query !== 'function') return;
+    try {
+      const m = coordinator.getCycleMetrics();
+      const cycleStatus = m.status === 'COMPLETED' || m.status === 'COMPLETED_WITH_PENDING'
+        ? m.status
+        : 'RUNNING';
+      const completedSources = Object.keys(coordinator.getSourceProgress());
+      const canonicalCount = Math.max(0, Number(m.canonicalWorks || m.eligibleWorks || 0));
+      const sourceCount = Math.max(1, enabledSources.length || completedSources.length);
+      const countsByStatus = {
+        cycleKind: 'FAST_PATH_FEED',
+        worksVerified: m.worksVerified,
+        catalogItemsSeen: m.catalogItemsSeen,
+        sourcesProcessed: m.sourcesProcessed,
+        candidatesMatched: m.candidatesMatched,
+        ambiguousCandidates: m.ambiguousCandidates,
+        unmatchedCandidates: m.unmatchedCandidates,
+        newMappingsDiscovered: m.newMappingsDiscovered,
+        lastFastPathSource: fastPathMeta.source,
+        fastPathMatches: fastPathMeta.fastPathMatches,
+        fastPathWoken: fastPathMeta.fastPathWoken,
+      };
+      const cursorState = {
+        lastSource: fastPathMeta.source,
+        p0CycleSourceIndex: this.p0CycleSourceIndex,
+        updatedAt: new Date().toISOString(),
+      };
+      await dbPool.query(
+        `INSERT INTO importer_p0_pair_coverage_checkpoints
+           (cycle_id, status, canonical_work_count, source_count, total_pairs, completed_sources, counts_by_status, cursor_state, started_at, completed_at, updated_at)
+         VALUES ($1::uuid, $2, $3, $4, $5, $6::text[], $7::jsonb, $8::jsonb, $9::timestamptz, $10::timestamptz, now())
+         ON CONFLICT (cycle_id) DO UPDATE SET
+           status = EXCLUDED.status,
+           canonical_work_count = EXCLUDED.canonical_work_count,
+           source_count = EXCLUDED.source_count,
+           total_pairs = EXCLUDED.total_pairs,
+           completed_sources = EXCLUDED.completed_sources,
+           counts_by_status = EXCLUDED.counts_by_status,
+           cursor_state = EXCLUDED.cursor_state,
+           completed_at = EXCLUDED.completed_at,
+           updated_at = now()`,
+        [
+          m.cycleId,
+          cycleStatus,
+          canonicalCount,
+          sourceCount,
+          canonicalCount * sourceCount,
+          completedSources,
+          JSON.stringify(countsByStatus),
+          JSON.stringify(cursorState),
+          m.startedAt,
+          m.completedAt,
+        ],
+      );
+    } catch {
+      // Optional checkpoint table may be absent in minimal unit-test mocks
     }
   }
 
@@ -3684,7 +3790,7 @@ export class ImporterLiteRuntime {
           const batch = await this.monitorSqlQueue().claimMonitorBatch(
             workerId,
             this.config.QUEUE_LEASE_DURATION_SECONDS,
-            Math.min(3, 24 - this.monitorClaimBuffer.length),
+            Math.min(6, 24 - this.monitorClaimBuffer.length),
             this.monitorClaimBatchCount % 4 === 0,
             busySources,
           );
@@ -3717,7 +3823,7 @@ export class ImporterLiteRuntime {
       if (hadTask) this.monitorEmptyBackoffMs = 2_000;
       else this.monitorEmptyBackoffMs = Math.min(10_000, this.monitorEmptyBackoffMs === 2_000 ? 5_000 : 10_000);
       if (!this.stopped && this.isRuntimeLeader && !(process.env.NODE_ENV === 'test' || process.env.VITEST)) {
-        const nextDelayMs = hadTask ? ((this.sourceMetadataPool.waitingCount || 0) > 1 ? 2_000 : 1_000) : this.monitorEmptyBackoffMs;
+        const nextDelayMs = hadTask ? ((this.sourceMetadataPool.waitingCount || 0) > 1 ? 2_000 : 200) : this.monitorEmptyBackoffMs;
         this.scheduleMonitorTurn(nextDelayMs);
       }
     }
@@ -4350,7 +4456,7 @@ export class ImporterLiteRuntime {
         ? policy.cooldownUntil : new Date(Date.now() + (policy?.syncIntervalMs || 60 * 60_000));
       await this.queue.finish(task, workerId, {
         state: task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT',
-        reason: `SOURCE_NOT_READY:${policy?.status || 'MISSING'}`, nextRunAt,
+        reason: `SOURCE_NOT_READY:${policy?.status || 'MISSING'}:${policy?.health || 'COOLDOWN'}`, nextRunAt,
         priority: task.monitoring ? 'P2' : undefined, monitoring: task.monitoring || undefined,
       });
       return;
@@ -4849,6 +4955,10 @@ export class ImporterLiteRuntime {
         .filter((orderKey) => orderKey.startsWith('n|'))
         .sort();
       const newestManifestNormalOrder = normalOrderKeys.at(-1) || null;
+      const frontierNormalOrders = knownNormalOrder
+        ? normalOrderKeys.filter((orderKey) => orderKey > knownNormalOrder).slice(-3)
+        : [];
+      const frontierNormalOrderSet = new Set(frontierNormalOrders);
       const oldestManifestNormalOrder = normalOrderKeys[0] || null;
       const hasCandidateBeyondKnownFrontier = hasNonNormalChapter
         || !knownNormalOrder
@@ -4889,13 +4999,22 @@ export class ImporterLiteRuntime {
         const chapterKey = canonicalChapterKey({ displayNumber, title: chapter.title, kind: chapterKindValue, language, edition });
         const orderKey = chapterOrderKey({ displayNumber, title: chapter.title, kind: chapterKindValue });
         const historicalRepair = p0Monitoring && orderKey.startsWith('n|') && Boolean(knownNormalOrder && orderKey <= knownNormalOrder);
+        const isBeyondKnownFrontier = Boolean(knownNormalOrder && orderKey.startsWith('n|') && frontierNormalOrderSet.has(orderKey));
         const isNewestManifestRelease = !orderKey.startsWith('n|') || orderKey === newestManifestNormalOrder;
         const isNewWorkOpeningRelease = resolved.status === 'NEW_WORK' && (
           oldestManifestNormalOrder
             ? orderKey === oldestManifestNormalOrder
             : sourceChapterIds.size === 1
         );
-        const chapterPriority = ((p0Monitoring && !historicalRepair && isNewestManifestRelease && !workHasPendingBacklog) || isNewWorkOpeningRelease) ? 'P0' : 'P1';
+        // P0 stays independent of historical P1 backlog once a work has an established
+        // durable frontier: new chapters beyond knownNormalOrder remain P0 even if P1
+        // is still filling earlier gaps.
+        const qualifiesForP0Release = p0Monitoring && !historicalRepair && (
+          isBeyondKnownFrontier
+          || (!knownNormalOrder && isNewestManifestRelease && !workHasPendingBacklog)
+          || (!orderKey.startsWith('n|') && isNewestManifestRelease && (!workHasPendingBacklog || knownNormalOrder !== null))
+        );
+        const chapterPriority = (qualifiesForP0Release || isNewWorkOpeningRelease) ? 'P0' : 'P1';
         sourceRows.push({ workId: resolved.workId, chapterKey, source, sourceWorkId, sourceChapterId: chapter.sourceChapterId,
           language, edition, orderKey, sourceRank: resolveRankForSource(source, this.mediocrePreferred) });
         const legacyChapterId = legacyPublished.get(String(chapter.sourceChapterId))
@@ -4924,7 +5043,7 @@ export class ImporterLiteRuntime {
       // A mapped legacy publication is authoritative even if another source
       // entry for the same canonical identity was not mapped yet.
       const chapterTasks = [...chapterTaskByKey.values()].filter((candidate) => !legacyByChapterKey.has(String(candidate.chapterKey)));
-      if (resolved.status !== 'NEW_WORK' && task.priority !== 'STAFF') {
+      if (resolved.status !== 'NEW_WORK' && task.priority !== 'STAFF' && !knownNormalOrder) {
         const hasUnpublishedFrontierPredecessor = workHasPendingBacklog || chapterTasks.some((candidate) => {
           const candidateOrder = String(candidate.payload?.orderKey || '');
           return candidateOrder.startsWith('n|')
