@@ -42,6 +42,7 @@ import { NHentaiBrAdapter } from './nhentaibr/nhentaibr-adapter.js';
 import { BrasilHentaiAdapter } from './brasilhentai/brasilhentai-adapter.js';
 import { BRScansAdapter } from './brscans/brscans-adapter.js';
 import { ImperioDaBritanniaAdapter } from './imperiodabritannia/imperiodabritannia-adapter.js';
+import { MediocreToonsAdapter } from './mediocretoons/mediocretoons-adapter.js';
 import { HostRateLimiter } from '../core/rate-limiter.js';
 
 export class SourceRegistry {
@@ -79,6 +80,7 @@ export class SourceRegistry {
       this.register(new MaidScanAdapter(rateLimiter));
       this.register(new BRScansAdapter(rateLimiter));
       this.register(new ImperioDaBritanniaAdapter(rateLimiter));
+      this.register(new MediocreToonsAdapter(rateLimiter));
 
       // Register adult sources (+18 / Adulto / Yaoi / Hentai)
       this.register(new HanamiHeavenAdapter(rateLimiter));
@@ -112,6 +114,11 @@ export class SourceRegistry {
     }
     if (adapter.id === 'hanamiheaven') {
       this.adapters.set('noindexscan', adapter);
+    }
+    if (adapter.id === 'mediocretoons') {
+      this.adapters.set('mediocre', adapter);
+      this.adapters.set('mediocrescan', adapter);
+      this.adapters.set('laranjatoons', adapter);
     }
   }
 

@@ -199,6 +199,7 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   // it never widens the global download, buffer, byte, Telegram, or YSQL cap.
   mangaflix: { maxChapters: 8, fairMaxChapters: 6, maxPagesPerChapter: 10 },
   manhastro: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
+  mediocretoons: { maxChapters: 6, fairMaxChapters: 4, maxPagesPerChapter: 10 },
   mangotoons: { maxChapters: 8, fairMaxChapters: 4, maxPagesPerChapter: 10 },
   taimumangas: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
   hipercool: { maxChapters: 6, fairMaxChapters: 5, maxPagesPerChapter: 10 },

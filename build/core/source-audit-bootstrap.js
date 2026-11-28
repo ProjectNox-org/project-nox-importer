@@ -47,7 +47,8 @@ export async function reconcileAuditedSources(pool) {
      ) VALUES
        ('brscans', 'BR Scans', 'https://brscans.com', true, 'ACTIVE', 1.00, 30, true, false, jsonb_build_object('sourceAuditRelease', $1::text)),
        ('hentaiteca', 'HentaiTeca', 'https://hentaiteca.online', true, 'ACTIVE', 1.00, 30, true, false, jsonb_build_object('sourceAuditRelease', $1::text)),
-       ('imperiodabritannia', 'Sagrado Império da Britannia', 'https://api.imperiodabritannia.net/api', true, 'ACTIVE', 1.00, 30, true, false, jsonb_build_object('sourceAuditRelease', $1::text))
+       ('imperiodabritannia', 'Sagrado Império da Britannia', 'https://api.imperiodabritannia.net/api', true, 'ACTIVE', 1.00, 30, true, false, jsonb_build_object('sourceAuditRelease', $1::text)),
+       ('mediocretoons', 'Mediocre Toons', 'https://laranjatoons.com', false, 'PAUSED', 4.00, 30, false, false, jsonb_build_object('sourceAuditRelease', $1::text))
      ON CONFLICT (id) DO NOTHING`, [SOURCE_AUDIT_RELEASE]);
     const recovered = await pool.query(`WITH recovered(id, name, base_url) AS (
        VALUES ${RECOVERED_SOURCES.map((_, index) => `($${index * 3 + 2}::text, $${index * 3 + 3}::text, $${index * 3 + 4}::text)`).join(',\n              ')}

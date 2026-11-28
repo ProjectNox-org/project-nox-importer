@@ -4,6 +4,7 @@ import type { SourceRegistry } from '../sources/registry.js';
 import type { StorageProvider } from '../storage/provider.js';
 import { HostRateLimiter } from '../core/rate-limiter.js';
 import { P0CycleCoordinator } from './p0-cycle-coordinator.js';
+export declare const resolveRankForSource: (source: string, mediocrePreferred?: boolean) => number;
 export type ComplementaryCoverCandidate = {
     source: string;
     sourceWorkId: string;
@@ -88,6 +89,8 @@ export declare class ImporterLiteRuntime {
     private lastMetadataReplayV4ExclusiveRefreshAt;
     private metadataTurboMode;
     private lastMetadataTurboModeRefreshAt;
+    private mediocrePreferred;
+    private lastMediocrePreferredRefreshAt;
     private readonly metadataReplayV4WorkTails;
     private sourcePoliciesCache;
     private sourceMetadataProducer;
@@ -268,6 +271,7 @@ export declare class ImporterLiteRuntime {
     private refreshP1FocusGroupNow;
     private runHistoricalP1CatalogTurn;
     private runRecoveryTurn;
+    private refreshMediocrePreferredMode;
     private runRecoveryTurnSingleFlight;
     /**
      * Probe one expired source cooldown per recovery turn using the same

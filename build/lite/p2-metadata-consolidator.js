@@ -24,6 +24,7 @@ export const P2_MAX_SYNTHETIC_BYPASS_SOURCES = new Set(ALIAS_ONLY_SOURCE_IDS);
  */
 export const BRAZILIAN_TRUSTED_SOURCES = new Set([
     'nexus',
+    'mediocretoons',
     'manhastro',
     'mangaflix',
     'pizzariascan',

@@ -439,6 +439,15 @@ export class LiteExecutor {
   }
 
   private onTierChanged?: (source: string) => void;
+  private mediocrePreferred = String(process.env.MEDIOCRE_PREFERRED || '').trim().toLowerCase() === 'true';
+
+  public setMediocrePreferred(enabled: boolean): void {
+    this.mediocrePreferred = Boolean(enabled);
+  }
+
+  public isMediocrePreferred(): boolean {
+    return this.mediocrePreferred;
+  }
 
   public setPerformanceTracker(tracker: SourcePerformanceTracker | null, onTierChanged?: (source: string) => void): void {
     this.performanceTracker = tracker;
@@ -1196,7 +1205,13 @@ export class LiteExecutor {
       : new Map<number, Awaited<ReturnType<LiteRepository['uploadReceipts']>> extends Map<number, infer V> ? V : never>();
     const hasPersistedUpload = [...uploadReceipts.values()].some((receipt) => receipt.state === 'PERSISTED');
     const routeSet = routeSnapshot.routes;
-    const speedRank = this.performanceTracker ? (s: string) => this.performanceTracker!.getSpeedRank(s) : undefined;
+    const speedRank = (s: string): number => {
+      const trackerRank = this.performanceTracker ? this.performanceTracker.getSpeedRank(s) : 0;
+      if (this.mediocrePreferred && s === 'mediocretoons' && (!this.performanceTracker || this.performanceTracker.getTier(s) !== 'SLOW')) {
+        return -1;
+      }
+      return trackerRank;
+    };
     const selection = selectableChapterSources(
       routeSet,
       { language: String(task.payload.language || 'und'), edition: String(task.payload.edition || 'default') },

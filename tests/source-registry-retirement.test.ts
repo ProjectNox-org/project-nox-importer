@@ -14,6 +14,6 @@ describe('retired source registry', () => {
     ];
 
     for (const id of retiredIds) expect(registry.get(id)).toBeUndefined();
-    expect(registry.getAll()).toHaveLength(43);
+    expect(registry.getAll()).toHaveLength(44);
   });
 });

@@ -38,6 +38,7 @@ export interface WorkReconciliationResult {
 }
 
 const SOURCE_PRIORITY_ORDER: Record<string, number> = {
+  mediocretoons: 100,
   nexus: 80,
   manhastro: 60,
   mangaflix: 40,
