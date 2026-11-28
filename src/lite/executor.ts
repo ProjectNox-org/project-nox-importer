@@ -557,7 +557,7 @@ export class LiteExecutor {
     if (!this.performanceTracker || this.fairDemandSources.size <= 1) {
       return this.effectiveChapterAdmissionCap;
     }
-    const baseSlowReserve = Math.max(2, Math.floor(this.effectiveChapterAdmissionCap * 0.25));
+    const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.15));
     if (!this.fairDemandCounts) {
       return this.hasPrimaryAlternative() ? Math.min(this.effectiveChapterAdmissionCap, baseSlowReserve) : this.effectiveChapterAdmissionCap;
     }
@@ -664,7 +664,7 @@ export class LiteExecutor {
 
     const primaryMaxNeed = primaryEntries.reduce((sum, e) => sum + e.maximum, 0);
     const slowMaxNeed = slowEntries.reduce((sum, e) => sum + e.maximum, 0);
-    const baseSlowReserve = Math.max(2, Math.floor(this.effectiveChapterAdmissionCap * 0.25));
+    const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.15));
     const fastDemandStrong = primaryMaxNeed > this.effectiveChapterAdmissionCap - baseSlowReserve;
     const effectiveSlowBudget = Math.min(
       slowMaxNeed,
@@ -1390,6 +1390,7 @@ export class LiteExecutor {
                   };
                   const response = await fetch(url, { headers: imageHeaders, signal: transferSignal });
                   if (!response.ok) {
+                    void response.body?.cancel().catch(() => {});
                     if (response.status === 429 && host) this.sourceRateLimiter.handle429(host, response.headers.get('retry-after'));
                     const error = sourceFailure(new Error(`PAGE_HTTP_${response.status}`));
                     error.retryAfter = Number(response.headers.get('retry-after') || 0);
