@@ -223,4 +223,24 @@ describe('Gate G3 — Adaptive WebP Optimizer, ProcessMedia & Site Protection', 
     expect(optJpeg.encodeMs).toBe(0);
     expect(optJpeg.mime).toBe('image/jpeg');
   });
+
+  it('bypasses Sharp native encoding under >=460 MiB RSS pressure and tightens 624 MiB REDUCED/CRITICAL thresholds', async () => {
+    const heavyPng = await makeLargeSyntheticMangaPng(400, 600);
+    const originalMemUsage = process.memoryUsage;
+    const fakeUsage = () => ({
+      rss: 470 * 1024 * 1024,
+      heapUsed: 80 * 1024 * 1024,
+      heapTotal: 110 * 1024 * 1024,
+      external: 12 * 1024 * 1024,
+      arrayBuffers: 8 * 1024 * 1024,
+    });
+    vi.spyOn(process, 'memoryUsage').mockImplementation(fakeUsage as typeof originalMemUsage);
+
+    const opt = await optimizePageToWebp(heavyPng, { pageCount: 20 });
+    expect(opt.reencoded).toBe(false);
+    expect(opt.skippedReason).toBe('RSS_PRESSURE_BYPASS');
+    expect(opt.encodeMs).toBe(0);
+    expect(opt.mime).toBe('image/png');
+    vi.restoreAllMocks();
+  });
 });

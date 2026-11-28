@@ -42,4 +42,43 @@ describe('V3 throughput optimization guarantees', () => {
       maxPagesPerChapter: 6,
     });
   });
+
+  it('enforces 624 MiB REDUCED (36 MiB) / CRITICAL (505 MiB) bounds and OOM-safe Discloud malloc flags', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { AsyncSemaphore } = await import('../src/core/concurrency.js');
+    const { PageByteBudget } = await import('../src/lite/page-byte-budget.js');
+    const { LiteMemoryPressureGuard } = await import('../src/lite/memory-pressure.js');
+
+    const discloudCfg = readFileSync(new URL('../discloud.config', import.meta.url), 'utf8');
+    expect(discloudCfg).toContain('MALLOC_MMAP_THRESHOLD_=65536');
+    expect(discloudCfg).toContain('MALLOC_TRIM_THRESHOLD_=65536');
+    expect(discloudCfg).toContain('WEBP_MAX_CONCURRENT=1');
+
+    const MIB = 1024 * 1024;
+    const buffers = new AsyncSemaphore(28, 'test-624-buffers');
+    const bytes = new PageByteBudget(64 * MIB);
+    const guard = new LiteMemoryPressureGuard(buffers, bytes, 28, 64 * MIB, 624);
+
+    const reduced = guard.sample({
+      rss: 455 * MIB,
+      heapUsed: 90 * MIB,
+      heapTotal: 120 * MIB,
+      external: 16 * MIB,
+      arrayBuffers: 10 * MIB,
+    });
+    expect(reduced.state).toBe('REDUCED');
+    expect(buffers.capacity).toBe(14);
+    expect(bytes.capacityBytes).toBe(36 * MIB);
+
+    const critical = guard.sample({
+      rss: 508 * MIB,
+      heapUsed: 90 * MIB,
+      heapTotal: 120 * MIB,
+      external: 16 * MIB,
+      arrayBuffers: 10 * MIB,
+    });
+    expect(critical.state).toBe('CRITICAL');
+    expect(buffers.capacity).toBe(1);
+    expect(bytes.capacityBytes).toBe(20 * MIB);
+  });
 });

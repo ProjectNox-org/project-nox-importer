@@ -84,14 +84,15 @@ export class LiteMemoryPressureGuard {
         this.pageBuffers = pageBuffers;
         this.pageBytes = pageBytes;
         const extraMiB = Math.max(0, Math.min(1024, Math.floor(containerRamMiB) - BASELINE_CONTAINER_RAM_MIB));
-        this.normalRssMiB = NORMAL_RSS_MIB + Math.round(extraMiB * 0.88);
-        this.reducedRecoveryRssMiB = extraMiB > 0 ? this.normalRssMiB - 25 : REDUCED_RECOVERY_RSS_MIB;
-        this.criticalRssMiB = CRITICAL_RSS_MIB + Math.round(extraMiB * 0.90);
-        this.criticalRecoveryRssMiB = extraMiB > 0 ? this.criticalRssMiB - 25 : CRITICAL_RECOVERY_RSS_MIB;
-        this.retainedRssMetadataMaxMiB = extraMiB > 0 ? this.criticalRssMiB + 20 : RETAINED_RSS_METADATA_MAX_MIB;
+        const is600Plus = containerRamMiB >= 600;
+        this.normalRssMiB = is600Plus ? 450 : NORMAL_RSS_MIB;
+        this.reducedRecoveryRssMiB = is600Plus ? 425 : REDUCED_RECOVERY_RSS_MIB;
+        this.criticalRssMiB = is600Plus ? 505 : CRITICAL_RSS_MIB;
+        this.criticalRecoveryRssMiB = is600Plus ? 475 : CRITICAL_RECOVERY_RSS_MIB;
+        this.retainedRssMetadataMaxMiB = is600Plus ? 525 : RETAINED_RSS_METADATA_MAX_MIB;
         this.idleGcRssMiB = 330 + Math.round(extraMiB * 0.75);
-        this.reducedPageBufferCap = containerRamMiB >= 600 ? 48 : 40;
-        this.reducedPageByteCap = (containerRamMiB >= 600 ? 64 : 48) * MIB;
+        this.reducedPageBufferCap = is600Plus ? 48 : 40;
+        this.reducedPageByteCap = (is600Plus ? 64 : 48) * MIB;
         this.normalPageBufferCapacity = normalPageBufferCapacity;
         this.normalPageByteCapacity = normalPageByteCapacity;
         this.snapshotValue = this.buildSnapshot(process.memoryUsage());
@@ -199,6 +200,12 @@ export class LiteMemoryPressureGuard {
                 return {
                     pageBufferCapacity: Math.max(1, Math.floor(this.normalPageBufferCapacity / 2)),
                     pageByteCapacity: Math.min(this.normalPageByteCapacity, 32 * MIB),
+                };
+            }
+            if (this.normalPageByteCapacity <= this.reducedPageByteCap) {
+                return {
+                    pageBufferCapacity: Math.max(4, Math.floor(this.normalPageBufferCapacity / 2)),
+                    pageByteCapacity: Math.min(this.normalPageByteCapacity, 36 * MIB),
                 };
             }
             return {

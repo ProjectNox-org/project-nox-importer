@@ -2170,6 +2170,9 @@ export class ImporterLiteRuntime {
             return 0;
         if (this.metadataReplayV4Exclusive.enabled || this.shouldPauseLowPriorityMetadata())
             return 0;
+        const mem = this.refreshMemoryPressure();
+        if (mem.state !== 'NORMAL' || mem.rssMiB >= 420)
+            return 0;
         if (this.hasSustainedSourceMetadataPoolPressure())
             return 0;
         const hasImmediate = this.pendingImmediateCoverVisionWorkIds.size > 0;

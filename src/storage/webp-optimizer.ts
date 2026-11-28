@@ -286,6 +286,23 @@ export async function optimizePageToWebp(
     };
   }
 
+  // Under high RSS on a 624 MiB container, skip native libvips allocations for already-valid images <= 8 MB
+  if (process.memoryUsage().rss >= 460 * 1024 * 1024 && bytesIn <= 8_000_000) {
+    return {
+      bytes: inputBytes,
+      info: preInfo,
+      mime: preInfo.mime,
+      bytesIn,
+      bytesOut: bytesIn,
+      encodeMs: 0,
+      qualityUsed: null,
+      reencoded: false,
+      hasAlpha: false,
+      animated: false,
+      skippedReason: 'RSS_PRESSURE_BYPASS',
+    };
+  }
+
   const t0 = performance.now();
   const useSequentialRead = pixels > 2_000_000 || bytesIn > 600_000;
   const sharpOpts = { limitInputPixels: 32_000_000, ...(useSequentialRead ? { sequentialRead: true } : {}) };
