@@ -190,6 +190,11 @@ export class MangoToonsAdapter {
             status = 'ONGOING';
         const genres = (w.tags || []).map((t) => typeof t === 'string' ? t : t.nome || t.name).filter(Boolean);
         const alternativeTitles = explicitAlternativeTitles(w.titulo_alternativo ?? w.titulos_alternativos ?? w.titulo_alternative ?? w.nome_alternativo ?? w.outros_nomes ?? w.obr_outros_nomes ?? w.alternative_titles ?? w.alternativeTitles, title);
+        const isExplicitAdult = w.adulto === true ||
+            w.is_adult === true ||
+            w.nsfw === true ||
+            Number(w.idade || w.age_rating || 0) >= 18 ||
+            ['ADULT_18', 'PORNOGRAPHIC', 'EROTICA', 'ADULT', 'NSFW', '18+', '+18'].includes(String(w.content_rating || w.classificacao || '').trim().toUpperCase());
         return {
             sourceWorkId: String(w.id || sourceWorkId),
             title,
@@ -198,6 +203,7 @@ export class MangoToonsAdapter {
             synopsis: w.descricao || undefined,
             kind,
             status,
+            ageRating: isExplicitAdult ? 18 : (Number(w.idade || w.age_rating) || undefined),
             genres,
             alternativeTitles: alternativeTitles.length ? alternativeTitles : undefined,
             raw: w,

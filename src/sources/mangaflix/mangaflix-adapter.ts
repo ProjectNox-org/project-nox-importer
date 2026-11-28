@@ -19,6 +19,11 @@ type MangaFlixWorkPayload = {
   poster?: { default_url?: string };
   genres?: Array<{ name: string }>;
   content_type?: string;
+  is_adult?: boolean;
+  adult?: boolean;
+  nsfw?: boolean;
+  content_rating?: string;
+  age_rating?: number;
   chapters?: Array<{
     _id: string;
     name?: string;
@@ -242,6 +247,15 @@ export class MangaFlixAdapter implements SourceAdapter {
       }
     }
 
+    const isExplicitAdult =
+      data.is_adult === true ||
+      data.adult === true ||
+      data.nsfw === true ||
+      Number(data.age_rating || 0) >= 18 ||
+      ['ADULT_18', 'PORNOGRAPHIC', 'EROTICA', 'ADULT', 'NSFW', '18+', '+18'].includes(
+        String(data.content_rating || '').trim().toUpperCase(),
+      );
+
     return {
       sourceWorkId: data._id,
       title: primaryTitle,
@@ -252,6 +266,7 @@ export class MangaFlixAdapter implements SourceAdapter {
       kind,
       status: 'ONGOING',
       language: 'pt-BR',
+      ageRating: isExplicitAdult ? 18 : data.age_rating,
       genres: data.genres?.map((g) => g.name) || [],
       alternativeTitles: alternativeTitles.length ? alternativeTitles : undefined,
       raw: data,

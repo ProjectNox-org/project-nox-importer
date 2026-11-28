@@ -5,6 +5,7 @@ import { LITE_PRIORITY_RANK } from './types.js';
 import { parseCanonicalChapterKey } from './chapter-identity.js';
 import { DIVERSITY_HISTORY_SETTINGS_KEY, DiversitySelectionHistory, normalizeDynamicTaxonomyTags, } from './dynamic-diversity-history.js';
 import { STORED_MAPPING_ALIAS_FIELDS, STORED_MAPPING_TAG_FIELDS } from './mapping-metadata.js';
+import { ADULT_ONLY_SOURCES } from '../core/content-rating.js';
 /**
  * Older catalog passes could put two legacy mappings for one canonical chapter
  * in a single UPSERT. PostgreSQL/YSQL rejects that statement before its
@@ -4868,6 +4869,12 @@ export class LiteRepository {
             // same read and still could not protect the gap before replacement.
             await client.query('SELECT public.importer_replace_pages($1::uuid,$2::jsonb)', [input.chapterId, JSON.stringify(pageRows)]);
             const importTaskId = typeof input.task.payload.importTaskId === 'string' ? input.task.payload.importTaskId : null;
+            const servingSource = typeof input.task.checkpoint?.selectedSource === 'string' && input.task.checkpoint.selectedSource.trim()
+                ? input.task.checkpoint.selectedSource.trim()
+                : typeof input.task.payload.source === 'string' && input.task.payload.source.trim()
+                    ? input.task.payload.source.trim()
+                    : null;
+            const isAdultOnlyServingSource = Boolean(servingSource && ADULT_ONLY_SOURCES.has(servingSource.toLowerCase()));
             // Keep the Reader-visible transition, event and task fence in one
             // statement. The existing transaction remains the rollback boundary:
             // if the final lease fence loses, none of these public writes commit.
@@ -4898,7 +4905,38 @@ export class LiteRepository {
           SELECT $1::uuid,p.published_at,clock_timestamp(),date_trunc('minute',p.published_at),$2,$3,$4::uuid,$5
           FROM publication p ON CONFLICT(chapter_id) DO NOTHING
         ), work_row AS (
-          UPDATE works SET published=true,
+          UPDATE works SET
+            published=CASE
+              WHEN $9::boolean THEN true
+              WHEN works.content_rating = 'ADULT_18' THEN true
+              WHEN COALESCE(works.metadata_provenance->'content_rating'->>'status', '') IN ('PENDING_VERIFICATION', 'CONFLICT_REVIEW') THEN works.published
+              ELSE true
+            END,
+            content_rating=CASE
+              WHEN $9::boolean AND works.content_rating <> 'ADULT_18' THEN 'ADULT_18'
+              ELSE works.content_rating
+            END,
+            age_rating=CASE
+              WHEN ($9::boolean OR works.content_rating = 'ADULT_18') AND COALESCE(works.age_rating, 0) < 18 THEN 18
+              ELSE works.age_rating
+            END,
+            metadata_provenance=CASE
+              WHEN $9::boolean AND works.content_rating <> 'ADULT_18' THEN
+                jsonb_set(
+                  COALESCE(works.metadata_provenance, '{}'::jsonb),
+                  '{content_rating}',
+                  jsonb_build_object(
+                    'source', $3::text,
+                    'evidence_type', 'ADULT_ONLY_SOURCE',
+                    'confidence', 0.99,
+                    'status', 'CONFIRMED',
+                    'reconciliation_outcome', 'UPGRADED_ON_PUBLISH',
+                    'verified_at', to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+                  ),
+                  true
+                )
+              ELSE works.metadata_provenance
+            END,
             latest_chapter_published_at=GREATEST(COALESCE(latest_chapter_published_at,p.published_at),p.published_at),
             updated_at=now()
           FROM publication p WHERE works.id=$4::uuid
@@ -4912,8 +4950,8 @@ export class LiteRepository {
           WHERE t.id=$7::uuid AND t.state='RUNNING' AND t.lease_owner=$8 AND t.lease_until>now()
           RETURNING t.work_key
         ) SELECT count(*)::int AS done, (SELECT work_key FROM done LIMIT 1) AS work_key FROM done`, [input.chapterId, input.fresh,
-                typeof input.task.payload.source === 'string' ? input.task.payload.source : null,
-                input.workId, LITE_PRIORITY_RANK[input.task.priority], importTaskId, input.task.id, input.workerId]);
+                servingSource,
+                input.workId, LITE_PRIORITY_RANK[input.task.priority], importTaskId, input.task.id, input.workerId, isAdultOnlyServingSource]);
             // The CTE retains the final lease fence. Throwing rolls back the page
             // replacement too, so a stale owner can never leave a visible chapter
             // with an unfinished durable PUBLISH task.

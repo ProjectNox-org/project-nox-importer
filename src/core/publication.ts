@@ -379,15 +379,28 @@ export class PublicationBarrier {
 
         // 1. Fetch current work details for cover/publication verification
         const workRes = await client.query(
-          'SELECT id, title, slug, cover_id, published, latest_chapter_published_at FROM works WHERE id = $1::uuid',
+          'SELECT id, title, slug, cover_id, published, latest_chapter_published_at, content_rating, metadata_provenance FROM works WHERE id = $1::uuid',
           [workId]
         );
         const currentWork = workRes.rows[0];
+        const ratingProvenanceStatus = String(
+          currentWork?.metadata_provenance?.content_rating?.status || ''
+        ).toUpperCase();
+        const isRatingUnverifiedHold =
+          currentWork?.content_rating !== 'ADULT_18' &&
+          (ratingProvenanceStatus === 'PENDING_VERIFICATION' ||
+            ratingProvenanceStatus === 'CONFLICT_REVIEW');
 
         // 2. Determine shouldPublishWork
         let shouldPublishWork = false;
         if (currentWork?.published === true) {
           shouldPublishWork = true;
+        } else if (isRatingUnverifiedHold) {
+          this.logger.warn('Work content_rating is pending verification/conflict review, publication barrier withheld published=true', {
+            workId,
+            contentRating: currentWork?.content_rating ?? null,
+            ratingProvenanceStatus,
+          });
         } else if (currentWork?.cover_id && currentWork.title && currentWork.slug) {
           const coverRes = await client.query(
             'SELECT id, storage_ready, bytes FROM media WHERE id = $1::uuid',

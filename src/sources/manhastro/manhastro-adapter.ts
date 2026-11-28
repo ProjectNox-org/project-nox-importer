@@ -322,6 +322,11 @@ export class ManhastroAdapter implements SourceAdapter {
         titulo_alternative?: string[] | null;
         categoria?: string | null;
         status?: string | null;
+        adulto?: boolean | number | string | null;
+        is_adult?: boolean | null;
+        nsfw?: boolean | null;
+        content_rating?: string | null;
+        age_rating?: number | null;
       }>;
     }>(url);
 
@@ -355,6 +360,17 @@ export class ManhastroAdapter implements SourceAdapter {
     else if (st.includes('cancel')) status = 'CANCELLED';
     else if (st.includes('ongo') || st.includes('andamento') || st.includes('releasing') || st.includes('ativo') || st.includes('lanc')) status = 'ONGOING';
 
+    const isExplicitAdult =
+      item.adulto === true ||
+      item.adulto === 1 ||
+      String(item.adulto || '').toLowerCase() === 'true' ||
+      item.is_adult === true ||
+      item.nsfw === true ||
+      Number(item.age_rating || 0) >= 18 ||
+      ['ADULT_18', 'PORNOGRAPHIC', 'EROTICA', 'ADULT', 'NSFW', '18+', '+18'].includes(
+        String(item.content_rating || '').trim().toUpperCase(),
+      );
+
     return {
       sourceWorkId: String(item.manga_id),
       title,
@@ -364,6 +380,7 @@ export class ManhastroAdapter implements SourceAdapter {
       kind,
       status,
       language: 'pt-BR',
+      ageRating: isExplicitAdult ? 18 : (item.age_rating ?? undefined),
       genres: item.generos || [],
       alternativeTitles,
       raw: item,

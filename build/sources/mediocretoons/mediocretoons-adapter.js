@@ -107,10 +107,10 @@ function extractAgeRating(payload, tagNames) {
         return 18;
     const fmt = String(payload.formato_nome || payload.formato?.nome || payload.obr_formato || '').toLowerCase();
     const tagsLower = tagNames.map((t) => t.toLowerCase());
-    if (fmt.includes('hentai') || fmt.includes('adult') || tagsLower.some((t) => /(hentai|porn|erotic|nsfw|\+18|18\+)/.test(t))) {
+    if (fmt.includes('hentai') || fmt.includes('adult') || tagsLower.some((t) => /^(?:hentai|pornhwa|smut|nsfw|\+18|18\+|adulto\s*\+?18)$/i.test(t.trim()))) {
         return 18;
     }
-    return 14;
+    return undefined;
 }
 export function resolveMediocreCoverUrl(cdnUrl, workId, imagePath) {
     const raw = typeof imagePath === 'string' ? imagePath.trim() : '';
@@ -437,6 +437,7 @@ export class MediocreToonsAdapter {
             kind,
             status: mapStatus(data.obr_status ?? data.status?.nome ?? data.status),
             ageRating,
+            contentRating: ageRating !== undefined ? (ageRating >= 18 ? 'ADULT_18' : 'GENERAL') : undefined,
             language: 'pt-BR',
             edition: 'default',
             genres,
@@ -446,7 +447,7 @@ export class MediocreToonsAdapter {
                 obr_id: data.obr_id ?? data.id ?? null,
                 obr_status: data.obr_status ?? data.status ?? null,
                 formato: rawFormat ?? null,
-                contentRating: ageRating >= 18 ? 'ADULT_18' : 'GENERAL',
+                ...(ageRating !== undefined ? { contentRating: ageRating >= 18 ? 'ADULT_18' : 'GENERAL', age_rating: ageRating } : {}),
                 language: 'pt-BR',
                 tags: genres,
                 alternativeTitles,

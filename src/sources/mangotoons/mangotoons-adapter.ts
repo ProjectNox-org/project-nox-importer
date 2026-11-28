@@ -216,6 +216,15 @@ export class MangoToonsAdapter implements SourceAdapter {
       title,
     );
 
+    const isExplicitAdult =
+      w.adulto === true ||
+      w.is_adult === true ||
+      w.nsfw === true ||
+      Number(w.idade || w.age_rating || 0) >= 18 ||
+      ['ADULT_18', 'PORNOGRAPHIC', 'EROTICA', 'ADULT', 'NSFW', '18+', '+18'].includes(
+        String(w.content_rating || w.classificacao || '').trim().toUpperCase(),
+      );
+
     return {
       sourceWorkId: String(w.id || sourceWorkId),
       title,
@@ -224,6 +233,7 @@ export class MangoToonsAdapter implements SourceAdapter {
       synopsis: w.descricao || undefined,
       kind,
       status,
+      ageRating: isExplicitAdult ? 18 : (Number(w.idade || w.age_rating) || undefined),
       genres,
       alternativeTitles: alternativeTitles.length ? alternativeTitles : undefined,
       raw: w,

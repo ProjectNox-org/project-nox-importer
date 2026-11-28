@@ -1,15 +1,11 @@
 import { Logger } from './logger.js';
+import { ADULT_ONLY_SOURCES, classifyWorkContentRating, reconcileContentRating, } from './content-rating.js';
 import { decodeHtmlEntities } from '../sources/common/html-utils.js';
 import { evaluateMetadataMatchEvidence, matchWorkCandidate, getCanonicalSynonyms } from './matching.js';
 import { CANONICAL_ADULT_TAG_NAME, CANONICAL_ADULT_TAG_SLUG, canonicalAdultTagName } from './tag-normalization.js';
 import { mergeAlternativeTitles } from './alternative-titles.js';
 import { isConsecratedProperTitle, isProtectedEditorialProvenance, isPtBrTitle, OWNER_EDITORIAL_TITLE_PREFERENCES, resolveAutomaticPtBrTitlePromotion, } from './ptbr-title-localization.js';
-export const ADULT_SOURCES = new Set([
-    'hanamiheaven',
-    'hipercool',
-    'instahentai',
-    'megahentai',
-]);
+export const ADULT_SOURCES = ADULT_ONLY_SOURCES;
 export function computeCanonicalChapterKey(chapterNumber, chapterTitle) {
     const num = typeof chapterNumber === 'number' ? chapterNumber : parseFloat(String(chapterNumber));
     const normalizedNumber = isNaN(num) || num < 0 ? 0 : Number(num.toFixed(4));
@@ -798,9 +794,16 @@ export class DeduplicationEngine {
                 };
             }
             const now = new Date().toISOString();
-            const isAdultSource = ADULT_SOURCES.has(source) || candidate.contentRating === 'ADULT_18';
-            const contentRating = isAdultSource ? 'ADULT_18' : (candidate.contentRating || 'GENERAL');
-            const ageRating = isAdultSource ? Math.max(18, candidate.ageRating ?? 18) : (candidate.ageRating ?? 12);
+            const ratingCls = classifyWorkContentRating({
+                source,
+                ageRating: candidate.ageRating,
+                contentRating: candidate.contentRating,
+                genres: candidate.genres,
+                rawMetadata: candidate.rawMetadata,
+            });
+            const isAdultSource = ratingCls.decision === 'CONFIRMED_ADULT_18';
+            const contentRating = ratingCls.contentRating;
+            const ageRating = ratingCls.ageRating;
             const validKinds = new Set(['MANGA', 'MANHWA', 'MANHUA', 'WEBTOON']);
             const validStatuses = new Set(['ONGOING', 'COMPLETED', 'HIATUS', 'CANCELLED']);
             const safeKind = candidate.kind && validKinds.has(candidate.kind) ? candidate.kind : 'MANHWA';
@@ -821,7 +824,22 @@ export class DeduplicationEngine {
             if (candidate.year)
                 initialProv.year = { source, updated_at: now };
             initialProv.age_rating = { source, updated_at: now };
-            initialProv.content_rating = { source, updated_at: now };
+            initialProv.content_rating = {
+                source,
+                source_work_id: sourceWorkId,
+                rating: ratingCls.decision === 'UNKNOWN' ? 'UNKNOWN' : contentRating,
+                status: ratingCls.status,
+                confidence: ratingCls.confidence,
+                evidence_type: ratingCls.evidenceType,
+                signals: ratingCls.matchedSignals,
+                verified_at: now,
+                reconciliation_outcome: ratingCls.decision === 'CONFIRMED_ADULT_18'
+                    ? 'CONFIRMED_ADULT_18'
+                    : ratingCls.decision === 'CONFIRMED_GENERAL'
+                        ? 'CONFIRMED_GENERAL'
+                        : 'PENDING_VERIFICATION',
+                updated_at: now,
+            };
             if (isAdultSource) {
                 initialProv.adult_source = { source, updated_at: now };
             }
@@ -944,8 +962,27 @@ export class DeduplicationEngine {
         };
         const updates = {};
         const now = new Date().toISOString();
-        const isAdultCandidate = ADULT_SOURCES.has(source) || candidate.contentRating === 'ADULT_18';
+        const incomingRatingCls = classifyWorkContentRating({
+            source,
+            ageRating: candidate.ageRating,
+            contentRating: candidate.contentRating,
+            genres: candidate.genres,
+            rawMetadata: candidate.rawMetadata,
+        });
+        const ratingReconciled = reconcileContentRating({
+            workId,
+            contentRating: work.content_rating,
+            ageRating: work.age_rating,
+            metadataProvenance: work.metadata_provenance || {},
+        }, {
+            source,
+            sourceWorkId: candidate.sourceWorkId,
+            classification: incomingRatingCls,
+            verifiedAt: now,
+        });
+        const isAdultCandidate = incomingRatingCls.decision === 'CONFIRMED_ADULT_18';
         const isCurrentlyAdult = work.content_rating === 'ADULT_18';
+        const isEffectiveAdult = ratingReconciled.nextContentRating === 'ADULT_18';
         const canUpdateField = (fieldName, candidateValue) => {
             // 1. Never replace valid data with null/undefined/empty
             if (candidateValue === null || candidateValue === undefined || candidateValue === '')
@@ -1001,17 +1038,19 @@ export class DeduplicationEngine {
             // Sources cannot overwrite populated fields.
             return false;
         };
-        // Adult rating promotion & monotonicity
-        if (isAdultCandidate) {
-            if (!isCurrentlyAdult) {
-                updates.content_rating = 'ADULT_18';
-                prov.content_rating = { source, updated_at: now };
+        // Adult rating promotion, monotonicity, conflict tracking & provenance
+        let provenanceRatingUpdated = false;
+        if (Object.keys(ratingReconciled.provenancePatch).length > 0) {
+            Object.assign(prov, ratingReconciled.provenancePatch);
+            provenanceRatingUpdated = true;
+        }
+        if (ratingReconciled.shouldUpdate) {
+            if (ratingReconciled.nextContentRating !== work.content_rating) {
+                updates.content_rating = ratingReconciled.nextContentRating;
             }
-            if ((work.age_rating || 0) < 18) {
-                updates.age_rating = 18;
-                prov.age_rating = { source, updated_at: now };
+            if (ratingReconciled.nextAgeRating !== work.age_rating) {
+                updates.age_rating = ratingReconciled.nextAgeRating;
             }
-            prov.adult_source = { source, updated_at: now };
         }
         // Title
         if (candidate.title && canUpdateField('title', candidate.title.trim())) {
@@ -1100,9 +1139,9 @@ export class DeduplicationEngine {
             updates.year = candidate.year;
             prov.year = { source, updated_at: now };
         }
-        // Age Rating
-        if (candidate.ageRating !== undefined && candidate.ageRating !== null && canUpdateField('age_rating', candidate.ageRating)) {
-            const targetAge = (isCurrentlyAdult || isAdultCandidate) ? Math.max(18, candidate.ageRating) : candidate.ageRating;
+        // Age Rating (never downgrade below 18 for ADULT_18 works)
+        if (candidate.ageRating !== undefined && candidate.ageRating !== null && !updates.age_rating && canUpdateField('age_rating', candidate.ageRating)) {
+            const targetAge = isEffectiveAdult ? Math.max(18, candidate.ageRating) : candidate.ageRating;
             updates.age_rating = targetAge;
             prov.age_rating = { source, updated_at: now };
         }
@@ -1215,8 +1254,8 @@ export class DeduplicationEngine {
                 }
             }
         }
-        // Commit updates if any field changed
-        if (Object.keys(updates).length > 0) {
+        // Commit updates if any field or rating provenance changed
+        if (Object.keys(updates).length > 0 || provenanceRatingUpdated) {
             const { error: updateErr } = await this.supabase
                 .from('works')
                 .update({
@@ -1232,12 +1271,12 @@ export class DeduplicationEngine {
                 this.logger.info('Updated work metadata with precedence', {
                     workId,
                     source,
-                    updatedFields: Object.keys(updates),
+                    updatedFields: [...Object.keys(updates), ...(provenanceRatingUpdated ? ['metadata_provenance.content_rating'] : [])],
                 });
             }
         }
         // Always sync canonical tags and upstream genres safely
-        const tagsAdded = await this.syncWorkTags(workId, candidate, isCurrentlyAdult || isAdultCandidate, updates.kind || work.kind, source);
+        const tagsAdded = await this.syncWorkTags(workId, candidate, isEffectiveAdult, updates.kind || work.kind, source);
         return { aliasesAdded, tagsAdded };
     }
     /**

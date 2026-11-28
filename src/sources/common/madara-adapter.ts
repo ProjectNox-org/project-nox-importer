@@ -307,6 +307,10 @@ export class MadaraAdapter implements SourceAdapter {
       alternativeTitles = lines.map(s => decodeHtmlEntities(stripHtml(s).trim())).filter(s => s.length >= 1 && !/^(?:n\/a|none|sem\s+t[ií]tulo|-)$/i.test(s));
     }
 
+    const isExplicitAdultHtml =
+      /class="[^"]*\b(?:manga-title-badges\s+adult|adult-badge|badge-18|nsfw-badge)\b[^"]*"/i.test(html) ||
+      /class="[^"]*summary-heading[^"]*"[\s\S]{0,120}(?:Classifica[çc][ãa]o|Age\s*Rating|Conte[úu]do\s*Adulto)[\s\S]{0,200}(?:\+18|18\+|ADULTO|NSFW|ADULT)/i.test(html);
+
     return {
       sourceWorkId,
       slug: slugify(sourceWorkId),
@@ -316,8 +320,10 @@ export class MadaraAdapter implements SourceAdapter {
       author,
       artist,
       status,
+      ageRating: isExplicitAdultHtml ? 18 : undefined,
       genres: genres.length > 0 ? Array.from(new Set(genres)) : undefined,
       alternativeTitles: alternativeTitles.length > 0 ? alternativeTitles : undefined,
+      raw: isExplicitAdultHtml ? { adult_badge: true } : undefined,
     };
   }
 

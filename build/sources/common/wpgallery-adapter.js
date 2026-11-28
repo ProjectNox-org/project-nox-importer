@@ -1,5 +1,6 @@
 import { HostRateLimiter } from '../../core/rate-limiter.js';
 import { Logger } from '../../core/logger.js';
+import { ADULT_ONLY_SOURCES } from '../../core/content-rating.js';
 import { slugify, decodeHtmlEntities, stripHtml } from './html-utils.js';
 const cleanMetadataValue = (value) => {
     if (typeof value !== 'string')
@@ -190,6 +191,11 @@ export class WpGalleryAdapter {
             const fallbackCoverUrl = [contentCoverUrl, yoastCoverUrl].find((u) => u && u !== coverUrl) || undefined;
             const genres = extractWpGenres(p);
             const alternativeTitles = extractWpAlternativeTitles(p);
+            const isAdultSource = ADULT_ONLY_SOURCES.has(this.id);
+            const rawPayload = {
+                ...(fallbackCoverUrl ? { fallbackCoverUrl } : {}),
+                ...(isAdultSource ? { contentRating: 'ADULT_18', adulto: true } : {}),
+            };
             const details = {
                 sourceWorkId,
                 title,
@@ -197,9 +203,11 @@ export class WpGalleryAdapter {
                 coverUrl,
                 synopsis,
                 status: 'UNKNOWN',
+                ageRating: isAdultSource ? 18 : undefined,
+                contentRating: isAdultSource ? 'ADULT_18' : undefined,
                 genres: genres.length ? genres : undefined,
                 alternativeTitles: alternativeTitles.length ? alternativeTitles : undefined,
-                raw: fallbackCoverUrl ? { fallbackCoverUrl } : undefined,
+                raw: Object.keys(rawPayload).length ? rawPayload : undefined,
             };
             const chapters = [
                 {
