@@ -2777,23 +2777,42 @@ export class LiteRepository {
         }
         // Reconcile any un-pinned P1_ACTIVE works that now have zero pending chapter tasks so
         // completed v7 cross-source verifications graduate promptly to P1_COMPLETED / P0_ACTIVE or P1_BLOCKED.
-        const pendingGraduation = await metaDb.query(`
-      SELECT l.work_id::text AS work_id
-      FROM public.importer_work_lifecycle l
-      WHERE l.stage = 'P1_ACTIVE'
-        AND l.p1_completed = false
-        AND l.p1_blocked = false
-        AND l.p1_cohort_pinned_at IS NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM importer_lite_tasks t
-          WHERE t.work_key = ('work:' || l.work_id::text)
-            AND t.monitoring = false
-            AND t.state IN ('RUNNING', 'READY', 'RETRY_WAIT')
-            AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-        )
-      ORDER BY l.updated_at ASC
-      LIMIT 8
-    `);
+        // Prioritize works whose cross-source task is already DONE (or not yet created) so READY/RETRY_WAIT
+        // cross-source scans never starve completed works out of a small LIMIT window.
+        const pendingGraduation = await metaDb.query(`SELECT l.work_id::text AS work_id
+       FROM public.importer_work_lifecycle l
+       WHERE l.stage = 'P1_ACTIVE'
+         AND l.p1_completed = false
+         AND l.p1_blocked = false
+         AND l.p1_cohort_pinned_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM importer_lite_tasks t
+           WHERE t.work_key = ('work:' || l.work_id::text)
+             AND t.monitoring = false
+             AND (
+               (t.state IN ('RUNNING', 'READY', 'RETRY_WAIT') AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH'))
+               OR (t.state IN ('READY', 'RUNNING', 'RETRY_WAIT') AND t.task_type = 'CATALOG' AND t.base_priority = 2 AND t.payload ? 'historicalP1Backfill')
+             )
+         )
+         AND (
+           EXISTS (
+             SELECT 1 FROM importer_lite_tasks cs
+             WHERE cs.idempotency_key = ($1 || l.work_id::text)
+               AND cs.state = 'DONE'
+           )
+           OR NOT EXISTS (
+             SELECT 1 FROM importer_lite_tasks cs
+             WHERE cs.idempotency_key = ($1 || l.work_id::text)
+           )
+         )
+       ORDER BY
+         (CASE WHEN EXISTS (
+           SELECT 1 FROM importer_lite_tasks cs
+           WHERE cs.idempotency_key = ($1 || l.work_id::text)
+             AND cs.state = 'DONE'
+         ) THEN 0 ELSE 1 END) ASC,
+         l.updated_at ASC
+       LIMIT 24`, [METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX]);
         for (const row of pendingGraduation.rows || []) {
             if (row.work_id) {
                 await this.reconcileP1CohortWorkLifecycle(String(row.work_id)).catch(() => { });
@@ -5480,7 +5499,7 @@ export class LiteRepository {
             await client.query('COMMIT');
             this.invalidateP1BacklogCache();
             if (recoverSourceCooldowns && recoverLegacyMaintenance && typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
-                await this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 25).catch(() => 0);
+                await this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 250).catch(() => 0);
             }
             const leaseRetries = leases.rows.filter((row) => row.state === 'RETRY_WAIT').length;
             const readyRetries = retries.rows.filter((row) => row.state === 'READY').length + (dueMonitors.rowCount || 0);

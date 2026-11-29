@@ -301,4 +301,25 @@ describe('P1 multi-source automatic fallback & equivalent P1 -> P0 completion', 
     expect(await repo.reconcileP1CohortWorkLifecycle(wId)).toBe('P1_BLOCKED');
     expect(lifecycleWrites.at(-1)?.params[1]).toBe('EXCLUSIVE_CHAPTERS_UNAVAILABLE_SOURCE');
   });
+
+  it('unblocks P1 graduation queue by selecting cs.state = DONE works instead of stalling behind pending READY cross-source checks', async () => {
+    const gradQueries: Array<{ sql: string; params: any[] }> = [];
+    const repo = new LiteRepository({
+      query: vi.fn(async (sql: string, params: any[] = []) => {
+        if (sql.includes('pending_graduation') || sql.includes('p1_cohort_pinned_at IS NULL')) {
+          gradQueries.push({ sql, params });
+          return { rows: [{ work_id: '66666666-6666-4666-8666-666666666666' }] };
+        }
+        return { rows: [] };
+      }),
+    } as any);
+    const reconcileSpy = vi.spyOn(repo, 'reconcileP1CohortWorkLifecycle').mockResolvedValue('P1_COMPLETED');
+
+    await (repo as any).persistPinnedCohortAndCrossSourceChecks([]);
+    expect(gradQueries).toHaveLength(1);
+    expect(gradQueries[0].sql).toContain("cs.state = 'DONE'");
+    expect(gradQueries[0].sql).toContain('LIMIT 24');
+    expect(gradQueries[0].params[0]).toContain('lite:metadata:cross-source:v7:');
+    expect(reconcileSpy).toHaveBeenCalledWith('66666666-6666-4666-8666-666666666666');
+  });
 });
