@@ -426,6 +426,7 @@ export class ImporterLiteRuntime {
     // normal health cadence remains authoritative during a real outage.
     siteRecoveryProbeScheduled = false;
     idleClaimUntil = 0;
+    lastClaimFilteredByExclusions = false;
     idleMonitorUntil = 0;
     // `readyImportSources` is sampled outside the durable claim SQL. When the
     // highest runnable import priority changes, retaining the prior P0-only
@@ -469,6 +470,9 @@ export class ImporterLiteRuntime {
     p0CycleCoordinatorPromise = null;
     p0CycleRunnerGate = new AsyncSemaphore(1, 'lite_p0_cycle_runner');
     p0CycleSourceIndex = 0;
+    p0CycleLedgerId = null;
+    p0CycleFastPathMatches = 0;
+    p0CycleFastPathWoken = 0;
     /**
      * A queued checkout from the importer's two-connection pool is a local,
      * transient condition, not proof that the Reader is unhealthy. Claims are
@@ -1520,6 +1524,12 @@ export class ImporterLiteRuntime {
                 this.logger.warn('P0 universal cycle skipped: no enabled or registered sources available');
                 return false;
             }
+            const activeCycleId = coordinator.getCycleMetrics().cycleId;
+            if (this.p0CycleLedgerId !== activeCycleId) {
+                this.p0CycleLedgerId = activeCycleId;
+                this.p0CycleFastPathMatches = 0;
+                this.p0CycleFastPathWoken = 0;
+            }
             // Prioritize uninspected sources in the current active cycle to complete cycles efficiently
             const processedSources = new Set(Object.keys(coordinator.getSourceProgress()));
             const pendingSources = enabledSources.filter((s) => !processedSources.has(s));
@@ -1531,8 +1541,18 @@ export class ImporterLiteRuntime {
                 const metrics = coordinator.getCycleMetrics();
                 if (metrics.sourcesProcessed >= enabledSources.length) {
                     await coordinator.completeCycle({ expectedSources: enabledSources });
-                    this.logger.info('P0 universal cycle completed', coordinator.getCycleMetrics());
+                    const completedMetrics = coordinator.getCycleMetrics();
+                    this.logger.info('P0 universal cycle completed', completedMetrics);
+                    // Persist the completed 43/43 ledger snapshot BEFORE advancing resets metrics & completedSources.
+                    await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
+                        source,
+                        fastPathMatches: this.p0CycleFastPathMatches,
+                        fastPathWoken: this.p0CycleFastPathWoken,
+                    });
                     await coordinator.advanceToNextCycle();
+                    this.p0CycleLedgerId = coordinator.getCycleMetrics().cycleId;
+                    this.p0CycleFastPathMatches = 0;
+                    this.p0CycleFastPathWoken = 0;
                 }
             };
             const policy = await this.queue.sourcePolicy(source);
@@ -1610,11 +1630,13 @@ export class ImporterLiteRuntime {
                     this.logger.warn('Fast path monitor wake failed non-fatally', { source, error: wakeErr?.message });
                 }
             }
+            this.p0CycleFastPathMatches += fastPathPairs.size;
+            this.p0CycleFastPathWoken += fastPathWoken;
             await checkCycleAdvancement();
             await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
                 source,
-                fastPathMatches: fastPathPairs.size,
-                fastPathWoken,
+                fastPathMatches: this.p0CycleFastPathMatches,
+                fastPathWoken: this.p0CycleFastPathWoken,
             });
             return true;
         }
@@ -3501,6 +3523,12 @@ export class ImporterLiteRuntime {
                 }
                 try {
                     if (!task) {
+                        if (this.lastClaimFilteredByExclusions) {
+                            this.setWorkerLiveness(workerId, 'IDLE');
+                            telemetryCollector.setSlotState(slotIndex, 'IDLE');
+                            await sleep(350 + Math.floor(Math.random() * 250));
+                            continue;
+                        }
                         this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 6_000 + Math.floor(Math.random() * 4_000));
                         this.setWorkerLiveness(workerId, 'IDLE');
                         telemetryCollector.setSlotState(slotIndex, 'IDLE');
@@ -3600,16 +3628,37 @@ export class ImporterLiteRuntime {
                 ? this.executor.getSaturatedFairSources()
                 : [];
             const preferFocus = (this.p1ClaimCounter++ % 10) !== 9;
-            const task = (focusWorkKeys.length > 0 || excludedSources.length > 0)
+            let activeExcluded = excludedSources;
+            let task = (focusWorkKeys.length > 0 || activeExcluded.length > 0)
                 ? await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                     focusWorkKeys,
                     preferFocus,
-                    excludedSources,
+                    excludedSources: activeExcluded,
                     chaptersOnly: true,
                 })
                 : await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                     chaptersOnly: true,
                 });
+            if (!task && preferFocus && focusWorkKeys.length > 0) {
+                task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                    focusWorkKeys,
+                    preferFocus: false,
+                    excludedSources: activeExcluded,
+                    chaptersOnly: true,
+                });
+            }
+            if (!task && activeExcluded.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
+                const hardExcluded = this.executor.getHardSaturatedSources();
+                if (hardExcluded.length < activeExcluded.length) {
+                    activeExcluded = hardExcluded;
+                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                        focusWorkKeys,
+                        preferFocus: false,
+                        excludedSources: activeExcluded,
+                        chaptersOnly: true,
+                    });
+                }
+            }
             if (task?.taskType === 'IMPORT_CHAPTER' && task.priority !== this.fairDemandImportPriority) {
                 // The claim gate makes this a true priority-boundary refresh: no
                 // second worker can begin a stale P0-sized source wave while the
@@ -3618,7 +3667,8 @@ export class ImporterLiteRuntime {
                 if (await this.refreshSourceFairness(true))
                     this.fairDemandImportPriority = task.priority;
             }
-            this.idleClaimUntil = task ? 0 : Date.now() + 150;
+            this.lastClaimFilteredByExclusions = !task && activeExcluded.length > 0;
+            this.idleClaimUntil = task || this.lastClaimFilteredByExclusions ? 0 : Date.now() + 150;
             return task;
         };
         return claimGateHeld ? claim() : this.claimGate.runExclusive(claim);

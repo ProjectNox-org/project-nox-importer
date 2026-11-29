@@ -132,6 +132,7 @@ export declare class ImporterLiteRuntime {
     private sitePausedUntil;
     private siteRecoveryProbeScheduled;
     private idleClaimUntil;
+    private lastClaimFilteredByExclusions;
     private idleMonitorUntil;
     private fairDemandImportPriority;
     private sourceFairnessRefresh;
@@ -156,6 +157,9 @@ export declare class ImporterLiteRuntime {
     private p0CycleCoordinatorPromise;
     private readonly p0CycleRunnerGate;
     private p0CycleSourceIndex;
+    private p0CycleLedgerId;
+    private p0CycleFastPathMatches;
+    private p0CycleFastPathWoken;
     /**
      * A queued checkout from the importer's two-connection pool is a local,
      * transient condition, not proof that the Reader is unhealthy. Claims are

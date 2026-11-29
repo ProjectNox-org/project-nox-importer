@@ -148,6 +148,9 @@ export declare class LiteExecutor {
     private hasPrimaryAlternative;
     private computeSlowPoolBudget;
     private sourceCapacity;
+    private baseSourceCapacity;
+    private applyWorkConservingExpansion;
+    getHardSaturatedSources(): string[];
     private demandAwareSourceCapacity;
     /**
      * Page waves remain source-scoped even when the runtime permits a wider

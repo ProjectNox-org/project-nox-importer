@@ -112,6 +112,23 @@ describe('V3 P0 Fast Path, P0/P1 Frontier Independence, Pair Ledger & P2 Pipelin
     expect(history).toHaveLength(1);
     expect(history[0].status).toBe('COMPLETED_WITH_PENDING');
     expect(coordinator.getCycleMetrics().status).toBe('RUNNING');
+
+    // Verify completed cycle ledger row was persisted BEFORE advanceToNextCycle() reset status/sources
+    const ledgerWrites = persistedQueries
+      .filter((q) => q.sql.includes('importer_p0_pair_coverage_checkpoints'))
+      .map((q) => ({
+        cycleId: q.params[0],
+        status: q.params[1],
+        completedSources: q.params[5],
+        counts: JSON.parse(String(q.params[6])),
+        completedAt: q.params[9],
+      }));
+    const finalizedWrite = ledgerWrites.find((w) => w.cycleId === history[0].cycleId && w.status === 'COMPLETED_WITH_PENDING');
+    expect(finalizedWrite).toBeDefined();
+    expect(finalizedWrite?.completedSources).toEqual(['src-fast', 'src-empty']);
+    expect(finalizedWrite?.counts.fastPathWoken).toBe(2);
+    expect(finalizedWrite?.counts.fastPathMatches).toBe(2);
+    expect(finalizedWrite?.completedAt).not.toBeNull();
   });
 
   it('P0-2 & P0-7: monitored work with active P1 backlog keeps new beyond-frontier releases (up to 3) at P0 while historical chapters stay P1', async () => {
