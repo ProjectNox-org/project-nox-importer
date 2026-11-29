@@ -2823,7 +2823,29 @@ export class LiteRepository {
     }
     async reconcileP1CohortWorkLifecycle(workId) {
         const metaDb = this.sourceMetadataDb || this.db;
-        const checkRes = await metaDb.query(`SELECT
+        if (typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
+            const revived = await this.wakeBlockedChaptersWithHealthyAlternative(workId, `work:${workId}`).catch(() => 0);
+            if (revived > 0)
+                return 'STILL_ACTIVE';
+        }
+        const checkRes = await metaDb.query(`WITH cs_task AS (
+        SELECT t.state, t.checkpoint
+        FROM importer_lite_tasks t
+        WHERE t.idempotency_key = $2
+        LIMIT 1
+      ), deferred AS (
+        SELECT ARRAY(
+          SELECT jsonb_array_elements_text(
+            CASE
+              WHEN jsonb_typeof(cs_task.checkpoint->'deferredSources') = 'array'
+                THEN cs_task.checkpoint->'deferredSources'
+              ELSE '[]'::jsonb
+            END
+          )
+        ) AS srcs
+        FROM cs_task
+      )
+      SELECT
         ((SELECT count(*)::int FROM importer_lite_tasks t
           WHERE t.work_key = ('work:' || $1::text) AND t.monitoring = false
             AND t.state IN ('RUNNING', 'READY', 'RETRY_WAIT')
@@ -2848,8 +2870,44 @@ export class LiteRepository {
          WHERE s.enabled = true AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED') AS enabled_sources_cnt,
         (SELECT array_agg(DISTINCT m.source ORDER BY m.source) FROM importer_work_mappings m
          WHERE m.work_id = $1::uuid) AS mapped_sources,
-        (SELECT t.state FROM importer_lite_tasks t WHERE t.idempotency_key = $2 LIMIT 1) AS cs_state,
-        (SELECT t.checkpoint FROM importer_lite_tasks t WHERE t.idempotency_key = $2 LIMIT 1) AS cs_checkpoint`, [workId, `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}${workId}`]);
+        (SELECT array_agg(DISTINCT m.source ORDER BY m.source)
+         FROM importer_work_mappings m
+         JOIN importer_sources s ON s.id = m.source
+         LEFT JOIN importer_lite_source_health sh ON sh.source = m.source
+         WHERE m.work_id = $1::uuid
+           AND s.enabled = true
+           AND COALESCE(s.status, 'ACTIVE') IN ('ACTIVE', 'RECOVERING')
+           AND COALESCE(s.chapter_ingestion_enabled, true) = true
+           AND COALESCE(sh.health, 'HEALTHY') <> 'BROKEN'
+           AND NOT (m.source = ANY(COALESCE((SELECT srcs FROM deferred), ARRAY[]::text[])))) AS verified_available_sources,
+        (SELECT COALESCE(array_agg(DISTINCT cs.canonical_chapter_key ORDER BY cs.canonical_chapter_key), ARRAY[]::text[])
+         FROM importer_lite_chapter_sources cs
+         WHERE cs.work_id = $1::uuid
+           AND cs.confirmed = true
+           AND COALESCE(cs.has_chapter, true) = true
+           AND cs.source = ANY(COALESCE((SELECT srcs FROM deferred), ARRAY[]::text[]))
+           AND NOT EXISTS (
+             SELECT 1 FROM chapters c
+             WHERE c.work_id = $1::uuid
+               AND c.canonical_chapter_key = cs.canonical_chapter_key
+               AND c.published_at IS NOT NULL
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM importer_lite_chapter_sources cs_alt
+             JOIN importer_sources p_alt ON p_alt.id = cs_alt.source
+             LEFT JOIN importer_lite_source_health h_alt ON h_alt.source = cs_alt.source
+             WHERE cs_alt.work_id = $1::uuid
+               AND cs_alt.canonical_chapter_key = cs.canonical_chapter_key
+               AND cs_alt.confirmed = true
+               AND COALESCE(cs_alt.has_chapter, true) = true
+               AND NOT (cs_alt.source = ANY(COALESCE((SELECT srcs FROM deferred), ARRAY[]::text[])))
+               AND p_alt.enabled = true
+               AND COALESCE(p_alt.status, 'ACTIVE') IN ('ACTIVE', 'RECOVERING')
+               AND COALESCE(p_alt.chapter_ingestion_enabled, true) = true
+               AND COALESCE(h_alt.health, 'HEALTHY') <> 'BROKEN'
+           )) AS exclusive_missing_chapters,
+        (SELECT state FROM cs_task) AS cs_state,
+        (SELECT checkpoint FROM cs_task) AS cs_checkpoint`, [workId, `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}${workId}`]);
         const row = checkRes.rows?.[0];
         if (!row)
             return 'STILL_ACTIVE';
@@ -2885,6 +2943,7 @@ export class LiteRepository {
         const cp = (row.cs_checkpoint && typeof row.cs_checkpoint === 'object') ? row.cs_checkpoint : {};
         const checkedSources = Array.isArray(cp.checkedSources) ? cp.checkedSources : [];
         const deferredSources = Array.isArray(cp.deferredSources) ? cp.deferredSources : [];
+        const matchedSources = Array.isArray(cp.matchedSources) ? cp.matchedSources : [];
         const coverageStatus = String(cp.coverage || '');
         if (!row.cs_state) {
             await metaDb.query(`INSERT INTO importer_lite_tasks (
@@ -2899,11 +2958,33 @@ export class LiteRepository {
         if (row.cs_state !== 'DONE') {
             return 'NEEDS_CROSS_SOURCE';
         }
-        if (coverageStatus !== 'CROSS_SOURCE_PROBES_COMPLETE' || deferredSources.length > 0) {
-            await markBlocked('PARTIAL_43_SOURCE_COVERAGE_DEFERRED', {
+        const exclusiveMissingChapters = Array.isArray(row.exclusive_missing_chapters)
+            ? row.exclusive_missing_chapters.filter(Boolean)
+            : [];
+        const deferredSet = new Set(deferredSources);
+        const verifiedAvailableSources = Array.isArray(row.verified_available_sources)
+            ? row.verified_available_sources.filter(Boolean)
+            : [...new Set([
+                    ...mappedSources.filter((s) => !deferredSet.has(s)),
+                    ...matchedSources.map((m) => String(m?.source || '').trim()).filter((s) => s && !deferredSet.has(s)),
+                ])];
+        const allEnabledProbed = checkedSources.length >= Math.max(1, totalSources);
+        const validFullProbes = coverageStatus === 'CROSS_SOURCE_PROBES_COMPLETE' && deferredSources.length === 0;
+        const validEquivalentCoverage = (coverageStatus === 'CROSS_SOURCE_PROBES_COMPLETE' || coverageStatus === 'CROSS_SOURCE_PARTIAL_EXTERNAL_DEFERRED') &&
+            allEnabledProbed &&
+            verifiedAvailableSources.length > 0 &&
+            exclusiveMissingChapters.length === 0;
+        if (!validFullProbes && !validEquivalentCoverage) {
+            const reason = exclusiveMissingChapters.length > 0
+                ? 'EXCLUSIVE_CHAPTERS_UNAVAILABLE_SOURCE'
+                : 'PARTIAL_43_SOURCE_COVERAGE_DEFERRED';
+            await markBlocked(reason, {
                 totalEnabledSources: totalSources,
                 checkedSourcesCount: checkedSources.length,
                 deferredSources,
+                unavailableSources: deferredSources,
+                verifiedAvailableSources,
+                exclusiveMissingChapters,
                 mappedSources,
                 coverageStatus,
             });
@@ -2913,18 +2994,23 @@ export class LiteRepository {
             totalEnabledSources: totalSources,
             checkedSourcesCount: checkedSources.length,
             checkedSources,
-            matchedSources: Array.isArray(cp.matchedSources) ? cp.matchedSources : [],
+            matchedSources,
             mappedSources,
-            inaccessibleSources: [],
+            verifiedAvailableSources,
+            unavailableSources: deferredSources,
+            inaccessibleSources: deferredSources,
+            equivalentCoverageComplete: validEquivalentCoverage,
             coverageStatus,
         };
         const evidenceJson = {
             publishedChapters: Number(row.pub_cnt),
             missingPages: 0,
             blockedChapterTasks: 0,
+            exclusiveMissingChapters: 0,
             maxConfirmedChapter: row.max_disp,
             verifiedAtUtc: new Date().toISOString(),
         };
+        const hasUnavailableFallback = deferredSources.length > 0;
         await metaDb.query(`INSERT INTO public.importer_work_lifecycle (
          work_id, stage, p2_completed, p2_completed_at, p1_completed, p1_completed_at, p1_blocked,
          p1_cohort_pinned_at, p1_max_confirmed_chapter, p1_sources_coverage, p1_verification_evidence,
@@ -2933,7 +3019,9 @@ export class LiteRepository {
        VALUES (
          $1::uuid, 'P0_ACTIVE', true, now(), true, now(), false,
          NULL, $2, $3::jsonb, $4::jsonb,
-         true, now(), 'VERIFIED_COMPLETE_43_SOURCES_ZERO_GAPS', now()
+         true, now(),
+         CASE WHEN $5::boolean THEN 'VERIFIED_COMPLETE_EQUIVALENT_HEALTHY_SOURCES_ZERO_GAPS' ELSE 'VERIFIED_COMPLETE_43_SOURCES_ZERO_GAPS' END,
+         now()
        )
        ON CONFLICT (work_id) DO UPDATE SET
          stage = 'P0_ACTIVE',
@@ -2951,7 +3039,7 @@ export class LiteRepository {
          p0_active = true,
          p0_activated_at = COALESCE(importer_work_lifecycle.p0_activated_at, now()),
          last_audit_note = EXCLUDED.last_audit_note,
-         updated_at = now()`, [workId, row.max_disp, JSON.stringify(coverageJson), JSON.stringify(evidenceJson)]);
+         updated_at = now()`, [workId, row.max_disp, JSON.stringify(coverageJson), JSON.stringify(evidenceJson), hasUnavailableFallback]);
         if (mappedSources.length > 0 && typeof this.enrollConfirmedP0Mappings === 'function') {
             await this.enrollConfirmedP0Mappings(workId, mappedSources.map((src) => ({ source: src }))).catch(() => { });
         }
@@ -4708,6 +4796,89 @@ export class LiteRepository {
      * never causes a global BLOCKED sweep. Terminal integrity failures stay
      * blocked until an operator changes the underlying condition.
      */
+    async clearPartialUploadForFallback(taskId, failedSource, reason) {
+        await this.db.query(`DELETE FROM importer_lite_uploads WHERE task_id=$1::uuid`, [taskId]);
+        await this.db.query(`UPDATE importer_lite_tasks
+       SET checkpoint = (COALESCE(checkpoint, '{}'::jsonb)
+         - 'selectedSource' - 'sourceChapterId' - 'pageManifestHash' - 'plannedPageCount' - 'lastUploadFailure')
+         || jsonb_build_object('lastFallbackFromSource', $2::text, 'lastFallbackReason', left($3::text, 300)),
+         updated_at = now()
+       WHERE id = $1::uuid`, [taskId, failedSource, reason]);
+    }
+    /**
+     * Reopens BLOCKED IMPORT_CHAPTER tasks whenever at least one confirmed healthy
+     * alternative source exists for the same canonical work/chapter, wiping any
+     * abandoned partial receipts from the failed source first so the alternative
+     * restarts cleanly without mixed-edition corruption.
+     */
+    async wakeBlockedChaptersWithHealthyAlternative(workId, workKey, limit = 100) {
+        const picked = await this.db.query(`WITH alt_ready AS (
+        SELECT t.id, t.work_key,
+          (COALESCE(t.reason, '') LIKE 'UPLOAD_OUTCOME_UNKNOWN%'
+           OR COALESCE(t.reason, '') LIKE 'SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE%'
+           OR COALESCE(t.reason, '') LIKE 'PARTIAL_UPLOAD_SOURCE_ROUTE_UNAVAILABLE%'
+           OR t.checkpoint ? 'selectedSource') AS clear_uploads
+        FROM importer_lite_tasks t
+        WHERE ($1::uuid IS NULL OR t.work_id = $1::uuid)
+          AND t.task_type = 'IMPORT_CHAPTER'
+          AND t.state = 'BLOCKED'
+          AND t.monitoring = false
+          AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_DISPLAY_NUMBER%'
+          AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_NUMBER_COLLISION%'
+          AND EXISTS (
+            SELECT 1
+            FROM importer_lite_chapter_sources cs
+            JOIN importer_sources p ON p.id = cs.source
+            LEFT JOIN importer_lite_source_health h ON h.source = cs.source
+            WHERE cs.work_id = t.work_id
+              AND cs.canonical_chapter_key = t.chapter_key
+              AND cs.confirmed = true
+              AND COALESCE(cs.has_chapter, true) = true
+              AND cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+              AND p.enabled = true
+              AND COALESCE(p.status, 'ACTIVE') IN ('ACTIVE', 'RECOVERING')
+              AND COALESCE(p.chapter_ingestion_enabled, true) = true
+              AND COALESCE(h.health, 'HEALTHY') IN ('HEALTHY', 'RECOVERING')
+              AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+          )
+        ORDER BY t.updated_at ASC NULLS FIRST
+        LIMIT $2
+      )
+      SELECT id, work_key, clear_uploads FROM alt_ready`, [workId || null, Math.max(1, limit)]);
+        const rows = picked.rows || [];
+        if (!rows.length)
+            return 0;
+        const clearIds = rows.filter((r) => r.clear_uploads).map((r) => r.id);
+        if (clearIds.length > 0) {
+            await this.db.query(`DELETE FROM importer_lite_uploads WHERE task_id = ANY($1::uuid[])`, [clearIds]);
+        }
+        const allIds = rows.map((r) => r.id);
+        const updated = await this.db.query(`UPDATE importer_lite_tasks
+       SET state = 'READY',
+           attempts = 0,
+           reason = NULL,
+           lease_owner = NULL,
+           lease_until = NULL,
+           next_run_at = now(),
+           checkpoint = (COALESCE(checkpoint, '{}'::jsonb)
+             - 'selectedSource' - 'sourceChapterId' - 'pageManifestHash' - 'plannedPageCount' - 'lastUploadFailure')
+             || jsonb_build_object('reopenedForHealthyFallbackAt', now()::text),
+           updated_at = now()
+       WHERE id = ANY($1::uuid[]) AND state = 'BLOCKED'
+       RETURNING work_key`, [allIds]);
+        const uniqueKeys = [...new Set((updated.rows || []).map((r) => String(r.work_key || '')).filter(Boolean))];
+        if (uniqueKeys.length > 0) {
+            for (const wk of uniqueKeys) {
+                await this.db.query('SELECT public.importer_lite_refresh_ready_work($1)', [wk]).catch(() => { });
+            }
+            this.invalidateP1BacklogCache();
+        }
+        else if (workKey && rows.length > 0) {
+            await this.db.query('SELECT public.importer_lite_refresh_ready_work($1)', [workKey]).catch(() => { });
+            this.invalidateP1BacklogCache();
+        }
+        return updated.rows?.length || 0;
+    }
     async wakeCatalogBlocked(workId, workKey) {
         const result = await this.db.query(`
       WITH woken AS (
@@ -4725,10 +4896,13 @@ export class LiteRepository {
       )
       SELECT count(*)::int AS woken_count FROM woken
     `, [workId]);
-        const count = Number(result.rows[0]?.woken_count || 0);
+        let count = Number(result.rows[0]?.woken_count || 0);
         if (count > 0) {
             await this.db.query('SELECT public.importer_lite_refresh_ready_work($1)', [workKey]);
             this.invalidateP1BacklogCache();
+        }
+        if (typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
+            count += await this.wakeBlockedChaptersWithHealthyAlternative(workId, workKey).catch(() => 0);
         }
         return count;
     }
@@ -5305,6 +5479,9 @@ export class LiteRepository {
             ].map((row) => row.work_key));
             await client.query('COMMIT');
             this.invalidateP1BacklogCache();
+            if (recoverSourceCooldowns && recoverLegacyMaintenance && typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
+                await this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 25).catch(() => 0);
+            }
             const leaseRetries = leases.rows.filter((row) => row.state === 'RETRY_WAIT').length;
             const readyRetries = retries.rows.filter((row) => row.state === 'READY').length + (dueMonitors.rowCount || 0);
             const exhausted = [...leases.rows, ...retries.rows].filter((row) => row.state === 'BLOCKED').length;

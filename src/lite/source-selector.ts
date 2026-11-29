@@ -41,7 +41,17 @@ export function selectableChapterSources(
     const anyCooldown = matching.some((route) => route.cooldownUntil && route.cooldownUntil > now);
     return { routes: [], reason: anyCooldown ? 'ALL_ROUTES_COOLDOWN' : 'ALL_ROUTES_UNHEALTHY' };
   }
+  const healthRank = (health: string): number => {
+    switch (String(health || 'HEALTHY').toUpperCase()) {
+      case 'HEALTHY': return 0;
+      case 'RECOVERING': return 1;
+      case 'RATE_LIMITED': return 2;
+      case 'DEGRADED': return 3;
+      default: return 4;
+    }
+  };
   eligible.sort((a, b) =>
+    (healthRank(a.health) - healthRank(b.health)) ||
     (sourceSpeedRank ? sourceSpeedRank(a.source) - sourceSpeedRank(b.source) : 0) ||
     a.sourceRank - b.sourceRank ||
     a.source.localeCompare(b.source),

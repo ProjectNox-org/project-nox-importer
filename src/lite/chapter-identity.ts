@@ -38,7 +38,11 @@ const folded = (value: string | number | null | undefined): string =>
  * the same numeric chapter as `12`.
  */
 function canonicalRegularNumber(value: string): string {
-  return value.replace(/^(\d+)\.0+$/, '$1');
+  // Cosmetic leading zeroes (e.g. `09` vs `9`, `04.2` vs `4.2`) and `.0+` suffixes
+  // represent the exact same regular chapter. Keep `0`, `0.5`, and distinct
+  // decimals like `12.10` vs `12.1` completely intact.
+  const withoutLeadingZeroes = value.replace(/^0+(\d)/, '$1');
+  return withoutLeadingZeroes.replace(/^(\d+)\.0+$/, '$1');
 }
 
 export function chapterKind(input: ChapterIdentityInput): string {
