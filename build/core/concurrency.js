@@ -224,7 +224,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     // conservatively: it is an opportunistic P2 provider, not a throughput lane.
     hentaiteca: { maxChapters: 1, maxPagesPerChapter: 2 },
     imperiodabritannia: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 6 },
-    hentaitokyo: { maxChapters: 4, maxPagesPerChapter: 6 },
+    hentaitokyo: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 4 },
     universohentai: { maxChapters: 4, maxPagesPerChapter: 6 },
     hentaifusion: { maxChapters: 4, maxPagesPerChapter: 6 },
     zettahq: { maxChapters: 4, maxPagesPerChapter: 6 },

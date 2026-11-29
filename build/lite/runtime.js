@@ -3916,6 +3916,21 @@ export class ImporterLiteRuntime {
                     if (task)
                         break;
                 }
+                // Bounded unfocused fallback BEFORE relaxing soft source caps: keeps source diversity healthy
+                // while strictly holding P1-A works ahead of P1-B whenever any P1-A pool is active.
+                if (!task && effectiveFocusKeys.length > 0) {
+                    const prefFocusKeys = prefCategory === 'ADULT_18'
+                        ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
+                        : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
+                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                        focusWorkKeys: prefFocusKeys,
+                        preferFocus: true,
+                        strictFocus: false,
+                        requireP1A: hasP1APools,
+                        excludedSources: activeExcluded,
+                        chaptersOnly: true,
+                    });
+                }
                 if (!task && activeExcluded.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
                     const hardExcluded = this.executor.getHardSaturatedSources(liveCounts);
                     if (hardExcluded.length < activeExcluded.length) {
@@ -3925,25 +3940,24 @@ export class ImporterLiteRuntime {
                             if (task)
                                 break;
                         }
+                        if (!task && effectiveFocusKeys.length > 0) {
+                            const prefFocusKeys = prefCategory === 'ADULT_18'
+                                ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
+                                : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
+                            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                                focusWorkKeys: prefFocusKeys,
+                                preferFocus: true,
+                                strictFocus: false,
+                                requireP1A: hasP1APools,
+                                excludedSources: activeExcluded,
+                                chaptersOnly: true,
+                            });
+                        }
                     }
                 }
                 if (!task && hasP1APools) {
                     // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).
                     void this.refreshP1FocusGroupNow(true);
-                }
-                // Bounded unfocused fallback when every active Focus work is currently busy or source-saturated,
-                // preventing worker starvation in CLAIM while healthy P1 backlog remains ready.
-                if (!task && effectiveFocusKeys.length > 0) {
-                    const prefFocusKeys = prefCategory === 'ADULT_18'
-                        ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
-                        : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
-                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                        focusWorkKeys: prefFocusKeys,
-                        preferFocus: true,
-                        strictFocus: false,
-                        excludedSources: activeExcluded,
-                        chaptersOnly: true,
-                    });
                 }
                 if (!task && !hasP1APools && !hasP1BPools && effectiveFocusKeys.length > 0) {
                     task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
