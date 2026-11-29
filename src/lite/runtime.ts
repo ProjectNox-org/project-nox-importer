@@ -318,6 +318,7 @@ export class ImporterLiteRuntime {
   // it against the real process.
   private readonly memoryPressureEnabled = process.env.NODE_ENV !== 'test';
   private readonly claimGate = new AsyncSemaphore(1, 'lite_claim_gate');
+  private readonly inFlightClaimsBySource = new Map<string, number>();
   private monitorEmptyBackoffMs = 2_000;
   private monitorTurnScheduled = false;
   private readonly chapterAdmissionGate: AsyncSemaphore;
@@ -3840,6 +3841,7 @@ export class ImporterLiteRuntime {
           this.claimGate.release();
         }
         let activeCategory: PublicationCategory | null = null;
+        let trackedClaimSource: string | null = null;
         try {
           if (!task) {
             if (this.lastClaimFilteredByExclusions) {
@@ -3860,6 +3862,11 @@ export class ImporterLiteRuntime {
           if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
             activeCategory = this.getTaskCategoryFast(task);
             if (activeCategory) this.getCategoryBalancer().acquireActive(activeCategory);
+            const rawSrc = String(task.payload?.source || task.checkpoint?.selectedSource || '').trim();
+            if (rawSrc) {
+              trackedClaimSource = rawSrc;
+              this.inFlightClaimsBySource.set(rawSrc, (this.inFlightClaimsBySource.get(rawSrc) || 0) + 1);
+            }
           }
           telemetryCollector.setSlotState(slotIndex,
             task.taskType === 'IMPORT_CHAPTER' ? 'ACTIVE_DOWNLOAD' : task.taskType === 'PUBLISH' ? 'ACTIVE_DB' : 'ACTIVE_SOURCE',
@@ -3870,6 +3877,11 @@ export class ImporterLiteRuntime {
           telemetryCollector.setSlotState(slotIndex, 'IDLE');
           this.setWorkerLiveness(workerId, 'IDLE');
         } finally {
+          if (trackedClaimSource) {
+            const rem = (this.inFlightClaimsBySource.get(trackedClaimSource) || 1) - 1;
+            if (rem <= 0) this.inFlightClaimsBySource.delete(trackedClaimSource);
+            else this.inFlightClaimsBySource.set(trackedClaimSource, rem);
+          }
           if (activeCategory) this.getCategoryBalancer().releaseActive(activeCategory);
           if (admissionAcquired) this.chapterAdmissionGate.release();
         }
@@ -3978,8 +3990,14 @@ export class ImporterLiteRuntime {
       const effectiveFocusKeys = focusWorkKeys.length > 0
         ? focusWorkKeys
         : [...new Set([...normalFocusKeys, ...adultFocusKeys])];
+      const liveCounts = new Map<string, number>(this.inFlightClaimsBySource);
+      for (const lv of this.workerLiveness.values()) {
+        if (lv.source && (lv.stage === 'DOWNLOAD' || lv.stage === 'FINALIZE' || lv.stage === 'PUBLISH')) {
+          liveCounts.set(lv.source, (liveCounts.get(lv.source) || 0) + 1);
+        }
+      }
       const excludedSources = typeof (this.executor as any).getSaturatedFairSources === 'function'
-        ? this.executor.getSaturatedFairSources()
+        ? this.executor.getSaturatedFairSources(liveCounts)
         : [];
       let activeExcluded = excludedSources;
       let task: LiteTask | null = null;
@@ -4015,7 +4033,7 @@ export class ImporterLiteRuntime {
           if (task) break;
         }
         if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-          const hardExcluded = (this.executor as any).getHardSaturatedSources() as string[];
+          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
           if (hardExcluded.length < activeExcluded.length) {
             activeExcluded = hardExcluded;
             for (const keys of orderedPools) {
@@ -4039,7 +4057,7 @@ export class ImporterLiteRuntime {
           });
         }
         if (!task && !hasP1APools && !hasP1BPools && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-          const hardExcluded = (this.executor as any).getHardSaturatedSources() as string[];
+          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
           if (hardExcluded.length < activeExcluded.length) {
             activeExcluded = hardExcluded;
             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
@@ -4098,7 +4116,7 @@ export class ImporterLiteRuntime {
           });
         }
         if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-          const hardExcluded = (this.executor as any).getHardSaturatedSources() as string[];
+          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
           if (hardExcluded.length < activeExcluded.length) {
             activeExcluded = hardExcluded;
             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {

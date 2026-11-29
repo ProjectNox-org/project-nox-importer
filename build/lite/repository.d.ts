@@ -660,6 +660,7 @@ export declare class LiteRepository {
      * confirmed healthy alternative.
      */
     recordSourceFailure(source: string, error: unknown): Promise<void>;
+    private deferReadyTasksForCoolingSource;
     recordSourceSuccess(source: string): Promise<void>;
     /**
      * The UNKNOWN receipt proof is deliberately expensive: it must join the

@@ -2101,7 +2101,7 @@ export class LiteRepository {
     const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 36)));
     const sourceTiers = options.sourceTiers;
     const maxFastPerSource = Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
-    const maxSlowPerSource = Math.min(maxPerSource, 2);
+    const maxSlowPerSource = Math.min(maxPerSource, 1);
     const maxTotalSlowInFocus = Math.max(2, Math.floor(desiredSize * 0.2));
     const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool']);
     const degradedSources = new Set<string>();
@@ -2210,7 +2210,7 @@ export class LiteRepository {
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 160
+        LIMIT 96
       ), candidate_normal_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2278,7 +2278,7 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 160
+        LIMIT 96
       ), candidate_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -3178,10 +3178,17 @@ export class LiteRepository {
            SELECT 1 FROM importer_lite_tasks t
            WHERE t.work_key = ('work:' || l.work_id::text)
              AND t.monitoring = false
-             AND (
-               (t.state IN ('RUNNING', 'READY', 'RETRY_WAIT') AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH'))
-               OR (t.state IN ('READY', 'RUNNING', 'RETRY_WAIT') AND t.task_type = 'CATALOG' AND t.base_priority = 2 AND t.payload ? 'historicalP1Backfill')
-             )
+             AND t.state IN ('RUNNING', 'READY', 'RETRY_WAIT')
+             AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM importer_lite_tasks t
+           WHERE t.work_key = ('work:' || l.work_id::text)
+             AND t.monitoring = false
+             AND t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+             AND t.task_type = 'CATALOG'
+             AND t.base_priority = 2
+             AND t.payload ? 'historicalP1Backfill'
          )
          AND (
            EXISTS (
@@ -5465,7 +5472,7 @@ export class LiteRepository {
     if (!(retryAfter > 0)) {
       const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT)/.test(message);
       const healthDb = this.sourceMetadataDb || this.db;
-      await healthDb.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
+      const hRes = await healthDb.query<Row>(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
         VALUES($1,$2,NULL,1,$3)
         ON CONFLICT(source) DO UPDATE SET health=excluded.health,
           cooldown_until=CASE
@@ -5479,8 +5486,13 @@ export class LiteRepository {
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 3 THEN now()+($4 || ' seconds')::interval
             ELSE importer_lite_source_health.cooldown_until
           END,
-          consecutive_failures=importer_lite_source_health.consecutive_failures+1,last_error=excluded.last_error,updated_at=now()`,
-      [source, health, message, String(cooldownSeconds), isChapterContentDefect]).catch(() => {});
+          consecutive_failures=importer_lite_source_health.consecutive_failures+1,last_error=excluded.last_error,updated_at=now()
+        RETURNING cooldown_until`,
+      [source, health, message, String(cooldownSeconds), isChapterContentDefect]).catch(() => ({ rows: [] as Row[] }));
+      const non429Cooldown = hRes.rows[0]?.cooldown_until;
+      if (!isChapterContentDefect && non429Cooldown && new Date(non429Cooldown).getTime() > Date.now()) {
+        await this.deferReadyTasksForCoolingSource(source, non429Cooldown, 'SOURCE_DEGRADED_COOLDOWN');
+      }
       return;
     }
 
@@ -5496,69 +5508,82 @@ export class LiteRepository {
           consecutive_failures=importer_lite_source_health.consecutive_failures+1,
           last_error=excluded.last_error,updated_at=now()
         RETURNING cooldown_until`, [source, String(cooldownSeconds), message]);
+      await client.query('COMMIT');
       const cooldownUntil = healthRow.rows[0]?.cooldown_until;
       if (cooldownUntil) {
-        const deferred = await client.query<{ work_key: string }>(`WITH raw_tasks AS MATERIALIZED (
-            SELECT t.id, t.work_id, t.chapter_key, t.payload
-            FROM (
-              SELECT work_key FROM importer_lite_ready_works
-              WHERE operation_rank <= 1 AND operation_rank = 1
-              ORDER BY priority ASC, last_claimed_at ASC NULLS FIRST, next_run_at ASC
-              LIMIT 24
-            ) rw
-            JOIN importer_lite_tasks t
-              ON t.work_key = rw.work_key
-             AND t.state='READY' AND t.monitoring=false AND t.task_type='IMPORT_CHAPTER'
-            LIMIT 128
-          ), candidates AS (
-            SELECT t.id
-            FROM raw_tasks r
-            JOIN importer_lite_tasks t ON t.id = r.id
-            WHERE t.state='READY'
-              AND EXISTS (
-                SELECT 1 FROM importer_lite_chapter_sources blocked
-                WHERE blocked.work_id=r.work_id AND blocked.canonical_chapter_key=r.chapter_key
-                  AND blocked.source=$1 AND blocked.confirmed=true AND blocked.has_chapter=true
-                  AND (blocked.language=COALESCE(NULLIF(r.payload->>'language',''),'und'))
-                  AND (blocked.edition=COALESCE(NULLIF(r.payload->>'edition',''),'default'))
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM importer_lite_chapter_sources alternative
-                JOIN importer_sources source_policy ON source_policy.id=alternative.source
-                LEFT JOIN importer_lite_source_health alternative_health ON alternative_health.source=alternative.source
-                WHERE alternative.work_id=r.work_id AND alternative.canonical_chapter_key=r.chapter_key
-                  AND alternative.source<>$1 AND alternative.confirmed=true AND alternative.has_chapter=true
-                  AND alternative.language=COALESCE(NULLIF(r.payload->>'language',''),'und')
-                  AND alternative.edition=COALESCE(NULLIF(r.payload->>'edition',''),'default')
-                  AND source_policy.enabled=true
-                  AND COALESCE(source_policy.chapter_ingestion_enabled,true)
-                  AND ${sourceExecutionEligibilitySql('source_policy')}
-                  AND COALESCE(alternative_health.health,'HEALTHY') NOT IN ('BROKEN','DISABLED')
-                  AND (alternative_health.cooldown_until IS NULL OR alternative_health.cooldown_until<=now())
-              )
-            LIMIT 96
-            FOR UPDATE OF t SKIP LOCKED
-          ), updated AS (
-            UPDATE importer_lite_tasks t
-            SET state='RETRY_WAIT',lease_owner=NULL,lease_until=NULL,
-                next_run_at=GREATEST(t.next_run_at,$2::timestamptz),
-                reason='SOURCE_RATE_LIMITED',updated_at=now()
-            FROM candidates c
-            WHERE t.id=c.id
-            RETURNING t.work_key
-          ) SELECT DISTINCT work_key FROM updated`, [source, cooldownUntil]);
-        if (deferred.rows.length) {
-          await client.query(
-            `SELECT public.importer_lite_refresh_ready_work(wk) FROM unnest($1::text[]) AS wk`,
-            [deferred.rows.map((r) => r.work_key)],
-          );
-        }
+        await this.deferReadyTasksForCoolingSource(source, cooldownUntil, 'SOURCE_RATE_LIMITED');
+      }
+    } catch {
+      await client.query('ROLLBACK').catch(() => {});
+    } finally {
+      client.release();
+    }
+  }
+
+  private async deferReadyTasksForCoolingSource(source: string, cooldownUntil: unknown, deferReason: string): Promise<void> {
+    const client = await this.db.connect().catch(() => null);
+    if (!client) return;
+    try {
+      await client.query('BEGIN');
+      const deferred = await client.query<{ work_key: string }>(`WITH raw_tasks AS MATERIALIZED (
+          SELECT t.id, t.work_id, t.chapter_key, t.payload
+          FROM (
+            SELECT work_key FROM importer_lite_ready_works
+            WHERE operation_rank <= 1 AND operation_rank = 1
+            ORDER BY priority ASC, last_claimed_at ASC NULLS FIRST, next_run_at ASC
+            LIMIT 24
+          ) rw
+          JOIN importer_lite_tasks t
+            ON t.work_key = rw.work_key
+           AND t.state='READY' AND t.monitoring=false AND t.task_type='IMPORT_CHAPTER'
+          LIMIT 128
+        ), candidates AS (
+          SELECT t.id
+          FROM raw_tasks r
+          JOIN importer_lite_tasks t ON t.id = r.id
+          WHERE t.state='READY'
+            AND EXISTS (
+              SELECT 1 FROM importer_lite_chapter_sources blocked
+              WHERE blocked.work_id=r.work_id AND blocked.canonical_chapter_key=r.chapter_key
+                AND blocked.source=$1 AND blocked.confirmed=true AND blocked.has_chapter=true
+                AND (blocked.language=COALESCE(NULLIF(r.payload->>'language',''),'und'))
+                AND (blocked.edition=COALESCE(NULLIF(r.payload->>'edition',''),'default'))
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM importer_lite_chapter_sources alternative
+              JOIN importer_sources source_policy ON source_policy.id=alternative.source
+              LEFT JOIN importer_lite_source_health alternative_health ON alternative_health.source=alternative.source
+              WHERE alternative.work_id=r.work_id AND alternative.canonical_chapter_key=r.chapter_key
+                AND alternative.source<>$1 AND alternative.confirmed=true AND alternative.has_chapter=true
+                AND alternative.language=COALESCE(NULLIF(r.payload->>'language',''),'und')
+                AND alternative.edition=COALESCE(NULLIF(r.payload->>'edition',''),'default')
+                AND source_policy.enabled=true
+                AND COALESCE(source_policy.chapter_ingestion_enabled,true)
+                AND ${sourceExecutionEligibilitySql('source_policy')}
+                AND COALESCE(alternative_health.health,'HEALTHY') NOT IN ('BROKEN','DISABLED')
+                AND (alternative_health.cooldown_until IS NULL OR alternative_health.cooldown_until<=now())
+            )
+          LIMIT 96
+          FOR UPDATE OF t SKIP LOCKED
+        ), updated AS (
+          UPDATE importer_lite_tasks t
+          SET state='RETRY_WAIT',lease_owner=NULL,lease_until=NULL,
+              next_run_at=GREATEST(t.next_run_at,$2::timestamptz),
+              reason=$3,updated_at=now()
+          FROM candidates c
+          WHERE t.id=c.id
+          RETURNING t.work_key
+        ) SELECT DISTINCT work_key FROM updated`, [source, cooldownUntil, deferReason]);
+      if (deferred.rows.length) {
+        await client.query(
+          `SELECT public.importer_lite_refresh_ready_work(wk) FROM unnest($1::text[]) AS wk`,
+          [deferred.rows.map((r) => r.work_key)],
+        );
       }
       await client.query('COMMIT');
     } catch {
       await client.query('ROLLBACK').catch(() => {});
-      // Source health must never turn a provider failure into a fatal worker
-      // failure. The current task still follows its ordinary retry path.
+      // Source health must never turn a provider failure into a fatal worker crash.
     } finally {
       client.release();
     }

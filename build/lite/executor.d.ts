@@ -152,7 +152,7 @@ export declare class LiteExecutor {
     private sourceCapacity;
     private baseSourceCapacity;
     private applyWorkConservingExpansion;
-    getHardSaturatedSources(): string[];
+    getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[];
     private demandAwareSourceCapacity;
     /**
      * Page waves remain source-scoped even when the runtime permits a wider
@@ -167,7 +167,7 @@ export declare class LiteExecutor {
      */
     getPageConcurrencyForSource(source: string, plannedPageCount?: number): number;
     private hasFairAlternative;
-    getSaturatedFairSources(): string[];
+    getSaturatedFairSources(extraActiveBySource?: ReadonlyMap<string, number>): string[];
     private sourceSlot;
     /**
      * Re-sample exactly once before a source can grow past the share it would
