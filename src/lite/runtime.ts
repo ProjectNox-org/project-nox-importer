@@ -1973,7 +1973,7 @@ export class ImporterLiteRuntime {
     const measuredBottleneck = (this.sourceMetadataPool.waitingCount || 0) > 3
       || this.hasSustainedSourceMetadataPoolPressure();
     const effectiveCap = Math.max(8, this.chapterAdmissionGate.capacity || this.chapterWorkerCapacity || 10);
-    const targetSize = measuredBottleneck ? 7 : Math.max(10, Math.min(20, effectiveCap + 2));
+    const targetSize = measuredBottleneck ? 7 : Math.max(10, Math.min(24, effectiveCap + 2));
     const catSnap = this.getCategoryBalancer().getSnapshot();
     const categoryCaps = (() => {
       if (targetSize < 8) return { normal: 3, adult: 4 };
@@ -4054,6 +4054,7 @@ export class ImporterLiteRuntime {
             preferFocus: true,
             strictFocus: false,
             requireP1A: hasP1APools,
+            preferredCategory: prefCategory,
             excludedSources: activeExcluded,
             chaptersOnly: true,
           });
@@ -4075,6 +4076,7 @@ export class ImporterLiteRuntime {
                 preferFocus: true,
                 strictFocus: false,
                 requireP1A: hasP1APools,
+                preferredCategory: prefCategory,
                 excludedSources: activeExcluded,
                 chaptersOnly: true,
               });

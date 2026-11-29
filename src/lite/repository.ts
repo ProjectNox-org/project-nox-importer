@@ -229,6 +229,7 @@ export interface LiteClaimOptions {
   chaptersOnly?: boolean;
   strictFocus?: boolean;
   requireP1A?: boolean;
+  preferredCategory?: PublicationCategory | null;
 }
 
 export interface P1FocusWorkEntry {
@@ -1980,11 +1981,12 @@ export class LiteRepository {
         || options.chaptersOnly
         || options.strictFocus !== undefined
         || options.requireP1A !== undefined
+        || Boolean(options.preferredCategory)
       ),
     );
     const result = useFocused
       ? await this.db.query<Row>(
-          'SELECT * FROM public.importer_lite_claim_task_focused($1,$2::interval,$3::text[],$4::boolean,$5::text[],$6::boolean,$7::boolean,$8::boolean)',
+          'SELECT * FROM public.importer_lite_claim_task_focused($1,$2::interval,$3::text[],$4::boolean,$5::text[],$6::boolean,$7::boolean,$8::boolean,$9::text)',
           [
             workerId,
             lease,
@@ -1994,6 +1996,7 @@ export class LiteRepository {
             Boolean(options?.chaptersOnly),
             Boolean(options?.strictFocus),
             Boolean(options?.requireP1A),
+            options?.preferredCategory ?? null,
           ],
         )
       : await this.db.query<Row>(
@@ -2213,7 +2216,7 @@ export class LiteRepository {
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 96
+        LIMIT 64
       ), candidate_normal_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2281,7 +2284,7 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 96
+        LIMIT 64
       ), candidate_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2316,6 +2319,58 @@ export class LiteRepository {
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 32
+      ), runnable_diverse_sources AS MATERIALIZED (
+        SELECT src.id AS source
+        FROM importer_sources src
+        LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
+        WHERE src.enabled = true
+          AND COALESCE(src.status, 'ACTIVE') <> 'DISABLED'
+          AND COALESCE(src.chapter_ingestion_enabled, true) = true
+          AND ${sourceExecutionEligibilitySql('src')}
+          AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+          AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+      ), ranked_source_diverse AS (
+        SELECT
+          rw.work_key,
+          cw.id AS work_id,
+          rw.next_run_at,
+          rw.last_claimed_at,
+          row_number() OVER (
+            PARTITION BY iwm.source, ${adultWorkSqlPred}
+            ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+          ) AS rn
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        JOIN importer_work_mappings iwm ON iwm.work_id = cw.id
+        JOIN runnable_diverse_sources rds ON rds.source = iwm.source
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
+      ), candidate_source_diverse_works AS (
+        SELECT rsd.work_key, rsd.work_id, rsd.next_run_at, rsd.last_claimed_at
+        FROM ranked_source_diverse rsd
+        WHERE rsd.rn <= 3
+          AND EXISTS (
+            SELECT 1 FROM importer_lite_tasks rt
+            JOIN importer_lite_chapter_sources rcs
+              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
+             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+            JOIN importer_sources rsrc ON rsrc.id = rcs.source
+            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
+            WHERE rt.work_key = rsd.work_key AND rt.state = 'READY' AND rt.priority = 2
+              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
+              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
+              AND ${sourceExecutionEligibilitySql('rsrc')}
+              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
+          )
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
         UNION
@@ -2326,6 +2381,8 @@ export class LiteRepository {
         SELECT * FROM candidate_adult_works
         UNION
         SELECT * FROM candidate_adult_empty_works
+        UNION
+        SELECT * FROM candidate_source_diverse_works
       ), active_sources AS MATERIALIZED (
         SELECT src.id AS source,
           (src.enabled = true
@@ -2600,6 +2657,14 @@ export class LiteRepository {
       if (currentCatCount >= capForCategory(cand.category) && oppositeHasCandidates(cand.category)) {
         continue;
       }
+      const prevSrcCount = sourceCounts.get(cand.source) || 0;
+      const prevIsSlow = (sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded;
+      if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
+        continue;
+      }
+      if (prevSrcCount >= Math.max(maxForSource(cand.source), prevIsSlow ? maxSlowPerSource : 2)) {
+        continue;
+      }
       const prevMeta = this.p1FocusMeta.get(prevKey);
       const enteredAt = prevMeta?.enteredAt || now;
       selectedSet.add(prevKey);
@@ -2703,7 +2768,7 @@ export class LiteRepository {
       });
     }
 
-    // 3. Never leave capacity idle if fewer sources have eligible works: relax per-source/category cap
+    // 3. Fill remaining open slots cleanly while enforcing hard anti-monopoly & slow-source ceilings
     //    (still honoring P1_A strictly ahead of P1_B and FAST/NORMAL sources ahead of SLOW).
     if (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
       while (nextFocus.length < desiredSize) {
@@ -2717,9 +2782,18 @@ export class LiteRepository {
           if (selectedSet.has(cand.workKey)) continue;
           const catNeedsFill = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
           if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !catNeedsFill) continue;
-          const isSlow = isSlowCandidate(cand);
-          if (isSlow && (!catNeedsFill || healthyP1AByCategory[cand.category])) continue;
           const count = sourceCounts.get(cand.source) || 0;
+          const isSlow = isSlowCandidate(cand);
+          if (isSlow) {
+            if (!catNeedsFill || healthyP1AByCategory[cand.category]) continue;
+            if (count >= Math.max(1, maxSlowPerSource) && totalSlowCount >= maxTotalSlowInFocus) continue;
+          } else {
+            const relaxedSourceCap = Math.min(
+              Math.max(maxForSource(cand.source), 2),
+              Math.max(3, Math.floor(desiredSize / 5)),
+            );
+            if (count >= relaxedSourceCap) continue;
+          }
           const catBonus = catNeedsFill ? 500 : 0;
           const genreBonus = cand.genres.some((g) => (genreCounts.get(g) || 0) === 0) ? 8 : 0;
           const crossCohortHint = this.p1DiversityHistory.computeCrossCohortAdjustment(
@@ -2734,7 +2808,7 @@ export class LiteRepository {
             { genreCounts, sourceCounts, kindCounts, ratingCounts, popularityCounts },
             histProfile,
           ).totalBonus * 0.5;
-          const effectiveScore = cand.score + catBonus + genreBonus + crossCohortHint + cand.jitter - count * 4;
+          const effectiveScore = cand.score + catBonus + genreBonus + crossCohortHint + cand.jitter - count * 8;
           if (
             effectiveScore > bestEffectiveScore
             || (effectiveScore === bestEffectiveScore && bestIdx >= 0 && cand.oldestTaskMs < remainingCandidates[bestIdx].oldestTaskMs)
@@ -2761,14 +2835,21 @@ export class LiteRepository {
       }
       if (nextFocus.length < desiredSize) {
         const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
+        const hasAnyNonSlowLeft = (category: PublicationCategory) =>
+          remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === category && !isSlowCandidate(c));
+        const maxFallbackPerSource = Math.max(4, Math.ceil(desiredSize / 3));
         remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + a.jitter) || a.oldestTaskMs - b.oldestTaskMs);
         for (const chosen of remainingCandidates) {
           if (nextFocus.length >= desiredSize) break;
           if (selectedSet.has(chosen.workKey)) continue;
           const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
           if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill) continue;
-          const isSlow = Boolean(sourceTiers && speedRankFor(chosen.source) === 2);
-          if (isSlow && !catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0) continue;
+          const isSlow = isSlowCandidate(chosen);
+          const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
+          if (isSlow && (hasAnyNonSlowLeft(chosen.category) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
+            continue;
+          }
+          if (!catNeedsFill && chosenSourceCount >= maxFallbackPerSource) continue;
           selectedSet.add(chosen.workKey);
           recordSelectedTaxonomy(chosen);
           nextFocus.push({
