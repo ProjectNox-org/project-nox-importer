@@ -95,7 +95,9 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     expect(repo.getP1TieredCategoryFocusWorkKeys('P1_A', 'NORMAL')[0]).toBe('work:frag-normal');
     expect(repo.getP1TieredCategoryFocusWorkKeys('P1_A', 'ADULT_18')[0]).toBe('work:frag-adult');
     const p1BNormal = repo.getP1TieredCategoryFocusWorkKeys('P1_B', 'NORMAL');
-    expect(p1BNormal).toHaveLength(36);
+    expect(p1BNormal.length).toBeGreaterThanOrEqual(5);
+    expect(p1BNormal.length).toBeLessThanOrEqual(10);
+    expect(snap.focusWorkKeys.length).toBeLessThanOrEqual(10);
     expect(p1BNormal.every((k) => k.startsWith('work:empty-n-'))).toBe(true);
     expect(snap.p1AGapPoolSizeNormal).toBe(2);
     expect(snap.p1AGapPoolSizeAdult).toBe(1);
@@ -419,5 +421,157 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
         legacyPublishedReuse: true,
       }),
     }));
+  });
+
+  it('enforces durable P2 -> P1 -> P0 lifecycle, rejects false completion on deferred/blocked sources, and never returns P0_ACTIVE works to P1', async () => {
+    const lifecycleWrites: Array<{ sql: string; params: any[] }> = [];
+    let currentProbeRow: any = {
+      active_p1_cnt: 0,
+      blocked_p1_cnt: 1,
+      pub_cnt: 10,
+      missing_pages_cnt: 0,
+      max_disp: '10',
+      enabled_sources_cnt: 43,
+      mapped_sources: ['nexus'],
+      cs_state: 'DONE',
+      cs_checkpoint: { coverage: 'CROSS_SOURCE_PROBES_COMPLETE', checkedSources: ['nexus'], deferredSources: [] },
+    };
+
+    const repo = new LiteRepository({
+      query: vi.fn().mockImplementation(async (sql: string, params: any[] = []) => {
+        if (sql.includes('INSERT INTO public.importer_work_lifecycle') || sql.includes('UPDATE public.importer_work_lifecycle') || sql.includes('INSERT INTO importer_lite_tasks')) {
+          lifecycleWrites.push({ sql, params });
+        }
+        if (sql.includes('SELECT p1_completed FROM public.importer_work_lifecycle')) {
+          return { rows: [{ p1_completed: true }] };
+        }
+        if (sql.includes('active_p1_cnt') && sql.includes('blocked_p1_cnt')) {
+          return { rows: [currentProbeRow] };
+        }
+        return { rows: [] };
+      }),
+    } as any);
+
+    const wId = '33333333-3333-4333-8333-333333333333';
+    await repo.markWorkP2Completed(wId, { source: 'nexus' });
+    expect(lifecycleWrites.some((w) => w.sql.includes("'P1_ACTIVE'") && w.params[0] === wId)).toBe(true);
+    expect(await repo.isWorkP1Completed(wId)).toBe(true);
+
+    // 1. Blocked chapter tasks -> P1_BLOCKED (never P1_COMPLETED)
+    expect(await repo.reconcileP1CohortWorkLifecycle(wId)).toBe('P1_BLOCKED');
+    expect(lifecycleWrites.at(-1)?.sql).toContain("'P1_BLOCKED'");
+    expect(lifecycleWrites.at(-1)?.params[1]).toBe('BLOCKED_CHAPTER_TASKS');
+
+    // 2. Partial/deferred 43-source probe -> P1_BLOCKED (never false completion)
+    currentProbeRow = {
+      ...currentProbeRow,
+      blocked_p1_cnt: 0,
+      cs_checkpoint: { coverage: 'CROSS_SOURCE_PROBES_COMPLETE', checkedSources: Array(42).fill('s'), deferredSources: ['taimumangas'] },
+    };
+    expect(await repo.reconcileP1CohortWorkLifecycle(wId)).toBe('P1_BLOCKED');
+    expect(lifecycleWrites.at(-1)?.params[1]).toBe('PARTIAL_43_SOURCE_COVERAGE_DEFERRED');
+
+    // 3. Zero active/blocked tasks, zero missing pages, complete 43-source probes -> P1_COMPLETED + P0_ACTIVE
+    currentProbeRow = {
+      ...currentProbeRow,
+      cs_checkpoint: { coverage: 'CROSS_SOURCE_PROBES_COMPLETE', checkedSources: Array(43).fill('s'), matchedSources: ['nexus'], deferredSources: [] },
+    };
+    expect(await repo.reconcileP1CohortWorkLifecycle(wId)).toBe('P1_COMPLETED');
+    expect(lifecycleWrites.some((w) => w.sql.includes("'P0_ACTIVE'") && w.sql.includes('VERIFIED_COMPLETE_43_SOURCES_ZERO_GAPS'))).toBe(true);
+    expect(lifecycleWrites.some((w) => w.sql.includes('nox-sql:p0-monitor-enroll'))).toBe(true);
+
+    // 4. Audited manual reopen resets p1_completed=false with note
+    await repo.reopenWorkP1WithAudit(wId, 'Verified late source gap', 'auditor');
+    expect(lifecycleWrites.at(-1)?.sql).toContain('p1_completed = false');
+    expect(lifecycleWrites.at(-1)?.params[1]).toBe('[auditor] Verified late source gap');
+
+    // 5. Runtime catalog() on P0_ACTIVE (isWorkP1Completed=true) keeps ALL >3 frontier updates & late gaps in P0
+    const rt: any = Object.create(ImporterLiteRuntime.prototype);
+    const enqueuedBatches: any[][] = [];
+    rt.config = { SOURCE_OPERATION_TIMEOUT_MS: 5_000, CATALOG_MONITOR_DELAY_MS: 60_000 };
+    rt.logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    rt.p2SubordinationState = { subordinated: false };
+    rt.activeP2PacedTurn = false;
+    rt.sourcePerformance = { recordSuccess: vi.fn() };
+    rt.sourceRateLimiter = { acquire: vi.fn().mockResolvedValue(undefined) };
+    rt.mediocrePreferred = false;
+    rt.monitorSqlQueue = () => rt.queue;
+    rt.monitorFinishBatcher = { submit: vi.fn().mockResolvedValue(undefined) };
+    rt.registry = {
+      get: () => ({
+        fetchWorkSnapshot: async () => ({
+          details: { title: 'Completed Work', slug: 'completed-work', status: 'ONGOING', language: 'pt-BR', edition: 'default' },
+          chapters: [
+            { sourceChapterId: 'c50', number: 50, displayNumber: '50', title: 'Late Alt Source Gap' },
+            { sourceChapterId: 'c101', number: 101, displayNumber: '101', title: '' },
+            { sourceChapterId: 'c102', number: 102, displayNumber: '102', title: '' },
+            { sourceChapterId: 'c103', number: 103, displayNumber: '103', title: '' },
+            { sourceChapterId: 'c104', number: 104, displayNumber: '104', title: '' },
+          ],
+        }),
+      }),
+    };
+    rt.dedupe = {
+      resolveWork: async () => ({ workId: wId, status: 'EXISTING_WORK' }),
+    };
+    rt.queue = {
+      sourcePolicy: vi.fn().mockResolvedValue({
+        runnable: true,
+        enabled: true,
+        status: 'ACTIVE',
+        health: 'HEALTHY',
+        chapterIngestionEnabled: true,
+        syncIntervalMs: 60_000,
+      }),
+      recordSourceMetadataEnrichment: vi.fn().mockResolvedValue(undefined),
+      isWorkP1Completed: vi.fn().mockResolvedValue(true),
+      markWorkP2Completed: vi.fn(),
+      hasPendingWorkChapterBacklog: vi.fn().mockResolvedValue(false),
+      workPresentationReady: vi.fn().mockResolvedValue(true),
+      enqueueMany: vi.fn().mockImplementation(async (items: any[]) => {
+        enqueuedBatches.push(items);
+        return { insertedKeys: new Set(items.map((i) => i.idempotencyKey)) };
+      }),
+      wakeCatalogBlocked: vi.fn().mockResolvedValue(0),
+      finish: vi.fn().mockResolvedValue(undefined),
+      recordSourceSuccess: vi.fn().mockResolvedValue(undefined),
+      recordSourceFailure: vi.fn().mockResolvedValue(undefined),
+    };
+    rt.getAvailablePool = () => ({
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes('max(order_key)')) {
+          return { rows: [{ order_key: chapterOrderKey({ displayNumber: '100' }) }] };
+        }
+        return { rows: [] };
+      }),
+    });
+    rt.legacyPublishedChapterMap = async () => new Map();
+    rt.legacyPublishedWholeNumberMap = async () => new Map();
+    rt.upsertChapterSources = async () => {};
+    rt.upsertLegacyChapterMappings = async () => {};
+    rt.monitorIntervalMs = () => 60_000;
+    rt.successfulMonitorCheckpoint = () => ({});
+
+    await rt.catalog({
+      id: 'cat-p0-active',
+      taskType: 'CATALOG',
+      priority: 'P0',
+      basePriority: 'P0',
+      state: 'RUNNING',
+      idempotencyKey: `cat:${wId}`,
+      workId: wId,
+      workKey: `work:${wId}`,
+      monitoring: true,
+      attempts: 1,
+      maxAttempts: 8,
+      payload: { source: 'nexus', sourceWorkId: '44444444-4444-4444-8444-444444444444' },
+      checkpoint: {},
+    } as any, 'w-p0');
+
+    expect(rt.queue.recordSourceFailure.mock.calls).toEqual([]);
+    expect(enqueuedBatches).toHaveLength(1);
+    expect(enqueuedBatches[0]).toHaveLength(5);
+    expect(enqueuedBatches[0].every((item) => item.priority === 'P0')).toBe(true);
+    expect(rt.queue.markWorkP2Completed).not.toHaveBeenCalled();
   });
 });

@@ -823,6 +823,15 @@ export class ImporterLiteRuntime {
         });
         this.executor.setOnChapterPublished((publishedTask) => {
             void this.recordPublishedTaskCategory(publishedTask).catch(() => { });
+            if (publishedTask?.priority === 'P1') {
+                const activeCohortCount = typeof this.queue.getP1FocusWorkKeys === 'function'
+                    ? this.queue.getP1FocusWorkKeys().length
+                    : 0;
+                const refreshCooldownMs = activeCohortCount < 10 ? 5_000 : 12_000;
+                if (Date.now() - this.lastP1FocusRefreshAt >= refreshCooldownMs) {
+                    void this.refreshP1FocusGroupNow(false).catch(() => { });
+                }
+            }
         });
         this.dedupe = new DeduplicationEngine(catalogClient);
         this.historicalMetadataDedupe = sourceMetadataPool === pool
@@ -1835,19 +1844,22 @@ export class ImporterLiteRuntime {
         if (typeof this.queue.refreshP1FocusGroup !== 'function')
             return;
         const now = Date.now();
-        const hasWarmFocusGroup = typeof this.queue.getP1FocusWorkKeys === 'function'
-            && this.queue.getP1FocusWorkKeys().length >= 8;
-        const minFocusRefreshIntervalMs = hasWarmFocusGroup ? 60_000 : 45_000;
+        const activeFocusCount = typeof this.queue.getP1FocusWorkKeys === 'function'
+            ? this.queue.getP1FocusWorkKeys().length
+            : 0;
+        const minFocusRefreshIntervalMs = activeFocusCount >= 10
+            ? 20_000
+            : (activeFocusCount >= 5 ? 10_000 : 5_000);
         if (!force && now - this.lastP1FocusRefreshAt < minFocusRefreshIntervalMs)
             return;
-        if (!force && (this.sourceMetadataPool.waitingCount || 0) > 1 && typeof this.queue.getP1FocusWorkKeys === 'function' && this.queue.getP1FocusWorkKeys().length >= 5) {
+        if (!force && (this.sourceMetadataPool.waitingCount || 0) > 2 && activeFocusCount >= 5) {
             return;
         }
         if (this.p1FocusRefreshInFlight)
             return this.p1FocusRefreshInFlight;
         this.lastP1FocusRefreshAt = now;
-        // V3.0 Contract E: P1 cohort defaults to 10 works (adaptable 5..9 under measured bottleneck).
-        const measuredBottleneck = (this.sourceMetadataPool.waitingCount || 0) > 1
+        // V3.0 Contract E: P1 cohort defaults to 10 works (5 NORMAL + 5 ADULT_18, adaptable 5..9 only on sustained heavy contention).
+        const measuredBottleneck = (this.sourceMetadataPool.waitingCount || 0) > 3
             || this.hasSustainedSourceMetadataPoolPressure();
         const targetSize = measuredBottleneck ? 7 : 10;
         const sourceTiers = this.sourcePerformance.getTierMap([
@@ -5163,6 +5175,13 @@ export class ImporterLiteRuntime {
             // A source can reveal historical chapters later; those are P1 repairs,
             // not P0, without inferring that every numeric gap is a missing chapter.
             const p0Monitoring = task.monitoring || task.priority === 'P0' || task.priority === 'STAFF';
+            // P2 -> P1 -> P0 irreversible lifecycle: once a work reaches P1_COMPLETED / P0_ACTIVE,
+            // new releases (and late cross-source repairs) route directly through P0 and never
+            // automatically reopen P1.
+            const workAlreadyP1Completed = resolved.workId
+                && typeof this.queue.isWorkP1Completed === 'function'
+                ? await this.queue.isWorkP1Completed(resolved.workId)
+                : false;
             const knownFrontier = p0Monitoring
                 ? await this.getAvailablePool().query(`SELECT max(order_key) AS order_key
           FROM importer_lite_chapter_sources WHERE work_id=$1::uuid AND order_key LIKE 'n|%'`, [resolved.workId])
@@ -5188,15 +5207,19 @@ export class ImporterLiteRuntime {
                 .filter((orderKey) => orderKey.startsWith('n|'))
                 .sort();
             const newestManifestNormalOrder = normalOrderKeys.at(-1) || null;
-            const frontierNormalOrders = knownNormalOrder
-                ? normalOrderKeys.filter((orderKey) => orderKey > knownNormalOrder).slice(-3)
+            const frontierNormalOrdersAll = knownNormalOrder
+                ? normalOrderKeys.filter((orderKey) => orderKey > knownNormalOrder)
                 : [];
+            const frontierNormalOrders = workAlreadyP1Completed
+                ? frontierNormalOrdersAll
+                : frontierNormalOrdersAll.slice(-3);
             const frontierNormalOrderSet = new Set(frontierNormalOrders);
             const oldestManifestNormalOrder = normalOrderKeys[0] || null;
             const hasCandidateBeyondKnownFrontier = hasNonNormalChapter
                 || !knownNormalOrder
                 || (newestManifestNormalOrder !== null && newestManifestNormalOrder > knownNormalOrder);
-            const workHasPendingBacklog = (p0Monitoring
+            const workHasPendingBacklog = (!workAlreadyP1Completed
+                && p0Monitoring
                 && resolved.status !== 'NEW_WORK'
                 && task.priority !== 'STAFF'
                 && hasCandidateBeyondKnownFrontier
@@ -5238,7 +5261,9 @@ export class ImporterLiteRuntime {
                 const qualifiesForP0Release = p0Monitoring && !historicalRepair && (isBeyondKnownFrontier
                     || (!knownNormalOrder && isNewestManifestRelease && !workHasPendingBacklog)
                     || (!orderKey.startsWith('n|') && isNewestManifestRelease && (!workHasPendingBacklog || knownNormalOrder !== null)));
-                const chapterPriority = (qualifiesForP0Release || isNewWorkOpeningRelease) ? 'P0' : 'P1';
+                const chapterPriority = (qualifiesForP0Release
+                    || isNewWorkOpeningRelease
+                    || (p0Monitoring && workAlreadyP1Completed)) ? 'P0' : 'P1';
                 sourceRows.push({ workId: resolved.workId, chapterKey, source, sourceWorkId, sourceChapterId: chapter.sourceChapterId,
                     language, edition, orderKey, sourceRank: resolveRankForSource(source, this.mediocrePreferred) });
                 const legacyChapterId = legacyPublished.get(String(chapter.sourceChapterId))
@@ -5260,7 +5285,7 @@ export class ImporterLiteRuntime {
                         chapterKey, priority: chapterPriority, idempotencyKey: `lite:chapter:${resolved.workId}:${chapterKey}`,
                         payload: { displayNumber, chapterTitle: chapter.title || '', chapterKind: chapterKindValue, orderKey, language, edition,
                             ...(p0Monitoring && orderKey.startsWith('n|') && orderKey < String(newestManifestNormalOrder || '')
-                                ? { historicalManifestRepair: true } : {}) } };
+                                ? (workAlreadyP1Completed ? { p0PostCompletionRelease: true } : { historicalManifestRepair: true }) : {}) } };
                     if (!chapterTaskByKey.has(candidate.idempotencyKey))
                         chapterTaskByKey.set(candidate.idempotencyKey, candidate);
                 }
@@ -5269,7 +5294,7 @@ export class ImporterLiteRuntime {
             // A mapped legacy publication is authoritative even if another source
             // entry for the same canonical identity was not mapped yet.
             const chapterTasks = [...chapterTaskByKey.values()].filter((candidate) => !legacyByChapterKey.has(String(candidate.chapterKey)));
-            if (resolved.status !== 'NEW_WORK' && task.priority !== 'STAFF' && !knownNormalOrder) {
+            if (!workAlreadyP1Completed && resolved.status !== 'NEW_WORK' && task.priority !== 'STAFF' && !knownNormalOrder) {
                 const hasUnpublishedFrontierPredecessor = workHasPendingBacklog || chapterTasks.some((candidate) => {
                     const candidateOrder = String(candidate.payload?.orderKey || '');
                     return candidateOrder.startsWith('n|')
@@ -5312,6 +5337,16 @@ export class ImporterLiteRuntime {
                 return;
             }
             const materialized = await this.queue.enqueueMany(chapterTasks);
+            if (!workAlreadyP1Completed && typeof this.queue.markWorkP2Completed === 'function') {
+                const readyForP1 = chapterTasks.length > 0 || await this.queue.workPresentationReady(resolved.workId);
+                if (readyForP1) {
+                    await this.queue.markWorkP2Completed(resolved.workId, {
+                        source,
+                        resolvedStatus: resolved.status,
+                        chapterCount: snapshot.chapters.length,
+                    });
+                }
+            }
             const newReleaseCount = chapterTasks.filter((candidate) => candidate.priority === 'P0' && materialized.insertedKeys.has(candidate.idempotencyKey)).length;
             // A newly confirmed mapping (or repaired presentation metadata) is
             // evidence worth re-evaluating. This indexed, per-work wake-up replaces
