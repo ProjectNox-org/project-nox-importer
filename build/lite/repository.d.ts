@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { type LitePriority, type LiteTask, type LiteTaskState, type LiteTaskType } from './types.js';
 import { DiversitySelectionHistory } from './dynamic-diversity-history.js';
+import { type PublicationCategory } from './category-balancer.js';
 type Db = Pick<Pool, 'query' | 'connect'>;
 /**
  * Older catalog passes could put two legacy mappings for one canonical chapter
@@ -115,6 +116,16 @@ export interface P1FocusGroupSnapshot {
     completedWorksSinceBoot: number;
     recentCompletedWorkIds: string[];
     refreshedAt: string | null;
+    normalFocusPoolSize?: number;
+    adultFocusPoolSize?: number;
+    p1AGapPoolSizeNormal?: number;
+    p1AGapPoolSizeAdult?: number;
+    p1BEmptyPoolSizeNormal?: number;
+    p1BEmptyPoolSizeAdult?: number;
+    p1AClaims?: number;
+    p1BClaims?: number;
+    p1BAdmittedWhileP1AReady?: number;
+    p1AInternalGapWorksInFocus?: number;
 }
 /** Direct YSQL persistence. Network, adapters and Telegram are never invoked here. */
 export declare class LiteRepository {
@@ -128,6 +139,18 @@ export declare class LiteRepository {
     private manifestP1ReserveCache;
     private readonly coolingSources;
     private p1FocusWorkKeys;
+    private p1NormalFocusWorkKeys;
+    private p1AdultFocusWorkKeys;
+    private p1NormalGapFocusWorkKeys;
+    private p1AdultGapFocusWorkKeys;
+    private p1NormalEmptyFocusWorkKeys;
+    private p1AdultEmptyFocusWorkKeys;
+    private p1WorkCategoryByKey;
+    private p1WorkTierByKey;
+    private p1AClaims;
+    private p1BClaims;
+    private p1BAdmittedWhileP1AReady;
+    private p1AInternalGapWorksInFocus;
     private p1FocusMeta;
     private p1FocusTargetSize;
     private p1FocusRefreshedAt;
@@ -307,11 +330,31 @@ export declare class LiteRepository {
     refreshP1FocusGroup(options?: {
         targetSize?: number;
         maxPerSource?: number;
+        categoryPoolSize?: number;
         sourceTiers?: ReadonlyMap<string, 'FAST' | 'NORMAL' | 'SLOW'>;
     }): Promise<P1FocusGroupSnapshot>;
     getDiversityHistory(): DiversitySelectionHistory;
     getDiversityHistorySnapshot(): import("./dynamic-diversity-history.js").DiversityHistorySnapshot;
     getP1FocusWorkKeys(): string[];
+    getP1CategoryFocusWorkKeys(category: PublicationCategory): string[];
+    getP1TieredCategoryFocusWorkKeys(tier: 'P1_A' | 'P1_B', category: PublicationCategory): string[];
+    getP1CategoryAvailability(): {
+        normal: boolean;
+        adult: boolean;
+    };
+    getP1TieredAvailability(): {
+        p1A: {
+            normal: boolean;
+            adult: boolean;
+        };
+        p1B: {
+            normal: boolean;
+            adult: boolean;
+        };
+    };
+    recordP1TierClaim(task: Pick<LiteTask, 'priority' | 'taskType' | 'workKey'>): void;
+    getWorkCategoryHint(workKey: string): PublicationCategory | null;
+    resolveTaskCategory(task: Pick<LiteTask, 'workId' | 'workKey' | 'payload'>): Promise<PublicationCategory>;
     getP1FocusGroupSnapshot(): P1FocusGroupSnapshot;
     /**
      * Determines whether executable or recoverable P1 historical backlog exists

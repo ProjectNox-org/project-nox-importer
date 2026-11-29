@@ -162,6 +162,16 @@ export declare class ImporterLiteRuntime {
     private p0CycleLedgerId;
     private p0CycleFastPathMatches;
     private p0CycleFastPathWoken;
+    private p0SourceCursors?;
+    private p0PagesFetchedCycle;
+    private p0SourcesCompleteCycle;
+    private p0SourcesPartialCycle;
+    private p0LastCycleHonesty;
+    private categoryBalancer?;
+    private isDualCategoryBalancingEnabled;
+    private getCategoryBalancer;
+    private getTaskCategoryFast;
+    private recordPublishedTaskCategory;
     /**
      * A queued checkout from the importer's two-connection pool is a local,
      * transient condition, not proof that the Reader is unhealthy. Claims are

@@ -31,6 +31,11 @@ import { SourcePerformanceTracker } from './source-performance.js';
 import { isMediocrePreferredEnv, resolveMediocrePreferred } from '../sources/mediocretoons/mediocretoons-diagnostic.js';
 import { classifyWorkContentRating } from '../core/content-rating.js';
 import {
+  classifyPublicationCategory,
+  DualCategoryThroughputBalancer,
+  type PublicationCategory,
+} from './category-balancer.js';
+import {
   ALIAS_ONLY_SOURCE_IDS,
   AliasOnlyEnrichmentService,
   AliasOnlyRepository,
@@ -549,6 +554,62 @@ export class ImporterLiteRuntime {
   private p0CycleLedgerId: string | null = null;
   private p0CycleFastPathMatches = 0;
   private p0CycleFastPathWoken = 0;
+  private p0SourceCursors?: Map<string, string | null>;
+  private p0PagesFetchedCycle = 0;
+  private p0SourcesCompleteCycle = 0;
+  private p0SourcesPartialCycle = 0;
+  private p0LastCycleHonesty: Record<string, unknown> | null = null;
+  private categoryBalancer?: DualCategoryThroughputBalancer;
+
+  private isDualCategoryBalancingEnabled(): boolean {
+    const raw = String(process.env.V3_DUAL_CATEGORY_BALANCING_ENABLED ?? 'true').trim().toLowerCase();
+    return raw !== 'false' && raw !== '0' && raw !== 'off';
+  }
+
+  private getCategoryBalancer(): DualCategoryThroughputBalancer {
+    if (!this.categoryBalancer) {
+      const rawTarget = Number(process.env.V3_CATEGORY_TARGET_PER_MIN ?? 10);
+      const targetPerCategoryPerMin = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : 10;
+      this.categoryBalancer = new DualCategoryThroughputBalancer({
+        targetPerCategoryPerMin,
+      });
+    }
+    return this.categoryBalancer;
+  }
+
+  private getTaskCategoryFast(task: LiteTask): PublicationCategory | null {
+    const queueHint = typeof (this.queue as any)?.getWorkCategoryHint === 'function'
+      ? (this.queue.getWorkCategoryHint(task.workKey) as PublicationCategory | null)
+      : null;
+    if (queueHint) return queueHint;
+    const payload = (task.payload ?? {}) as Record<string, unknown>;
+    const rawRating = payload.contentRating ?? payload.content_rating;
+    const rawAge = payload.ageRating ?? payload.age_rating;
+    const rawTags = Array.isArray(payload.tags) ? payload.tags : Array.isArray(payload.genres) ? payload.genres : undefined;
+    const rawSource = typeof payload.source === 'string' ? payload.source : null;
+    const parsedAge = rawAge !== undefined ? Number(rawAge) : null;
+    if (
+      classifyPublicationCategory({
+        contentRating: typeof rawRating === 'string' ? rawRating : null,
+        ageRating: Number.isFinite(parsedAge) ? parsedAge : null,
+        tags: rawTags as any,
+        source: rawSource,
+      }) === 'ADULT_18'
+    ) {
+      return 'ADULT_18';
+    }
+    // Defer NORMAL confirmation to resolveTaskCategory() when tags/DB have not been checked
+    // so works with GENERAL metadata + explicit adult tags/sources are never miscounted as NORMAL.
+    return null;
+  }
+
+  private async recordPublishedTaskCategory(task: LiteTask): Promise<void> {
+    let category = this.getTaskCategoryFast(task);
+    if (!category && typeof (this.queue as any)?.resolveTaskCategory === 'function') {
+      category = await this.queue.resolveTaskCategory(task);
+    }
+    this.getCategoryBalancer().recordPublished(category ?? 'NORMAL');
+  }
 
   /**
    * A queued checkout from the importer's two-connection pool is a local,
@@ -863,6 +924,9 @@ export class ImporterLiteRuntime {
       if (Date.now() - this.lastP1FocusRefreshAt >= 15_000) {
         void this.refreshP1FocusGroupNow(true).catch(() => {});
       }
+    });
+    this.executor.setOnChapterPublished((publishedTask) => {
+      void this.recordPublishedTaskCategory(publishedTask).catch(() => {});
     });
     this.dedupe = new DeduplicationEngine(catalogClient);
     this.historicalMetadataDedupe = sourceMetadataPool === pool
@@ -1608,6 +1672,9 @@ export class ImporterLiteRuntime {
         this.p0CycleLedgerId = activeCycleId;
         this.p0CycleFastPathMatches = 0;
         this.p0CycleFastPathWoken = 0;
+        this.p0PagesFetchedCycle = 0;
+        this.p0SourcesCompleteCycle = 0;
+        this.p0SourcesPartialCycle = 0;
       }
 
       // Prioritize uninspected sources in the current active cycle to complete cycles efficiently
@@ -1624,7 +1691,7 @@ export class ImporterLiteRuntime {
           await coordinator.completeCycle({ expectedSources: enabledSources });
           const completedMetrics = coordinator.getCycleMetrics();
           this.logger.info('P0 universal cycle completed', completedMetrics);
-          // Persist the completed 43/43 ledger snapshot BEFORE advancing resets metrics & completedSources.
+          // Persist the completed ledger snapshot BEFORE advancing resets metrics & completedSources.
           await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
             source,
             fastPathMatches: this.p0CycleFastPathMatches,
@@ -1634,6 +1701,9 @@ export class ImporterLiteRuntime {
           this.p0CycleLedgerId = coordinator.getCycleMetrics().cycleId;
           this.p0CycleFastPathMatches = 0;
           this.p0CycleFastPathWoken = 0;
+          this.p0PagesFetchedCycle = 0;
+          this.p0SourcesCompleteCycle = 0;
+          this.p0SourcesPartialCycle = 0;
         }
       };
 
@@ -1653,22 +1723,46 @@ export class ImporterLiteRuntime {
         return false;
       }
 
-      let items: CatalogItem[] = [];
+      const cursorMap = (this.p0SourceCursors ??= new Map<string, string | null>());
+      const startCursor = cursorMap.get(source) ?? null;
+      const rawMaxPages = Number(process.env.P0_CYCLE_MAX_PAGES_PER_TURN ?? 3);
+      const maxPages = Number.isFinite(rawMaxPages) && rawMaxPages >= 1 ? Math.min(10, Math.floor(rawMaxPages)) : 3;
+      const dedupedBySourceWorkId = new Map<string, CatalogItem>();
+      let cursor: string | null = startCursor;
+      let pagesFetched = 0;
+      let reachedEndWithoutNextCursor = false;
+
       try {
         let host = source;
         try { host = new URL(adapter.baseUrl).host || source; } catch { /* test double */ }
-        await this.sourceRateLimiter.acquire(host, undefined, 15_000);
-        const updated = await withTimeout(
-          adapter.fetchUpdatedWorks(null, { mode: 'maintenance' }),
-          this.config.SOURCE_OPERATION_TIMEOUT_MS,
-          'CYCLE_FETCH_UPDATED_TIMEOUT'
-        );
-        items = (updated.works || []).map((w) => ({
-          sourceWorkId: w.sourceWorkId,
-          title: w.title,
-          slug: w.slug,
-          source,
-        }));
+        for (let page = 0; page < maxPages; page++) {
+          await this.sourceRateLimiter.acquire(host, undefined, 15_000);
+          const updated = await withTimeout(
+            adapter.fetchUpdatedWorks(cursor, { mode: 'maintenance' }),
+            this.config.SOURCE_OPERATION_TIMEOUT_MS,
+            'CYCLE_FETCH_UPDATED_TIMEOUT',
+          );
+          pagesFetched++;
+          const pageWorks = updated.works || [];
+          for (const w of pageWorks) {
+            const key = String(w.sourceWorkId || '');
+            if (!key || dedupedBySourceWorkId.has(key)) continue;
+            dedupedBySourceWorkId.set(key, {
+              sourceWorkId: w.sourceWorkId,
+              title: w.title,
+              slug: w.slug,
+              source,
+            });
+          }
+          const nextCursor = updated.nextCursor ? String(updated.nextCursor) : null;
+          if (!nextCursor || nextCursor === cursor || pageWorks.length === 0) {
+            reachedEndWithoutNextCursor = true;
+            cursor = null;
+            break;
+          }
+          cursor = nextCursor;
+        }
+        cursorMap.set(source, reachedEndWithoutNextCursor ? null : cursor);
       } catch (fetchErr: any) {
         this.logger.warn('Source catalog feed fetch failed during cycle', { source, error: fetchErr?.message });
         await coordinator.recordSourceCoverage(source, 'FAILED', fetchErr?.message || 'FETCH_ERROR');
@@ -1677,6 +1771,7 @@ export class ImporterLiteRuntime {
         return false;
       }
 
+      const items = [...dedupedBySourceWorkId.values()];
       if (items.length === 0) {
         this.logger.warn('Source catalog feed returned zero items on HTTP success; marking FAILED to prevent false NOT_FOUND', { source });
         await coordinator.recordSourceCoverage(source, 'FAILED', 'EMPTY_CATALOG_RESPONSE');
@@ -1685,13 +1780,31 @@ export class ImporterLiteRuntime {
         return false;
       }
 
-      await coordinator.recordSourceCatalog(source, items, { isFullCatalog: false });
-      const matches = await coordinator.matchCandidateWorks(items, { isFullCatalog: false });
+      // Honest coverage flag: a sweep is only marked isFullCatalog=true when pagination started from
+      // cursor=null AND traversed all pages to nextCursor=null cleanly without truncation.
+      const completedFromStart = startCursor === null && reachedEndWithoutNextCursor;
+      this.p0PagesFetchedCycle = (this.p0PagesFetchedCycle ?? 0) + pagesFetched;
+      if (completedFromStart) this.p0SourcesCompleteCycle = (this.p0SourcesCompleteCycle ?? 0) + 1;
+      else this.p0SourcesPartialCycle = (this.p0SourcesPartialCycle ?? 0) + 1;
+
+      await coordinator.recordSourceCatalog(source, items, { isFullCatalog: completedFromStart });
+      const matches = await coordinator.matchCandidateWorks(items, { isFullCatalog: completedFromStart });
 
       const fastPathPairs = new Map<string, string>();
+      const newlyMatchedByWork = new Map<string, Array<{ source: string; sourceWorkId: string }>>();
       for (const match of matches) {
         if (match?.item?.sourceWorkId && match?.work?.id) {
-          fastPathPairs.set(String(match.item.sourceWorkId), String(match.work.id));
+          const swId = String(match.item.sourceWorkId);
+          const wId = String(match.work.id);
+          fastPathPairs.set(swId, wId);
+          const list = newlyMatchedByWork.get(wId) || [];
+          list.push({ source, sourceWorkId: swId });
+          newlyMatchedByWork.set(wId, list);
+        }
+      }
+      if (newlyMatchedByWork.size > 0 && typeof (this.queue as any).enrollConfirmedP0Mappings === 'function') {
+        for (const [wId, mappings] of newlyMatchedByWork.entries()) {
+          await (this.queue as any).enrollConfirmedP0Mappings(wId, mappings).catch(() => 0);
         }
       }
       if (typeof (this.queue as any).existingSourceWorkMappings === 'function' && items.length > 0) {
@@ -1729,6 +1842,10 @@ export class ImporterLiteRuntime {
         source,
         fastPathMatches: this.p0CycleFastPathMatches,
         fastPathWoken: this.p0CycleFastPathWoken,
+        pagesFetchedTotal: this.p0PagesFetchedCycle ?? pagesFetched,
+        sourcesWithCompletePagination: this.p0SourcesCompleteCycle ?? 0,
+        sourcesWithPartialFeed: this.p0SourcesPartialCycle ?? 0,
+        lastSourceComplete: completedFromStart,
       });
       return true;
     } catch (err: any) {
@@ -1742,7 +1859,15 @@ export class ImporterLiteRuntime {
   private async persistP0PairCoverageCheckpoint(
     coordinator: P0CycleCoordinator,
     enabledSources: readonly string[],
-    fastPathMeta: { source: string; fastPathMatches: number; fastPathWoken: number },
+    fastPathMeta: {
+      source: string;
+      fastPathMatches: number;
+      fastPathWoken: number;
+      pagesFetchedTotal?: number;
+      sourcesWithCompletePagination?: number;
+      sourcesWithPartialFeed?: number;
+      lastSourceComplete?: boolean;
+    },
   ): Promise<void> {
     const dbPool = this.sourceMetadataPool || this.pool;
     if (!dbPool || typeof (dbPool as any).query !== 'function') return;
@@ -1754,8 +1879,13 @@ export class ImporterLiteRuntime {
       const completedSources = Object.keys(coordinator.getSourceProgress());
       const canonicalCount = Math.max(0, Number(m.canonicalWorks || m.eligibleWorks || 0));
       const sourceCount = Math.max(1, enabledSources.length || completedSources.length);
+      const completeCount = Number(fastPathMeta.sourcesWithCompletePagination ?? 0);
+      const partialCount = Number(fastPathMeta.sourcesWithPartialFeed ?? 0);
+      const cycleKind = completeCount > 0 && partialCount === 0
+        ? 'PAGINATED_COMPLETE'
+        : 'MULTI_PAGE_INCREMENTAL';
       const countsByStatus = {
-        cycleKind: 'FAST_PATH_FEED',
+        cycleKind,
         worksVerified: m.worksVerified,
         catalogItemsSeen: m.catalogItemsSeen,
         sourcesProcessed: m.sourcesProcessed,
@@ -1764,12 +1894,20 @@ export class ImporterLiteRuntime {
         unmatchedCandidates: m.unmatchedCandidates,
         newMappingsDiscovered: m.newMappingsDiscovered,
         lastFastPathSource: fastPathMeta.source,
+        lastSourceComplete: Boolean(fastPathMeta.lastSourceComplete),
+        pagesFetchedTotal: Number(fastPathMeta.pagesFetchedTotal ?? 0),
+        sourcesWithCompletePagination: completeCount,
+        sourcesWithPartialFeed: partialCount,
         fastPathMatches: fastPathMeta.fastPathMatches,
         fastPathWoken: fastPathMeta.fastPathWoken,
       };
+      this.p0LastCycleHonesty = countsByStatus;
       const cursorState = {
         lastSource: fastPathMeta.source,
         p0CycleSourceIndex: this.p0CycleSourceIndex,
+        activeCursors: Object.fromEntries(
+          [...(this.p0SourceCursors?.entries() ?? [])].filter(([, v]) => v !== null),
+        ),
         updatedAt: new Date().toISOString(),
       };
       await dbPool.query(
@@ -3659,6 +3797,7 @@ export class ImporterLiteRuntime {
         } finally {
           this.claimGate.release();
         }
+        let activeCategory: PublicationCategory | null = null;
         try {
           if (!task) {
             if (this.lastClaimFilteredByExclusions) {
@@ -3676,6 +3815,10 @@ export class ImporterLiteRuntime {
             await sleep(6_000 + Math.floor(Math.random() * 4_000));
             continue;
           }
+          if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
+            activeCategory = this.getTaskCategoryFast(task);
+            if (activeCategory) this.getCategoryBalancer().acquireActive(activeCategory);
+          }
           telemetryCollector.setSlotState(slotIndex,
             task.taskType === 'IMPORT_CHAPTER' ? 'ACTIVE_DOWNLOAD' : task.taskType === 'PUBLISH' ? 'ACTIVE_DB' : 'ACTIVE_SOURCE',
             task.taskType);
@@ -3685,6 +3828,7 @@ export class ImporterLiteRuntime {
           telemetryCollector.setSlotState(slotIndex, 'IDLE');
           this.setWorkerLiveness(workerId, 'IDLE');
         } finally {
+          if (activeCategory) this.getCategoryBalancer().releaseActive(activeCategory);
           if (admissionAcquired) this.chapterAdmissionGate.release();
         }
       } catch {
@@ -3764,40 +3908,192 @@ export class ImporterLiteRuntime {
       const focusWorkKeys = typeof (this.queue as any).getP1FocusWorkKeys === 'function'
         ? this.queue.getP1FocusWorkKeys()
         : [];
+      const hasTieredPools = this.isDualCategoryBalancingEnabled()
+        && typeof (this.queue as any).getP1TieredCategoryFocusWorkKeys === 'function';
+      const normalFocusKeys = this.isDualCategoryBalancingEnabled()
+        && typeof (this.queue as any).getP1CategoryFocusWorkKeys === 'function'
+        ? (this.queue as any).getP1CategoryFocusWorkKeys('NORMAL') as string[]
+        : [];
+      const adultFocusKeys = this.isDualCategoryBalancingEnabled()
+        && typeof (this.queue as any).getP1CategoryFocusWorkKeys === 'function'
+        ? (this.queue as any).getP1CategoryFocusWorkKeys('ADULT_18') as string[]
+        : [];
+      const p1ANormalKeys = hasTieredPools
+        ? (this.queue as any).getP1TieredCategoryFocusWorkKeys('P1_A', 'NORMAL') as string[]
+        : [];
+      const p1AAdultKeys = hasTieredPools
+        ? (this.queue as any).getP1TieredCategoryFocusWorkKeys('P1_A', 'ADULT_18') as string[]
+        : [];
+      const p1BNormalKeys = hasTieredPools
+        ? (this.queue as any).getP1TieredCategoryFocusWorkKeys('P1_B', 'NORMAL') as string[]
+        : [];
+      const p1BAdultKeys = hasTieredPools
+        ? (this.queue as any).getP1TieredCategoryFocusWorkKeys('P1_B', 'ADULT_18') as string[]
+        : [];
+      const hasP1APools = p1ANormalKeys.length > 0 || p1AAdultKeys.length > 0;
+      const hasP1BPools = p1BNormalKeys.length > 0 || p1BAdultKeys.length > 0;
+      const hasCategoryPools = normalFocusKeys.length > 0 || adultFocusKeys.length > 0;
+      const effectiveFocusKeys = focusWorkKeys.length > 0
+        ? focusWorkKeys
+        : [...new Set([...normalFocusKeys, ...adultFocusKeys])];
       const excludedSources = typeof (this.executor as any).getSaturatedFairSources === 'function'
         ? this.executor.getSaturatedFairSources()
         : [];
-      const preferFocus = (this.p1ClaimCounter++ % 10) !== 9;
       let activeExcluded = excludedSources;
-      let task = (focusWorkKeys.length > 0 || activeExcluded.length > 0)
-        ? await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-          focusWorkKeys,
-          preferFocus,
-          excludedSources: activeExcluded,
-          chaptersOnly: true,
-        })
-        : await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-          chaptersOnly: true,
-        });
-      if (!task && preferFocus && focusWorkKeys.length > 0) {
-        task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-          focusWorkKeys,
-          preferFocus: false,
-          excludedSources: activeExcluded,
-          chaptersOnly: true,
-        });
-      }
-      if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-        const hardExcluded = (this.executor as any).getHardSaturatedSources() as string[];
-        if (hardExcluded.length < activeExcluded.length) {
-          activeExcluded = hardExcluded;
+      let task: LiteTask | null = null;
+
+      if (hasP1APools || hasP1BPools) {
+        const balancer = this.getCategoryBalancer();
+        // Phase 1 (Requisito 35): Strict P0 > P1-A (gap recovery) ahead of P1-B (empty works).
+        if (hasP1APools) {
+          const prefA = balancer.choosePreferredCategory({
+            normal: p1ANormalKeys.length > 0,
+            adult: p1AAdultKeys.length > 0,
+          });
+          const primaryA = prefA === 'ADULT_18'
+            ? (p1AAdultKeys.length > 0 ? p1AAdultKeys : p1ANormalKeys)
+            : (p1ANormalKeys.length > 0 ? p1ANormalKeys : p1AAdultKeys);
+          const secondaryA = prefA === 'ADULT_18' ? p1ANormalKeys : p1AAdultKeys;
+
           task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-            focusWorkKeys,
+            focusWorkKeys: primaryA,
+            preferFocus: true,
+            excludedSources: activeExcluded,
+            chaptersOnly: true,
+          });
+          if (!task && secondaryA.length > 0) {
+            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+              focusWorkKeys: secondaryA,
+              preferFocus: true,
+              excludedSources: activeExcluded,
+              chaptersOnly: true,
+            });
+          }
+          if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
+            const hardExcluded = (this.executor as any).getHardSaturatedSources() as string[];
+            if (hardExcluded.length < activeExcluded.length) {
+              activeExcluded = hardExcluded;
+              const allP1AKeys = [...new Set([...p1ANormalKeys, ...p1AAdultKeys])];
+              task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                focusWorkKeys: allP1AKeys,
+                preferFocus: true,
+                excludedSources: activeExcluded,
+                chaptersOnly: true,
+              });
+            }
+          }
+        }
+
+        // Phase 2: P1-B (empty works) ONLY when no executable P1-A work could be claimed.
+        if (!task && hasP1BPools) {
+          const prefB = balancer.choosePreferredCategory({
+            normal: p1BNormalKeys.length > 0,
+            adult: p1BAdultKeys.length > 0,
+          });
+          const primaryB = prefB === 'ADULT_18'
+            ? (p1BAdultKeys.length > 0 ? p1BAdultKeys : p1BNormalKeys)
+            : (p1BNormalKeys.length > 0 ? p1BNormalKeys : p1BAdultKeys);
+          const secondaryB = prefB === 'ADULT_18' ? p1BNormalKeys : p1BAdultKeys;
+
+          task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+            focusWorkKeys: primaryB,
+            preferFocus: true,
+            excludedSources: activeExcluded,
+            chaptersOnly: true,
+          });
+          if (!task && secondaryB.length > 0) {
+            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+              focusWorkKeys: secondaryB,
+              preferFocus: true,
+              excludedSources: activeExcluded,
+              chaptersOnly: true,
+            });
+          }
+        }
+
+        // Last-resort unfocused sweep only if neither P1-A nor P1-B focus pools yielded a claim.
+        if (!task && effectiveFocusKeys.length > 0) {
+          task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+            focusWorkKeys: effectiveFocusKeys,
             preferFocus: false,
             excludedSources: activeExcluded,
             chaptersOnly: true,
           });
         }
+        if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
+          const hardExcluded = (this.executor as any).getHardSaturatedSources() as string[];
+          if (hardExcluded.length < activeExcluded.length) {
+            activeExcluded = hardExcluded;
+            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+              focusWorkKeys: effectiveFocusKeys,
+              preferFocus: false,
+              excludedSources: activeExcluded,
+              chaptersOnly: true,
+            });
+          }
+        }
+      } else {
+        const availability = hasCategoryPools
+          ? (typeof (this.queue as any).getP1CategoryAvailability === 'function'
+            ? (this.queue as any).getP1CategoryAvailability()
+            : { normal: normalFocusKeys.length > 0, adult: adultFocusKeys.length > 0 })
+          : null;
+        const preferredCategory = availability
+          ? this.getCategoryBalancer().choosePreferredCategory(availability)
+          : null;
+        const primaryFocusKeys = preferredCategory === 'ADULT_18'
+          ? (adultFocusKeys.length > 0 ? adultFocusKeys : normalFocusKeys)
+          : preferredCategory === 'NORMAL'
+            ? (normalFocusKeys.length > 0 ? normalFocusKeys : adultFocusKeys)
+            : focusWorkKeys;
+        const secondaryFocusKeys = preferredCategory === 'ADULT_18'
+          ? normalFocusKeys
+          : preferredCategory === 'NORMAL'
+            ? adultFocusKeys
+            : [];
+        const preferFocus = (this.p1ClaimCounter++ % 10) !== 9;
+        const initialFocusKeys = preferFocus ? primaryFocusKeys : effectiveFocusKeys;
+        task = (initialFocusKeys.length > 0 || activeExcluded.length > 0)
+          ? await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+            focusWorkKeys: initialFocusKeys,
+            preferFocus,
+            excludedSources: activeExcluded,
+            chaptersOnly: true,
+          })
+          : await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+            chaptersOnly: true,
+          });
+        if (!task && preferFocus && secondaryFocusKeys.length > 0) {
+          task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+            focusWorkKeys: secondaryFocusKeys,
+            preferFocus: true,
+            excludedSources: activeExcluded,
+            chaptersOnly: true,
+          });
+        }
+        if (!task && preferFocus && effectiveFocusKeys.length > 0) {
+          task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+            focusWorkKeys: effectiveFocusKeys,
+            preferFocus: false,
+            excludedSources: activeExcluded,
+            chaptersOnly: true,
+          });
+        }
+        if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
+          const hardExcluded = (this.executor as any).getHardSaturatedSources() as string[];
+          if (hardExcluded.length < activeExcluded.length) {
+            activeExcluded = hardExcluded;
+            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+              focusWorkKeys: effectiveFocusKeys,
+              preferFocus: false,
+              excludedSources: activeExcluded,
+              chaptersOnly: true,
+            });
+          }
+        }
+      }
+      if (task && typeof (this.queue as any).recordP1TierClaim === 'function') {
+        (this.queue as any).recordP1TierClaim(task);
       }
       if (task?.taskType === 'IMPORT_CHAPTER' && task.priority !== this.fairDemandImportPriority) {
         // The claim gate makes this a true priority-boundary refresh: no
@@ -4204,6 +4500,8 @@ export class ImporterLiteRuntime {
         p1FocusGroup: typeof (this.queue as any).getP1FocusGroupSnapshot === 'function'
           ? this.queue.getP1FocusGroupSnapshot()
           : null,
+        categoryThroughput: this.getCategoryBalancer().getSnapshot(),
+        p0CoverageHonesty: this.p0LastCycleHonesty ?? null,
         p2NewWorkPolicy: this.p2SubordinationState,
         sourceFairness: {
           effectiveChapterAdmissionCap: this.executor.getEffectiveChapterAdmissionCap(),
@@ -4361,6 +4659,8 @@ export class ImporterLiteRuntime {
       p1FocusGroup: typeof (this.queue as any).getP1FocusGroupSnapshot === 'function'
         ? this.queue.getP1FocusGroupSnapshot()
         : null,
+      categoryThroughput: this.getCategoryBalancer().getSnapshot(),
+      p0CoverageHonesty: this.p0LastCycleHonesty ?? null,
       p2NewWorkPolicy: this.p2SubordinationState,
       sourceFairness: {
         readySources: fairSources,

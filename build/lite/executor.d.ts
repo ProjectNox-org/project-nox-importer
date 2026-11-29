@@ -107,7 +107,9 @@ export declare class LiteExecutor {
     private readonly slowBackgroundGate;
     constructor(db: Pool, queue: LiteRepository, registry: SourceRegistry, storage: StorageProvider, importerUserId: string, downloads: AsyncSemaphore, perChapterPageConcurrency?: number, bufferedPages?: AsyncSemaphore, sourceRateLimiter?: HostRateLimiter, chapterWorkerCapacity?: number, onRouteSelected?: ((taskId: string, source: string) => void) | undefined, pageBytes?: PageByteBudget, chapterManifestTimeoutMs?: number, refreshFairDemandOnSourceBurst?: (() => Promise<void>) | undefined, pageAdmissionTimeoutMs?: number, pageTransferTimeoutMs?: number);
     private onTierChanged?;
+    private onChapterPublished?;
     private mediocrePreferred;
+    setOnChapterPublished(callback?: (task: LiteTask, outcome: 'INLINE_PUBLISHED' | 'PUBLISHED') => void): void;
     setMediocrePreferred(enabled: boolean): void;
     isMediocrePreferred(): boolean;
     setPerformanceTracker(tracker: SourcePerformanceTracker | null, onTierChanged?: (source: string) => void): void;

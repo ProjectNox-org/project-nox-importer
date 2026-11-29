@@ -2,10 +2,37 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { SOURCE_CONCURRENCY_LIMITS } from '../core/concurrency.js';
 import { LITE_PRIORITY_RANK } from './types.js';
-import { parseCanonicalChapterKey } from './chapter-identity.js';
+import { chapterOrderKey, parseCanonicalChapterKey } from './chapter-identity.js';
 import { DIVERSITY_HISTORY_SETTINGS_KEY, DiversitySelectionHistory, normalizeDynamicTaxonomyTags, } from './dynamic-diversity-history.js';
 import { STORED_MAPPING_ALIAS_FIELDS, STORED_MAPPING_TAG_FIELDS } from './mapping-metadata.js';
 import { ADULT_ONLY_SOURCES } from '../core/content-rating.js';
+import { ADULT_ONLY_SOURCES_SQL, buildWorkIsAdultSql, classifyPublicationCategory, } from './category-balancer.js';
+function normalizeEnqueuePayload(input) {
+    const payload = { ...(input.payload || {}) };
+    if (input.taskType === 'IMPORT_CHAPTER' && !payload.orderKey) {
+        const parsed = input.chapterKey ? parseCanonicalChapterKey(input.chapterKey) : null;
+        const displayNumber = payload.displayNumber ?? parsed?.displayNumber;
+        const title = typeof payload.chapterTitle === 'string' ? payload.chapterTitle : parsed?.title;
+        const kind = typeof payload.chapterKind === 'string' ? payload.chapterKind : parsed?.kind;
+        const language = typeof payload.language === 'string' ? payload.language : parsed?.language;
+        const edition = typeof payload.edition === 'string' ? payload.edition : parsed?.edition;
+        if (displayNumber !== undefined || title) {
+            try {
+                payload.orderKey = chapterOrderKey({
+                    displayNumber: displayNumber,
+                    title,
+                    kind,
+                    language,
+                    edition,
+                });
+            }
+            catch {
+                // Leave omitted only if chapter has neither number nor title
+            }
+        }
+    }
+    return payload;
+}
 /**
  * Older catalog passes could put two legacy mappings for one canonical chapter
  * in a single UPSERT. PostgreSQL/YSQL rejects that statement before its
@@ -121,6 +148,18 @@ export class LiteRepository {
     manifestP1ReserveCache = null;
     coolingSources = new Map();
     p1FocusWorkKeys = [];
+    p1NormalFocusWorkKeys = [];
+    p1AdultFocusWorkKeys = [];
+    p1NormalGapFocusWorkKeys = [];
+    p1AdultGapFocusWorkKeys = [];
+    p1NormalEmptyFocusWorkKeys = [];
+    p1AdultEmptyFocusWorkKeys = [];
+    p1WorkCategoryByKey = new Map();
+    p1WorkTierByKey = new Map();
+    p1AClaims = 0;
+    p1BClaims = 0;
+    p1BAdmittedWhileP1AReady = 0;
+    p1AInternalGapWorksInFocus = 0;
     p1FocusMeta = new Map();
     p1FocusTargetSize = 10;
     p1FocusRefreshedAt = null;
@@ -1608,7 +1647,7 @@ export class LiteRepository {
          VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12)
          ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`, [input.taskType, input.workId || null, input.workKey, input.chapterKey || null, priority,
                 LITE_PRIORITY_RANK[input.priority], input.idempotencyKey, input.nextRunAt || new Date(),
-                input.maxAttempts || 8, JSON.stringify(input.payload || {}), JSON.stringify(input.checkpoint || {}), Boolean(input.monitoring)]);
+                input.maxAttempts || 8, JSON.stringify(normalizeEnqueuePayload(input)), JSON.stringify(input.checkpoint || {}), Boolean(input.monitoring)]);
             // Startup's `lite:discover:*` seeds are claimed by claimDueDiscovery
             // directly from importer_lite_tasks. Avoid running the expensive
             // ready-work stored procedure inside every boot transaction, but retain
@@ -1663,7 +1702,7 @@ export class LiteRepository {
                     const effectiveRank = staffWorkIds.has(String(input.workId))
                         ? Math.min(LITE_PRIORITY_RANK.STAFF, baseRank)
                         : baseRank;
-                    values.push(input.taskType, input.workId || null, input.workKey, input.chapterKey || null, effectiveRank, baseRank, input.idempotencyKey, input.nextRunAt || new Date(), input.maxAttempts || 8, JSON.stringify(input.payload || {}), JSON.stringify(input.checkpoint || {}), Boolean(input.monitoring));
+                    values.push(input.taskType, input.workId || null, input.workKey, input.chapterKey || null, effectiveRank, baseRank, input.idempotencyKey, input.nextRunAt || new Date(), input.maxAttempts || 8, JSON.stringify(normalizeEnqueuePayload(input)), JSON.stringify(input.checkpoint || {}), Boolean(input.monitoring));
                     return `($${start + 1},$${start + 2}::uuid,$${start + 3},$${start + 4},$${start + 5},$${start + 6},$${start + 7},$${start + 8},$${start + 9},$${start + 10}::jsonb,$${start + 11}::jsonb,$${start + 12})`;
                 });
                 const result = await client.query(`INSERT INTO importer_lite_tasks
@@ -1793,6 +1832,7 @@ export class LiteRepository {
         // V3.0 Contract E: standard cohort of 10 works (adaptable 5..9 under measured bottleneck).
         const desiredSize = Math.max(5, Math.min(10, Math.floor(options.targetSize || 10)));
         const maxPerSource = Math.max(2, Math.min(16, Math.floor(options.maxPerSource || 6)));
+        const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 24)));
         const sourceTiers = options.sourceTiers;
         const maxFastPerSource = Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
         const maxSlowPerSource = Math.min(maxPerSource, 2);
@@ -1838,6 +1878,7 @@ export class LiteRepository {
         const prevFocusKeySet = new Set(this.p1FocusWorkKeys);
         const horizonIso = new Date(Date.now() + 35_000).toISOString();
         const currentFocusKeys = this.p1FocusWorkKeys || [];
+        const adultWorkSqlPred = buildWorkIsAdultSql('cw');
         const candidatesRes = await metaDb.query(`
       WITH current_focus_works AS (
         SELECT rw.work_key,
@@ -1849,22 +1890,76 @@ export class LiteRepository {
           AND rw.operation_rank <= 1
           AND rw.work_key = ANY($2::text[])
           AND rw.next_run_at <= $1::timestamptz
-      ), candidate_ready_works AS (
+      ), candidate_normal_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
                rw.next_run_at,
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
           AND rw.next_run_at <= $1::timestamptz
+          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 256
+        LIMIT 96
+      ), candidate_normal_empty_works AS (
+        SELECT rw.work_key,
+               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
+               rw.next_run_at,
+               rw.last_claimed_at
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT ${adultWorkSqlPred}
+        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        LIMIT 32
+      ), candidate_adult_works AS (
+        SELECT rw.work_key,
+               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
+               rw.next_run_at,
+               rw.last_claimed_at
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND ${adultWorkSqlPred}
+        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        LIMIT 96
+      ), candidate_adult_empty_works AS (
+        SELECT rw.work_key,
+               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
+               rw.next_run_at,
+               rw.last_claimed_at
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND ${adultWorkSqlPred}
+        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        LIMIT 32
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
         UNION
-        SELECT * FROM candidate_ready_works
+        SELECT * FROM candidate_normal_works
+        UNION
+        SELECT * FROM candidate_normal_empty_works
+        UNION
+        SELECT * FROM candidate_adult_works
+        UNION
+        SELECT * FROM candidate_adult_empty_works
       ), active_sources AS MATERIALIZED (
         SELECT src.id AS source,
           (src.enabled = true
@@ -1883,7 +1978,8 @@ export class LiteRepository {
           rpw.work_id,
           count(t.id)::int AS remaining_chapters,
           min(t.created_at) AS oldest_task_at,
-          (array_agg(t.chapter_key ORDER BY t.priority ASC, t.next_run_at ASC, t.created_at ASC))[1] AS frontier_chapter_key
+          (array_agg(t.chapter_key ORDER BY COALESCE(NULLIF(t.payload->>'orderKey', ''), t.chapter_key) ASC, t.next_run_at ASC, t.created_at ASC))[1] AS frontier_chapter_key,
+          min(NULLIF(t.payload->>'orderKey', '')) AS min_ready_order_key
         FROM ready_p1_works rpw
         JOIN importer_lite_tasks t
           ON t.work_key = rpw.work_key
@@ -1892,6 +1988,16 @@ export class LiteRepository {
          AND t.monitoring = false
          AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
         GROUP BY rpw.work_key, rpw.work_id
+      ), pub_stats AS MATERIALIZED (
+        SELECT
+          ws.work_id,
+          count(ch.id)::int AS pub_chapter_count,
+          max(ch.chapter_order_key) AS max_pub_order_key
+        FROM work_stats ws
+        LEFT JOIN chapters ch
+          ON ch.work_id = ws.work_id
+         AND ch.published_at IS NOT NULL
+        GROUP BY ws.work_id
       ), route_stats AS MATERIALIZED (
         SELECT
           ws.work_key,
@@ -1920,14 +2026,24 @@ export class LiteRepository {
         ws.work_id::text AS work_id,
         ws.remaining_chapters,
         ws.oldest_task_at,
+        ws.min_ready_order_key,
+        COALESCE(ps.pub_chapter_count, 0)::int AS pub_chapter_count,
+        ps.max_pub_order_key,
         rs.runnable_sources,
         rs.healthy_runnable_sources,
         COALESCE(rs.has_recorded_routes, false) AS has_recorded_routes,
         COALESCE(w.kind, 'MANHWA') AS work_kind,
         COALESCE(w.content_rating, 'GENERAL') AS content_rating,
+        COALESCE(w.age_rating, 0)::int AS age_rating,
         COALESCE(w.views_total, 0) AS views_total,
-        COALESCE(wts.genres, '{}'::text[]) AS genres
+        COALESCE(wts.genres, '{}'::text[]) AS genres,
+        EXISTS (
+          SELECT 1 FROM importer_work_mappings iwm
+          WHERE iwm.work_id = ws.work_id
+            AND lower(iwm.source) IN (${ADULT_ONLY_SOURCES_SQL})
+        ) AS has_adult_only_source
       FROM work_stats ws
+      LEFT JOIN pub_stats ps ON ps.work_id = ws.work_id
       LEFT JOIN route_stats rs ON rs.work_key = ws.work_key
       LEFT JOIN works w ON w.id = ws.work_id
       LEFT JOIN work_tag_stats wts ON wts.work_id = ws.work_id
@@ -1964,6 +2080,14 @@ export class LiteRepository {
             const remaining = Math.max(1, Number(row.remaining_chapters || 1));
             const oldestMs = row.oldest_task_at ? new Date(row.oldest_task_at).getTime() : now;
             const ageHours = Math.max(0, (now - oldestMs) / 3_600_000);
+            const pubChapterCount = row.pub_chapter_count === undefined || row.pub_chapter_count === null
+                ? 1
+                : Math.max(0, Number(row.pub_chapter_count || 0));
+            const tier = pubChapterCount > 0 ? 'P1_A' : 'P1_B';
+            const minReadyOrder = typeof row.min_ready_order_key === 'string' ? row.min_ready_order_key : null;
+            const maxPubOrder = typeof row.max_pub_order_key === 'string' ? row.max_pub_order_key : null;
+            const isInternalGap = tier === 'P1_A' && Boolean(minReadyOrder && maxPubOrder && minReadyOrder < maxPubOrder);
+            const tierBonus = tier === 'P1_A' ? (isInternalGap ? 700 : 400) : 0;
             const completionScore = remaining <= 3 ? 120
                 : remaining <= 7 ? 85
                     : remaining <= 15 ? 55
@@ -1976,8 +2100,16 @@ export class LiteRepository {
                 : (sourceTiers ? (speedRankFor(source) === 0 ? 22 : speedRankFor(source) === 2 ? -12 : 0) : 0);
             const workKind = String(row.work_kind || 'MANHWA').toUpperCase();
             const contentRating = String(row.content_rating || 'GENERAL').toUpperCase();
+            const ageRating = Number(row.age_rating ?? 0);
+            const rawGenres = Array.isArray(row.genres) ? row.genres : [];
+            const category = classifyPublicationCategory({
+                contentRating,
+                ageRating,
+                tags: rawGenres,
+                sources: [source, ...(row.has_adult_only_source ? ['hipercool'] : [])],
+            });
             const viewsTotal = Number(row.views_total || 0);
-            const genres = normalizeDynamicTaxonomyTags(Array.isArray(row.genres) ? row.genres : []);
+            const genres = normalizeDynamicTaxonomyTags(rawGenres);
             candidateByKey.set(String(row.work_key), {
                 workKey: String(row.work_key),
                 workId: String(row.work_id),
@@ -1987,9 +2119,12 @@ export class LiteRepository {
                 oldestTaskMs: oldestMs,
                 kind: workKind,
                 contentRating,
+                category,
+                tier,
+                isInternalGap,
                 genres,
                 popularityTier: classifyPopularity(viewsTotal),
-                score: completionScore + fairnessScore + speedBonus,
+                score: tierBonus + completionScore + fairnessScore + speedBonus,
                 jitter: Math.random() * 14,
             });
         }
@@ -2222,6 +2357,73 @@ export class LiteRepository {
         nextFocus.sort((a, b) => a.remainingChapters - b.remainingChapters);
         this.p1FocusWorkKeys = nextFocus.map((item) => item.workKey);
         this.p1FocusMeta = new Map(nextFocus.map((item) => [item.workKey, item]));
+        // Build per-category & per-tier focus pools enforcing Requisito 35:
+        // P1-A (GAP_RECOVERY with published chapters, internal gaps first) strictly precedes
+        // P1-B (EMPTY_WORK_FILL with 0 published chapters) inside both NORMAL and ADULT_18.
+        const buildCategoryTierPool = (targetCat, targetTier) => {
+            const catCandidates = [...candidateByKey.values()].filter((c) => c.category === targetCat && c.tier === targetTier);
+            catCandidates.sort((a, b) => {
+                if (a.isInternalGap !== b.isInternalGap)
+                    return a.isInternalGap ? -1 : 1;
+                const aDeg = a.isDegraded ? 1 : 0;
+                const bDeg = b.isDegraded ? 1 : 0;
+                if (aDeg !== bDeg)
+                    return aDeg - bDeg;
+                const aSpeed = speedRankFor(a.source);
+                const bSpeed = speedRankFor(b.source);
+                if (aSpeed !== bSpeed)
+                    return aSpeed - bSpeed;
+                return (b.score + b.jitter) - (a.score + a.jitter);
+            });
+            const picked = [];
+            const seen = new Set();
+            const sourceSpread = new Map();
+            for (const c of catCandidates) {
+                if (picked.length >= categoryPoolSize)
+                    break;
+                if ((sourceSpread.get(c.source) || 0) >= 4)
+                    continue;
+                seen.add(c.workKey);
+                picked.push(c.workKey);
+                sourceSpread.set(c.source, (sourceSpread.get(c.source) || 0) + 1);
+            }
+            for (const c of catCandidates) {
+                if (picked.length >= categoryPoolSize)
+                    break;
+                if (seen.has(c.workKey))
+                    continue;
+                seen.add(c.workKey);
+                picked.push(c.workKey);
+            }
+            return picked;
+        };
+        this.p1NormalGapFocusWorkKeys = buildCategoryTierPool('NORMAL', 'P1_A');
+        this.p1AdultGapFocusWorkKeys = buildCategoryTierPool('ADULT_18', 'P1_A');
+        this.p1NormalEmptyFocusWorkKeys = buildCategoryTierPool('NORMAL', 'P1_B');
+        this.p1AdultEmptyFocusWorkKeys = buildCategoryTierPool('ADULT_18', 'P1_B');
+        this.p1NormalFocusWorkKeys = [...this.p1NormalGapFocusWorkKeys, ...this.p1NormalEmptyFocusWorkKeys];
+        this.p1AdultFocusWorkKeys = [...this.p1AdultGapFocusWorkKeys, ...this.p1AdultEmptyFocusWorkKeys];
+        this.p1AInternalGapWorksInFocus = [...candidateByKey.values()].filter((c) => c.isInternalGap).length;
+        for (const c of candidateByKey.values()) {
+            this.p1WorkCategoryByKey.set(c.workKey, c.category);
+            this.p1WorkTierByKey.set(c.workKey, c.tier);
+        }
+        if (this.p1WorkCategoryByKey.size > 4000) {
+            const trimmed = new Map();
+            for (const k of this.p1NormalFocusWorkKeys)
+                trimmed.set(k, 'NORMAL');
+            for (const k of this.p1AdultFocusWorkKeys)
+                trimmed.set(k, 'ADULT_18');
+            this.p1WorkCategoryByKey = trimmed;
+        }
+        if (this.p1WorkTierByKey.size > 4000) {
+            const trimmedTier = new Map();
+            for (const k of [...this.p1NormalGapFocusWorkKeys, ...this.p1AdultGapFocusWorkKeys])
+                trimmedTier.set(k, 'P1_A');
+            for (const k of [...this.p1NormalEmptyFocusWorkKeys, ...this.p1AdultEmptyFocusWorkKeys])
+                trimmedTier.set(k, 'P1_B');
+            this.p1WorkTierByKey = trimmedTier;
+        }
         this.p1FocusRefreshedAt = new Date(now).toISOString();
         return this.getP1FocusGroupSnapshot();
     }
@@ -2233,6 +2435,112 @@ export class LiteRepository {
     }
     getP1FocusWorkKeys() {
         return this.p1FocusWorkKeys;
+    }
+    getP1CategoryFocusWorkKeys(category) {
+        return category === 'ADULT_18' ? this.p1AdultFocusWorkKeys : this.p1NormalFocusWorkKeys;
+    }
+    getP1TieredCategoryFocusWorkKeys(tier, category) {
+        if (tier === 'P1_A') {
+            return category === 'ADULT_18' ? this.p1AdultGapFocusWorkKeys : this.p1NormalGapFocusWorkKeys;
+        }
+        return category === 'ADULT_18' ? this.p1AdultEmptyFocusWorkKeys : this.p1NormalEmptyFocusWorkKeys;
+    }
+    getP1CategoryAvailability() {
+        return {
+            normal: this.p1NormalFocusWorkKeys.length > 0,
+            adult: this.p1AdultFocusWorkKeys.length > 0,
+        };
+    }
+    getP1TieredAvailability() {
+        return {
+            p1A: {
+                normal: this.p1NormalGapFocusWorkKeys.length > 0,
+                adult: this.p1AdultGapFocusWorkKeys.length > 0,
+            },
+            p1B: {
+                normal: this.p1NormalEmptyFocusWorkKeys.length > 0,
+                adult: this.p1AdultEmptyFocusWorkKeys.length > 0,
+            },
+        };
+    }
+    recordP1TierClaim(task) {
+        if (task.priority !== 'P1' || (task.taskType !== 'IMPORT_CHAPTER' && task.taskType !== 'PUBLISH'))
+            return;
+        const tier = this.p1WorkTierByKey.get(task.workKey);
+        if (tier === 'P1_B') {
+            this.p1BClaims++;
+            if (this.p1NormalGapFocusWorkKeys.length > 0 || this.p1AdultGapFocusWorkKeys.length > 0) {
+                this.p1BAdmittedWhileP1AReady++;
+            }
+        }
+        else {
+            this.p1AClaims++;
+        }
+    }
+    getWorkCategoryHint(workKey) {
+        return this.p1WorkCategoryByKey.get(workKey) ?? null;
+    }
+    async resolveTaskCategory(task) {
+        const payload = (task.payload ?? {});
+        const payloadRating = payload.contentRating ?? payload.content_rating;
+        const payloadAge = payload.ageRating ?? payload.age_rating;
+        const payloadTags = Array.isArray(payload.tags) ? payload.tags : Array.isArray(payload.genres) ? payload.genres : undefined;
+        const payloadSource = typeof payload.source === 'string' ? payload.source : null;
+        if (classifyPublicationCategory({
+            contentRating: payloadRating,
+            ageRating: payloadAge,
+            tags: payloadTags,
+            source: payloadSource,
+        }) === 'ADULT_18') {
+            if (task.workKey)
+                this.p1WorkCategoryByKey.set(task.workKey, 'ADULT_18');
+            return 'ADULT_18';
+        }
+        const cached = task.workKey ? this.p1WorkCategoryByKey.get(task.workKey) : undefined;
+        if (cached)
+            return cached;
+        if (task.workId) {
+            try {
+                const metaDb = this.sourceMetadataDb || this.db;
+                const res = await metaDb.query(`SELECT w.content_rating,
+                  w.age_rating,
+                  ARRAY(
+                    SELECT tg.slug FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id
+                    WHERE wt.work_id = w.id AND tg.slug IS NOT NULL
+                  ) AS tag_slugs,
+                  ARRAY(
+                    SELECT tg.name FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id
+                    WHERE wt.work_id = w.id AND tg.name IS NOT NULL
+                  ) AS tag_names,
+                  EXISTS(
+                    SELECT 1 FROM importer_work_mappings iwm
+                    WHERE iwm.work_id = w.id AND lower(iwm.source) IN (${ADULT_ONLY_SOURCES_SQL})
+                  ) AS has_adult_only_source
+           FROM works w WHERE w.id = $1::uuid LIMIT 1`, [task.workId]);
+                const row = res.rows?.[0];
+                if (row) {
+                    const cat = classifyPublicationCategory({
+                        contentRating: row.content_rating,
+                        ageRating: row.age_rating,
+                        tags: row.tag_slugs ?? undefined,
+                        tagNames: row.tag_names ?? undefined,
+                        sources: [payloadSource, row.has_adult_only_source ? 'hipercool' : null],
+                    });
+                    if (task.workKey)
+                        this.p1WorkCategoryByKey.set(task.workKey, cat);
+                    return cat;
+                }
+            }
+            catch {
+                // Non-fatal fallback
+            }
+        }
+        return classifyPublicationCategory({
+            contentRating: payloadRating,
+            ageRating: payloadAge,
+            tags: payloadTags,
+            source: payloadSource,
+        });
     }
     getP1FocusGroupSnapshot() {
         const focusSources = {};
@@ -2270,6 +2578,16 @@ export class LiteRepository {
             completedWorksSinceBoot: this.p1CompletedWorksCount,
             recentCompletedWorkIds: [...this.p1CompletedWorkIds],
             refreshedAt: this.p1FocusRefreshedAt,
+            normalFocusPoolSize: this.p1NormalFocusWorkKeys.length,
+            adultFocusPoolSize: this.p1AdultFocusWorkKeys.length,
+            p1AGapPoolSizeNormal: this.p1NormalGapFocusWorkKeys.length,
+            p1AGapPoolSizeAdult: this.p1AdultGapFocusWorkKeys.length,
+            p1BEmptyPoolSizeNormal: this.p1NormalEmptyFocusWorkKeys.length,
+            p1BEmptyPoolSizeAdult: this.p1AdultEmptyFocusWorkKeys.length,
+            p1AClaims: this.p1AClaims,
+            p1BClaims: this.p1BClaims,
+            p1BAdmittedWhileP1AReady: this.p1BAdmittedWhileP1AReady,
+            p1AInternalGapWorksInFocus: this.p1AInternalGapWorksInFocus,
         };
     }
     /**
