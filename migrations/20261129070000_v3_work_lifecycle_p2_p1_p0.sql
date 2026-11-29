@@ -41,6 +41,23 @@ CREATE INDEX IF NOT EXISTS importer_work_lifecycle_blocked_reval_idx
   ON public.importer_work_lifecycle (p1_next_revalidate_at)
   WHERE p1_blocked = true AND p1_completed = false;
 
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nox_importer') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.importer_work_lifecycle TO nox_importer;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nox_app') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.importer_work_lifecycle TO nox_app;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nox_readonly') THEN
+    GRANT SELECT ON public.importer_work_lifecycle TO nox_readonly;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nox_worker') THEN
+    GRANT SELECT ON public.importer_work_lifecycle TO nox_worker;
+  END IF;
+END
+$$;
+
 CREATE OR REPLACE FUNCTION public.importer_lite_claim_task_focused(p_worker_id text, p_lease interval, p_focus_work_keys text[], p_prefer_focus boolean, p_excluded_sources text[], p_chapters_only boolean, p_strict_focus boolean DEFAULT false)
  RETURNS SETOF importer_lite_tasks
  LANGUAGE plpgsql
