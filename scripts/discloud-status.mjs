@@ -324,6 +324,7 @@ async function check() {
       targetSha,
       workflowRuns,
       maxRetries: 3,
+      containerOnline: initialStatus === 'ONLINE',
     });
     console.log(`[Discloud Deploy Evaluation] Status: ${deployState.status} | ${deployState.reason}`);
 
@@ -357,6 +358,7 @@ async function check() {
         targetSha,
         workflowRuns: parsedRuns,
         maxRetries: 3,
+        containerOnline: initialStatus === 'ONLINE',
       });
       console.log(`[Discloud Deploy Evaluation (CLI)] Status: ${deployState.status} | ${deployState.reason}`);
 

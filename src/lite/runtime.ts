@@ -537,6 +537,8 @@ export class ImporterLiteRuntime {
     reason: null,
     checkedAt: null,
   };
+  private lastP2PacedSlotAt = 0;
+  private activeP2PacedTurn = false;
   private lastSiteProbe: { state: 'UNKNOWN' | 'HEALTHY' | 'DEGRADED' | 'PAUSED'; checkedAt: string; latencyMs: number | null } = {
     state: 'UNKNOWN', checkedAt: new Date(0).toISOString(), latencyMs: null,
   };
@@ -2894,6 +2896,15 @@ export class ImporterLiteRuntime {
    * fetching the source, and memory/site/pool guardrails are shared with the
    * low-priority metadata lanes.
    */
+  private getP2PacedSlotIntervalMs(): number {
+    const raw = process.env.V3_P2_PACED_SLOT_INTERVAL_MS;
+    if (raw !== undefined && raw !== '') {
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+    }
+    return process.env.NODE_ENV === 'test' ? 0 : 900_000;
+  }
+
   private async runNewWorkCatalog(): Promise<void> {
     // A chapter receipt can leave a short-lived pool waiter on every busy
     // wave.  Treating that instantaneous sample as a hard stop recreated the
@@ -2907,6 +2918,7 @@ export class ImporterLiteRuntime {
     // discovery starvation without competing in every chapter wave,
     // while ALWAYS honoring P1 > P2 subordination first.
     if (pressured && Date.now() - this.lastNewWorkPressureTurnAt < 120_000) return;
+    let allowPacedSlot = false;
     if (typeof (this.queue as any).hasExecutableOrRecoverableP1Backlog === 'function') {
       try {
         const p1Backlog = await this.queue.hasExecutableOrRecoverableP1Backlog();
@@ -2917,9 +2929,22 @@ export class ImporterLiteRuntime {
           ? Math.max(0, (focusSnap.targetSize || 10) - (focusSnap.focusWorkCount || 0))
           : 0;
         const allowDeficitReplenishment = p1Backlog.pending && p1Deficit > 0;
+        const pacedIntervalMs = this.getP2PacedSlotIntervalMs();
+        const lastPaced = this.lastP2PacedSlotAt || 0;
+        allowPacedSlot = Boolean(
+          p1Backlog.pending &&
+          !allowDeficitReplenishment &&
+          pacedIntervalMs > 0 &&
+          !pressured &&
+          (lastPaced === 0 || Date.now() - lastPaced >= pacedIntervalMs),
+        );
         this.p2SubordinationState = {
-          subordinated: p1Backlog.pending && !allowDeficitReplenishment,
-          reason: allowDeficitReplenishment ? `P1_DEFICIT_REPLENISHMENT:${p1Deficit}` : p1Backlog.reason,
+          subordinated: p1Backlog.pending && !allowDeficitReplenishment && !allowPacedSlot,
+          reason: allowDeficitReplenishment
+            ? `P1_DEFICIT_REPLENISHMENT:${p1Deficit}`
+            : allowPacedSlot
+              ? 'P2_PACED_SLOT_1_PER_15M'
+              : p1Backlog.reason,
           checkedAt: new Date().toISOString(),
         };
       } catch (error: any) {
@@ -2928,11 +2953,16 @@ export class ImporterLiteRuntime {
     }
     if (this.p2SubordinationState.subordinated) {
       // V3.0 Contract F & Regra 9: When P1 cohort is filled and has executable work (PAUSED_P1_BUSY),
-      // normal P2 discovery and new-work batch creation stay paused — opening only for P1 deficit replenishment.
+      // normal P2 discovery and new-work batch creation stay paused — opening only for P1 deficit replenishment
+      // or a bounded single-seat P2 paced slot (max 1 work per 15m).
       return;
     }
     if (!this.newWorkCatalogGate.tryAcquire()) {
       return;
+    }
+    this.activeP2PacedTurn = allowPacedSlot;
+    if (allowPacedSlot) {
+      this.lastP2PacedSlotAt = Date.now();
     }
     try {
       const workerId = `${this.runtimeInstanceId}:new-work-catalog`;
@@ -2968,6 +2998,7 @@ export class ImporterLiteRuntime {
     } catch (error: any) {
       this.logger.warn('New-work catalog lane failed', { error: error?.message });
     } finally {
+      this.activeP2PacedTurn = false;
       this.newWorkCatalogGate.release();
     }
   }
@@ -4420,14 +4451,21 @@ export class ImporterLiteRuntime {
         ? Math.max(0, (focusSnap.targetSize || 10) - (focusSnap.focusWorkCount || 0))
         : 0;
       const allowDeficitReplenishment = p1Backlog.pending && p1Deficit > 0;
+      const pacedTurn = Boolean(this.activeP2PacedTurn);
       this.p2SubordinationState = {
-        subordinated: p1Backlog.pending && !allowDeficitReplenishment,
-        reason: allowDeficitReplenishment ? `P1_DEFICIT_REPLENISHMENT:${p1Deficit}` : p1Backlog.reason,
+        subordinated: p1Backlog.pending && !allowDeficitReplenishment && !pacedTurn,
+        reason: allowDeficitReplenishment
+          ? `P1_DEFICIT_REPLENISHMENT:${p1Deficit}`
+          : pacedTurn
+            ? 'P2_PACED_SLOT_1_PER_15M'
+            : p1Backlog.reason,
         checkedAt: new Date().toISOString(),
       };
       const catalogInputs: EnqueueLiteTask[] = [];
       let newUnmappedEnqueued = 0;
-      const maxNewUnmappedPerDeficit = Math.min(10, p1Deficit);
+      const maxNewUnmappedPerDeficit = allowDeficitReplenishment
+        ? Math.min(10, p1Deficit)
+        : (pacedTurn ? 1 : 0);
       for (const work of candidateWorks) {
         const mappedWorkId = existingMappings.get(String(work.sourceWorkId));
         if (!mappedWorkId) {
@@ -4435,7 +4473,7 @@ export class ImporterLiteRuntime {
             // Strict PAUSED_P1_BUSY invariant when cohort is filled: never admit unmapped new P2 works.
             continue;
           }
-          if (allowDeficitReplenishment && newUnmappedEnqueued >= maxNewUnmappedPerDeficit) {
+          if ((allowDeficitReplenishment || pacedTurn) && newUnmappedEnqueued >= maxNewUnmappedPerDeficit) {
             continue;
           }
           newUnmappedEnqueued++;
@@ -4728,7 +4766,7 @@ export class ImporterLiteRuntime {
           }
           return null;
         } : undefined } as any, {
-          suspendNewWorkAdmission: Boolean(this.p2SubordinationState.subordinated),
+          suspendNewWorkAdmission: Boolean(this.p2SubordinationState.subordinated && !this.activeP2PacedTurn),
         });
       if (resolved.status === 'ADMISSION_SUSPENDED') {
         await this.queue.finish(task, workerId, {

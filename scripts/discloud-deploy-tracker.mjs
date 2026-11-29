@@ -88,6 +88,7 @@ export function parseTerminalErrors(logsText) {
  * @param {string | null} params.targetSha - Target commit SHA on main
  * @param {Array<Object>} [params.workflowRuns] - Recent workflow runs for deploy-discloud.yml
  * @param {number} [params.maxRetries=3] - Maximum retry attempts before giving up
+ * @param {boolean} [params.containerOnline=false] - Whether DIScloud container status is currently ONLINE
  * @returns {{
  *   status: 'IN_SYNC' | 'DEPLOYING' | 'PENDING_RECOVERY' | 'RETRIES_EXCEEDED' | 'UNKNOWN',
  *   shouldTrigger: boolean,
@@ -101,6 +102,7 @@ export function evaluateDiscloudDeployState({
   targetSha,
   workflowRuns = [],
   maxRetries = 3,
+  containerOnline = false,
 }) {
   if (!targetSha) {
     return {
@@ -120,6 +122,25 @@ export function evaluateDiscloudDeployState({
       failedAttempts: 0,
       activeRun: null,
     };
+  }
+
+  if (!runningSha && containerOnline === true) {
+    const latestCompletedForTarget = workflowRuns.find((run) => {
+      const status = String(run.status || '').toLowerCase();
+      return status === 'completed' && shaMatches(run.head_sha || run.headSha, targetSha);
+    });
+    if (
+      latestCompletedForTarget &&
+      String(latestCompletedForTarget.conclusion || '').toLowerCase() === 'success'
+    ) {
+      return {
+        status: 'IN_SYNC',
+        shouldTrigger: false,
+        reason: `DIScloud is online and target commit (${targetSha.slice(0, 7)}) already deployed successfully (startup gitSha scrolled out of terminal ring buffer).`,
+        failedAttempts: 0,
+        activeRun: null,
+      };
+    }
   }
 
   // Check if a deployment is currently in progress or queued

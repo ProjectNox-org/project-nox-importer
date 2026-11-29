@@ -175,5 +175,33 @@ describe('DIScloud Deploy Tracker', () => {
       expect(result.status).toBe('UNKNOWN');
       expect(result.shouldTrigger).toBe(false);
     });
+
+    it('returns IN_SYNC when runningSha scrolled out of logs but container is ONLINE and target commit deploy succeeded', () => {
+      const result = evaluateDiscloudDeployState({
+        runningSha: null,
+        targetSha,
+        containerOnline: true,
+        workflowRuns: [
+          { id: 999, status: 'completed', conclusion: 'success', head_sha: targetSha },
+        ],
+      });
+      expect(result.status).toBe('IN_SYNC');
+      expect(result.shouldTrigger).toBe(false);
+    });
+
+    it('returns PENDING_RECOVERY when runningSha is null, container is ONLINE, and target commit has no successful deploy', () => {
+      const result = evaluateDiscloudDeployState({
+        runningSha: null,
+        targetSha,
+        containerOnline: true,
+        workflowRuns: [
+          { id: 998, status: 'completed', conclusion: 'failure', head_sha: targetSha },
+        ],
+        maxRetries: 3,
+      });
+      expect(result.status).toBe('PENDING_RECOVERY');
+      expect(result.shouldTrigger).toBe(true);
+      expect(result.failedAttempts).toBe(1);
+    });
   });
 });
