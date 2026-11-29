@@ -88,4 +88,44 @@ describe('MadaraAdapter chapter ownership', () => {
     );
     await expect(encAdapter.fetchChapterPages('obra/cap-1')).rejects.toThrow('CLIENT_SIDE_ANTI_SCRAPE_BLOCKED');
   });
+
+  it('ignores nav/header adult genre links when parsing work details and prefers ajax/chapters over sidebar links', async () => {
+    const workHtml = `
+      <nav>
+        <a href="https://source.example/genero/adulto/">Adulto</a>
+        <a href="https://source.example/genero/18/">+18</a>
+        <a href="https://source.example/manga/outra-obra/capitulo-99/">Cap 99</a>
+      </nav>
+      <div class="post-title"><h1>Omniscient Reader</h1></div>
+      <div class="genres-content">
+        <a href="https://source.example/genero/acao/" rel="tag">Ação</a>
+        <a href="https://source.example/genero/fantasia/" rel="tag">Fantasia</a>
+      </div>
+      <span class="wp-manga-action-button" data-post="1557"></span>
+    `;
+    const ajaxHtml = `
+      <li class="wp-manga-chapter"><a href="https://source.example/manga/omniscient-reader/capitulo-1/">Capitulo 1</a></li>
+      <li class="wp-manga-chapter"><a href="https://source.example/manga/omniscient-reader/capitulo-2/">Capitulo 2</a></li>
+    `;
+    const calls: string[] = [];
+    const adapter = new MadaraAdapter(
+      { id: 'mangaonlinetv', name: 'Manga Online tv', baseUrl: 'https://source.example' },
+      undefined,
+      (async (url: string) => {
+        calls.push(String(url));
+        if (String(url).endsWith('/ajax/chapters/')) {
+          return new Response(ajaxHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+        }
+        if (String(url).includes('admin-ajax.php')) {
+          return new Response('0', { status: 400 });
+        }
+        return new Response(workHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }) as any,
+    );
+    const snap = await adapter.fetchWorkSnapshot('omniscient-reader');
+    expect(snap.details.genres).toEqual(['Ação', 'Fantasia']);
+    expect(snap.details.ageRating).toBeUndefined();
+    expect(snap.chapters.map((c) => c.number)).toEqual([1, 2]);
+    expect(calls.some((u) => u.includes('admin-ajax.php'))).toBe(false);
+  });
 });

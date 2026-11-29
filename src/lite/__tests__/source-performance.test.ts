@@ -226,7 +226,7 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
       })),
     ];
     const mockDb = {
-      query: async () => ({ rows }),
+      query: async (sql: string) => (sql.includes('WITH current_focus_works AS') ? { rows } : { rows: [] }),
     } as unknown as Pool;
     const repo = new LiteRepository(mockDb, mockDb);
     const snap = await repo.refreshP1FocusGroup({
@@ -247,5 +247,52 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
     tracker.recordChapterOutcome('fast-webtoon-scan', { succeeded: true, durationMs: 42_000, pageCount: 60 });
     tracker.recordChapterOutcome('fast-webtoon-scan', { succeeded: true, durationMs: 44_000, pageCount: 60 });
     expect(tracker.getTier('fast-webtoon-scan')).toBe('FAST');
+  });
+
+  it('prevents 10 pinned GENERAL works or slow adult priors from locking ADULT_18 out at 0/10 cohort slots', async () => {
+    const tracker = new SourcePerformanceTracker();
+    const generalWorks = Array.from({ length: 12 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-0000000010${String(idx).padStart(2, '0')}`,
+      work_id: `00000000-0000-4000-8000-0000000010${String(idx).padStart(2, '0')}`,
+      remaining_chapters: 50,
+      oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+      content_rating: 'GENERAL',
+      pub_chapter_count: 10,
+      runnable_sources: ['manhastro'],
+      has_recorded_routes: true,
+    }));
+    const adultWorks = Array.from({ length: 10 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-0000000020${String(idx).padStart(2, '0')}`,
+      work_id: `00000000-0000-4000-8000-0000000020${String(idx).padStart(2, '0')}`,
+      remaining_chapters: 15,
+      oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+      content_rating: 'ADULT_18',
+      age_rating: 18,
+      pub_chapter_count: 2,
+      runnable_sources: ['hipercool'],
+      has_recorded_routes: true,
+    }));
+    const pinnedIds = generalWorks.slice(0, 10).map((r) => ({ work_key: r.work_key }));
+    const mockDb = {
+      query: async (sql: string) => {
+        if (sql.includes('FROM importer_work_lifecycle') && sql.includes('p1_cohort_pinned_at IS NOT NULL')) {
+          return { rows: pinnedIds };
+        }
+        if (sql.includes('WITH current_focus_works AS')) {
+          return { rows: [...generalWorks, ...adultWorks] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 10,
+      maxPerSource: 4,
+      categoryCaps: { normal: 5, adult: 5 },
+      sourceTiers: tracker.getTierMap(['manhastro', 'hipercool']),
+    });
+    expect(snap.focusWorkCount).toBe(10);
+    expect(snap.focusContentRatings?.GENERAL || 0).toBeLessThanOrEqual(5);
+    expect(snap.focusContentRatings?.ADULT_18 || 0).toBe(5);
   });
 });

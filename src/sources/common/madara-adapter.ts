@@ -285,8 +285,17 @@ export class MadaraAdapter implements SourceAdapter {
       status = 'CANCELLED';
     }
 
-    // Genres
-    const genreMatches = Array.from(html.matchAll(/href="[^"]*(?:\/manga-genre\/|\/genero\/)[^"]*"[^>]*>([^<]+)<\/a>/gi));
+    // Genres — scope to work metadata container (never global <nav>/<header> menus)
+    const genresBlockMatch =
+      html.match(/<div[^>]*class="[^"]*\bgenres-content\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i) ||
+      html.match(/<div[^>]*class="[^"]*\bpost-content_item\b[^"]*"[^>]*>[\s\S]*?<(?:div|h[1-6]|span)[^>]*class="[^"]*summary-heading[^"]*"[^>]*>[\s\S]{0,120}(?:G[êe]nero|Genres?|Categorias?)[\s\S]*?<div[^>]*class="[^"]*summary-content[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const genreHtmlScope = genresBlockMatch
+      ? genresBlockMatch[1]
+      : html
+          .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, ' ')
+          .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, ' ')
+          .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, ' ');
+    const genreMatches = Array.from(genreHtmlScope.matchAll(/href="[^"]*(?:\/manga-genre\/|\/genero\/)[^"]*"[^>]*>([^<]+)<\/a>/gi));
     const genres = genreMatches.map((m) => stripHtml(m[1])).filter(Boolean);
 
     // Alternative Titles
@@ -327,24 +336,48 @@ export class MadaraAdapter implements SourceAdapter {
     };
   }
 
+  private extractOwnedUrls(rawMatches: string[], sourceWorkId: string, seen: Set<string>, ignoredCount: { count: number }): string[] {
+    const owned: string[] = [];
+    for (let chapUrl of rawMatches) {
+      chapUrl = chapUrl.trim();
+      if (!chapUrl || seen.has(chapUrl)) continue;
+      const relativeOrFull = chapUrl.startsWith('http')
+        ? chapUrl
+        : `${this.baseUrl}${chapUrl.startsWith('/') ? '' : '/'}${chapUrl}`;
+      if (!this.isChapterOwnedByWork(sourceWorkId, relativeOrFull)) {
+        ignoredCount.count++;
+        continue;
+      }
+      seen.add(chapUrl);
+      owned.push(relativeOrFull);
+    }
+    return owned;
+  }
+
   private async extractChaptersFromHtml(
     sourceWorkId: string,
     workUrl: string,
     html: string,
     signal?: AbortSignal,
   ): Promise<SourceChapterSummary[]> {
-    // 1. First extract chapters from standard wp-manga-chapter list items
+    const ignoredStats = { count: 0 };
+    const seenRaw = new Set<string>();
     const wpMangaChapterRegex = /<li[^>]*class="[^"]*wp-manga-chapter[^"]*"[\s\S]*?<a[^>]+href="([^"]+)"/gi;
-    let chapterMatches = Array.from(html.matchAll(wpMangaChapterRegex)).map((m) => m[1]);
 
-    // 2. Fallback to general chapter path matching
-    if (chapterMatches.length === 0) {
-      chapterMatches = Array.from(html.matchAll(/href="([^"]*(?:\/capitulo|\/cap-|\/ch-|\/chapter)[^"]*)"/gi)).map((m) => m[1]);
-    }
+    // 1. Standard wp-manga-chapter list items scoped to this work
+    let ownedChapterUrls = this.extractOwnedUrls(
+      Array.from(html.matchAll(wpMangaChapterRegex)).map((m) => m[1]),
+      sourceWorkId,
+      seenRaw,
+      ignoredStats,
+    );
 
     let ajaxError: unknown = null;
-    // 3. Modern Madara AJAX endpoint: /ajax/chapters/
-    if (chapterMatches.length === 0) {
+    let modernAjaxSucceeded = false;
+
+    // 2. Modern Madara AJAX endpoint: /ajax/chapters/ BEFORE broad HTML href scan
+    // so sidebar/header chapter links cannot short-circuit AJAX chapter loading.
+    if (ownedChapterUrls.length === 0) {
       try {
         const ajaxHtml = await this.fetchHtml(`${workUrl}ajax/chapters/`, {
           method: 'POST', signal,
@@ -354,18 +387,42 @@ export class MadaraAdapter implements SourceAdapter {
             Referer: workUrl,
           },
         });
-        chapterMatches = Array.from(ajaxHtml.matchAll(wpMangaChapterRegex)).map((m) => m[1]);
-        if (chapterMatches.length === 0) {
-          chapterMatches = Array.from(ajaxHtml.matchAll(/href="([^"]*(?:\/capitulo|\/cap-|\/ch-|\/chapter)[^"]*)"/gi)).map((m) => m[1]);
+        modernAjaxSucceeded = true;
+        ownedChapterUrls = this.extractOwnedUrls(
+          Array.from(ajaxHtml.matchAll(wpMangaChapterRegex)).map((m) => m[1]),
+          sourceWorkId,
+          seenRaw,
+          ignoredStats,
+        );
+        if (ownedChapterUrls.length === 0) {
+          ownedChapterUrls = this.extractOwnedUrls(
+            Array.from(ajaxHtml.matchAll(/href="([^"]*(?:\/capitulo|\/cap-|\/ch-|\/chapter)[^"]*)"/gi)).map((m) => m[1]),
+            sourceWorkId,
+            seenRaw,
+            ignoredStats,
+          );
         }
       } catch (error) { if (signal?.aborted) throw error; ajaxError = error; }
     }
 
-    // 4. Legacy Madara AJAX endpoint: /wp-admin/admin-ajax.php
-    if (chapterMatches.length === 0) {
+    // 3. Fallback to general owned chapter path matching on work HTML (strip nav/header/footer noise)
+    if (ownedChapterUrls.length === 0) {
+      const mainScope = html
+        .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, ' ')
+        .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, ' ')
+        .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, ' ');
+      ownedChapterUrls = this.extractOwnedUrls(
+        Array.from(mainScope.matchAll(/href="([^"]*(?:\/capitulo|\/cap-|\/ch-|\/chapter)[^"]*)"/gi)).map((m) => m[1]),
+        sourceWorkId,
+        seenRaw,
+        ignoredStats,
+      );
+    }
+
+    // 4. Legacy Madara AJAX endpoint: /wp-admin/admin-ajax.php (only when explicit chapter holder/bookmark post ID exists)
+    if (ownedChapterUrls.length === 0 && !modernAjaxSucceeded) {
       const postIdMatch = html.match(/id="manga-chapters-holder"\s+data-id="(\d+)"/i) ||
-                          html.match(/class="[^"]*wp-manga-action-button[^"]*"[^>]*data-post="(\d+)"/i) ||
-                          html.match(/data-id="(\d+)"/i);
+                          html.match(/class="[^"]*wp-manga-action-button[^"]*"[^>]*data-post="(\d+)"/i);
       if (postIdMatch) {
         try {
           const ajaxHtml = await this.fetchHtml(`${this.baseUrl}/wp-admin/admin-ajax.php`, {
@@ -377,42 +434,47 @@ export class MadaraAdapter implements SourceAdapter {
             },
             body: `action=manga_get_chapters&manga=${postIdMatch[1]}`,
           });
-          chapterMatches = Array.from(ajaxHtml.matchAll(wpMangaChapterRegex)).map((m) => m[1]);
-          if (chapterMatches.length === 0) {
-            chapterMatches = Array.from(ajaxHtml.matchAll(/href="([^"]*(?:\/capitulo|\/cap-|\/ch-|\/chapter)[^"]*)"/gi)).map((m) => m[1]);
+          ownedChapterUrls = this.extractOwnedUrls(
+            Array.from(ajaxHtml.matchAll(wpMangaChapterRegex)).map((m) => m[1]),
+            sourceWorkId,
+            seenRaw,
+            ignoredStats,
+          );
+          if (ownedChapterUrls.length === 0) {
+            ownedChapterUrls = this.extractOwnedUrls(
+              Array.from(ajaxHtml.matchAll(/href="([^"]*(?:\/capitulo|\/cap-|\/ch-|\/chapter)[^"]*)"/gi)).map((m) => m[1]),
+              sourceWorkId,
+              seenRaw,
+              ignoredStats,
+            );
           }
-        } catch (error) { if (signal?.aborted) throw error; ajaxError = error; }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          const msg = String((error as any)?.message || '');
+          // Deprecated admin-ajax chapter endpoint commonly returns HTTP 400 on newer themes; treat 400 as empty.
+          if (!/\bHTTP 400\b/i.test(msg)) {
+            ajaxError = error;
+          }
+        }
       }
     }
-    if (!chapterMatches.length && ajaxError) throw ajaxError;
+    if (!ownedChapterUrls.length && ajaxError && !modernAjaxSucceeded) throw ajaxError;
 
-    const seenUrls = new Set<string>();
-    const chapters: SourceChapterSummary[] = [];
+    if (ignoredStats.count > 0) {
+      this.logger.debug('Ignored chapter URLs outside source work scope', {
+        sourceWorkId,
+        ignoredCount: ignoredStats.count,
+      });
+    }
 
-    for (let chapUrl of chapterMatches) {
-      chapUrl = chapUrl.trim();
-      if (!chapUrl || seenUrls.has(chapUrl)) continue;
-      const relativeOrFull = chapUrl.startsWith('http') ? chapUrl : `${this.baseUrl}${chapUrl.startsWith('/') ? '' : '/'}${chapUrl}`;
-
-      // General href fallback can see links from sidebars/recommendations.
-      // A URL outside this work's canonical path is never a chapter of it.
-      if (!this.isChapterOwnedByWork(sourceWorkId, relativeOrFull)) {
-        this.logger.warn('Ignoring chapter URL outside source work scope', {
-          sourceWorkId,
-          sourceChapterId: relativeOrFull,
-        });
-        continue;
-      }
-      seenUrls.add(chapUrl);
-
-      const num = extractChapterNumber(chapUrl);
-
-      chapters.push({
+    const chapters: SourceChapterSummary[] = ownedChapterUrls.map((relativeOrFull) => {
+      const num = extractChapterNumber(relativeOrFull);
+      return {
         sourceChapterId: relativeOrFull,
         number: num,
         title: `Capítulo ${num}`,
-      });
-    }
+      };
+    });
 
     chapters.sort((a, b) => a.number - b.number);
     return chapters;

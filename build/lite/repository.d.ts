@@ -164,6 +164,7 @@ export declare class LiteRepository {
     private p1FocusMeta;
     private p1FocusTargetSize;
     private p1FocusRefreshedAt;
+    private lastLifecycleGraduationSweepAt;
     private p1CompletedWorksCount;
     private p1CompletedWorkIds;
     private p1LifecycleSummary;

@@ -1850,6 +1850,8 @@ export class ImporterLiteRuntime {
         const minFocusRefreshIntervalMs = activeFocusCount >= 10
             ? 20_000
             : (activeFocusCount >= 5 ? 10_000 : 5_000);
+        if (force && activeFocusCount > 0 && now - this.lastP1FocusRefreshAt < 8_000)
+            return;
         if (!force && now - this.lastP1FocusRefreshAt < minFocusRefreshIntervalMs)
             return;
         if (!force && (this.sourceMetadataPool.waitingCount || 0) > 2 && activeFocusCount >= 5) {
@@ -3857,79 +3859,48 @@ export class ImporterLiteRuntime {
             let task = null;
             if (hasP1APools || hasP1BPools) {
                 const balancer = this.getCategoryBalancer();
-                // Phase 1 (Requisito 35): Strict P0 > P1-A (gap recovery) ahead of P1-B (empty works).
-                if (hasP1APools) {
-                    const prefA = balancer.choosePreferredCategory({
-                        normal: p1ANormalKeys.length > 0,
-                        adult: p1AAdultKeys.length > 0,
-                    });
-                    const primaryA = prefA === 'ADULT_18'
-                        ? (p1AAdultKeys.length > 0 ? p1AAdultKeys : p1ANormalKeys)
-                        : (p1ANormalKeys.length > 0 ? p1ANormalKeys : p1AAdultKeys);
-                    const secondaryA = prefA === 'ADULT_18' ? p1ANormalKeys : p1AAdultKeys;
-                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                        focusWorkKeys: primaryA,
+                const prefCategory = balancer.choosePreferredCategory({
+                    normal: p1ANormalKeys.length > 0 || p1BNormalKeys.length > 0,
+                    adult: p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0,
+                });
+                const claimFocusPool = async (keys, excluded) => {
+                    if (keys.length === 0)
+                        return null;
+                    return this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                        focusWorkKeys: keys,
                         preferFocus: true,
                         strictFocus: true,
-                        excludedSources: activeExcluded,
+                        excludedSources: excluded,
                         chaptersOnly: true,
                     });
-                    if (!task && secondaryA.length > 0) {
-                        task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                            focusWorkKeys: secondaryA,
-                            preferFocus: true,
-                            strictFocus: true,
-                            excludedSources: activeExcluded,
-                            chaptersOnly: true,
-                        });
-                    }
-                    if (!task && activeExcluded.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
-                        const hardExcluded = this.executor.getHardSaturatedSources();
-                        if (hardExcluded.length < activeExcluded.length) {
-                            activeExcluded = hardExcluded;
-                            const allP1AKeys = [...new Set([...p1ANormalKeys, ...p1AAdultKeys])];
-                            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                                focusWorkKeys: allP1AKeys,
-                                preferFocus: true,
-                                strictFocus: true,
-                                excludedSources: activeExcluded,
-                                chaptersOnly: true,
-                            });
+                };
+                // Always probe all P1-A pools ahead of any P1-B pool except the preferred category's own P1-B when it has no P1-A.
+                const orderedPools = prefCategory === 'ADULT_18'
+                    ? (p1AAdultKeys.length > 0
+                        ? [p1AAdultKeys, p1ANormalKeys, p1BAdultKeys, p1BNormalKeys]
+                        : [p1BAdultKeys, p1ANormalKeys, p1BNormalKeys])
+                    : (p1ANormalKeys.length > 0
+                        ? [p1ANormalKeys, p1AAdultKeys, p1BNormalKeys, p1BAdultKeys]
+                        : [p1BNormalKeys, p1AAdultKeys, p1BAdultKeys]);
+                for (const keys of orderedPools) {
+                    task = await claimFocusPool(keys, activeExcluded);
+                    if (task)
+                        break;
+                }
+                if (!task && activeExcluded.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
+                    const hardExcluded = this.executor.getHardSaturatedSources();
+                    if (hardExcluded.length < activeExcluded.length) {
+                        activeExcluded = hardExcluded;
+                        for (const keys of orderedPools) {
+                            task = await claimFocusPool(keys, activeExcluded);
+                            if (task)
+                                break;
                         }
                     }
-                    if (!task) {
-                        // Strict Requisito 35 barrier: never spill into P1-B or unfocused works while P1-A has ready inventory;
-                        // force an immediate P1 focus refresh and let the worker take a short backoff instead.
-                        this.lastP1FocusRefreshAt = 0;
-                        void this.refreshP1FocusGroupNow(true);
-                    }
                 }
-                // Phase 2: P1-B (empty works) ONLY when no P1-A pool exists.
-                if (!task && !hasP1APools && hasP1BPools) {
-                    const prefB = balancer.choosePreferredCategory({
-                        normal: p1BNormalKeys.length > 0,
-                        adult: p1BAdultKeys.length > 0,
-                    });
-                    const primaryB = prefB === 'ADULT_18'
-                        ? (p1BAdultKeys.length > 0 ? p1BAdultKeys : p1BNormalKeys)
-                        : (p1BNormalKeys.length > 0 ? p1BNormalKeys : p1BAdultKeys);
-                    const secondaryB = prefB === 'ADULT_18' ? p1BNormalKeys : p1BAdultKeys;
-                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                        focusWorkKeys: primaryB,
-                        preferFocus: true,
-                        strictFocus: true,
-                        excludedSources: activeExcluded,
-                        chaptersOnly: true,
-                    });
-                    if (!task && secondaryB.length > 0) {
-                        task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                            focusWorkKeys: secondaryB,
-                            preferFocus: true,
-                            strictFocus: true,
-                            excludedSources: activeExcluded,
-                            chaptersOnly: true,
-                        });
-                    }
+                if (!task && hasP1APools) {
+                    // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).
+                    void this.refreshP1FocusGroupNow(true);
                 }
                 // Last-resort unfocused sweep only when neither P1-A nor P1-B focus pools exist.
                 if (!task && !hasP1APools && !hasP1BPools && effectiveFocusKeys.length > 0) {

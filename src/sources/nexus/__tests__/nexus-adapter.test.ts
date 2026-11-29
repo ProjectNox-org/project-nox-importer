@@ -41,4 +41,13 @@ describe('NexusAdapter search', () => {
     const adapter = new NexusAdapter(undefined as any, mockTransport as any);
     await expect(adapter.searchWorks('Summon The Demon')).rejects.toThrow();
   });
+
+  it('skips Supabase UUID queries for legacy non-UUID bw-* ids instead of firing HTTP 400 requests', async () => {
+    const mockTransport = vi.fn();
+    const adapter = new NexusAdapter(undefined as any, mockTransport as any);
+    const chapters = await adapter.fetchChapters('bw-781');
+    expect(chapters).toEqual([]);
+    await expect(adapter.fetchWorkDetails('bw-781')).rejects.toThrow('Work not found on Nexus: bw-781');
+    expect(mockTransport).not.toHaveBeenCalled();
+  });
 });
