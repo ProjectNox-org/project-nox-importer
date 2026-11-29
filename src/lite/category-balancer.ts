@@ -401,11 +401,34 @@ export class DualCategoryThroughputBalancer {
     if (!availability.normal && availability.adult) return 'ADULT_18';
 
     const target = this.targetPerCategoryPerMin;
+    const n1m = this.countInWindow('NORMAL', 60_000, nowMs);
+    const a1m = this.countInWindow('ADULT_18', 60_000, nowMs);
     const nRate = this.ratePerMin('NORMAL', this.rollingWindowMs, nowMs);
     const aRate = this.ratePerMin('ADULT_18', this.rollingWindowMs, nowMs);
     const totalActive = this.activeNormal + this.activeAdult;
     const nShare = totalActive > 0 ? this.activeNormal / totalActive : 0.5;
     const aShare = totalActive > 0 ? this.activeAdult / totalActive : 0.5;
+    const safe1mFloor = Math.max(13, Math.ceil(target * 1.3));
+
+    // Fast 1-minute reactivity: prevent single-minute <10/min dips before 5m rolling average sags.
+    if (a1m < safe1mFloor && n1m >= safe1mFloor) {
+      const maxCatchupShare = n1m >= target * 1.3 ? 0.85 : 0.72;
+      if (totalActive === 0 || aShare < maxCatchupShare) {
+        return 'ADULT_18';
+      }
+      return 'NORMAL';
+    }
+    if (n1m < safe1mFloor && a1m >= safe1mFloor) {
+      const maxCatchupShare = a1m >= target * 1.3 ? 0.85 : 0.72;
+      if (totalActive === 0 || nShare < maxCatchupShare) {
+        return 'NORMAL';
+      }
+      return 'ADULT_18';
+    }
+    if ((a1m < target || n1m < target) && a1m !== n1m) {
+      if (a1m < n1m && (totalActive === 0 || aShare < 0.78)) return 'ADULT_18';
+      if (n1m < a1m && (totalActive === 0 || nShare < 0.78)) return 'NORMAL';
+    }
 
     if (aRate < target && nRate >= target) {
       const maxCatchupShare = nRate >= target * 1.35 ? 0.85 : 0.67;
@@ -422,8 +445,10 @@ export class DualCategoryThroughputBalancer {
       return 'ADULT_18';
     }
 
-    const nScore = (Math.max(0, target - nRate) / target) * 2.0 + (0.5 - nShare) - nRate / (target * 20);
-    const aScore = (Math.max(0, target - aRate) / target) * 2.0 + (0.5 - aShare) - aRate / (target * 20);
+    const n1mDeficit = Math.max(0, safe1mFloor - n1m) / safe1mFloor;
+    const a1mDeficit = Math.max(0, safe1mFloor - a1m) / safe1mFloor;
+    const nScore = n1mDeficit * 2.5 + (Math.max(0, target - nRate) / target) * 1.8 + (0.5 - nShare) - nRate / (target * 20);
+    const aScore = a1mDeficit * 2.5 + (Math.max(0, target - aRate) / target) * 1.8 + (0.5 - aShare) - aRate / (target * 20);
     return aScore > nScore ? 'ADULT_18' : 'NORMAL';
   }
 

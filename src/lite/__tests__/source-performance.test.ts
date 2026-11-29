@@ -327,4 +327,73 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
     expect(saturated).toContain('mundohentai');
     expect(saturated).toContain('mangaflix');
   });
+
+  it('requires sustained fast chapters to leave SLOW and sheds excess pinned slow-source monopoly in 22-work focus cohorts', async () => {
+    const tracker = new SourcePerformanceTracker({ useWarmStartPriors: true });
+    // Single short lucky chapter must not promote mangaflix out of SLOW
+    for (let i = 0; i < 8; i++) tracker.recordPageDownload('mangaflix', 2_000, 300_000);
+    tracker.recordChapterOutcome('mangaflix', { succeeded: true, durationMs: 28_000, pageCount: 16 });
+    expect(tracker.getTier('mangaflix')).toBe('SLOW');
+
+    const slowWorks = Array.from({ length: 18 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-0000000030${String(idx).padStart(2, '0')}`,
+      work_id: `00000000-0000-4000-8000-0000000030${String(idx).padStart(2, '0')}`,
+      remaining_chapters: 30,
+      oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+      content_rating: idx % 2 === 0 ? 'GENERAL' : 'ADULT_18',
+      pub_chapter_count: 5,
+      runnable_sources: ['mangaflix'],
+      has_recorded_routes: true,
+    }));
+    const healthyNormal = ['nexus', 'manhastro', 'pizzariascan', 'covenscan', 'taimumangas', 'maidscan'].flatMap((src, sIdx) =>
+      Array.from({ length: 4 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-000000004${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-000000004${sIdx}${idx}0`,
+        remaining_chapters: 15,
+        oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+        content_rating: 'GENERAL',
+        pub_chapter_count: 4,
+        runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const healthyAdult = ['nocturnesummer', 'fleurblanche', 'hanamiheaven', 'megahentai', 'mrtenzus', 'instahentai'].flatMap((src, sIdx) =>
+      Array.from({ length: 4 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-000000005${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-000000005${sIdx}${idx}0`,
+        remaining_chapters: 15,
+        oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 4,
+        runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const pinnedSlow = slowWorks.slice(0, 14).map((w) => ({ work_key: w.work_key }));
+    const mockDb = {
+      query: async (sql: string) => {
+        if (sql.includes('FROM importer_work_lifecycle') && sql.includes('p1_cohort_pinned_at IS NOT NULL')) {
+          return { rows: pinnedSlow };
+        }
+        if (sql.includes('WITH current_focus_works AS')) {
+          return { rows: [...slowWorks, ...healthyNormal, ...healthyAdult] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 22,
+      maxPerSource: 4,
+      categoryCaps: { normal: 11, adult: 11 },
+      sourceTiers: tracker.getTierMap([
+        'mangaflix', 'nexus', 'manhastro', 'pizzariascan', 'covenscan', 'taimumangas', 'maidscan',
+        'nocturnesummer', 'fleurblanche', 'hanamiheaven', 'megahentai', 'mrtenzus', 'instahentai',
+      ]),
+    });
+    expect(snap.focusWorkCount).toBe(22);
+    expect(snap.focusSources.mangaflix || 0).toBeLessThanOrEqual(1);
+    expect(Object.keys(snap.focusSources).length).toBeGreaterThanOrEqual(8);
+  });
 });

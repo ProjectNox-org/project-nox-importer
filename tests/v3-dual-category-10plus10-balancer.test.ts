@@ -334,4 +334,24 @@ describe('Dual-Category 10+10 Balancer & Canonical Classification (PR #1014 + PR
     expect(publishedEvents).toEqual([{ id: 'pub-1', outcome: 'PUBLISHED' }]);
     expect(queue.finish).toHaveBeenCalledTimes(1);
   });
+
+  it('reacts immediately within 1m when one category dips below 1m floor even while 5m rate is still surplus', () => {
+    const balancer = new DualCategoryThroughputBalancer({ targetPerCategoryPerMin: 10 });
+    const now = 2_000_000;
+
+    // 5m rate looks high for NORMAL (60 in prior minutes -> 12/min), while in the current 1m window NORMAL=3 and ADULT_18=14
+    for (let i = 0; i < 60; i++) balancer.recordPublished('NORMAL', now - 90_000 - i * 3_000);
+    for (let i = 0; i < 3; i++) balancer.recordPublished('NORMAL', now - 10_000 - i * 5_000);
+    for (let i = 0; i < 14; i++) balancer.recordPublished('ADULT_18', now - 5_000 - i * 3_000);
+
+    expect(balancer.choosePreferredCategory({ normal: true, adult: true }, now)).toBe('NORMAL');
+
+    // Symmetric check: ADULT_18 dips in current 1m window (ADULT=4, NORMAL=15) -> immediate ADULT_18 preference
+    const balancer2 = new DualCategoryThroughputBalancer({ targetPerCategoryPerMin: 10 });
+    for (let i = 0; i < 55; i++) balancer2.recordPublished('ADULT_18', now - 95_000 - i * 3_000);
+    for (let i = 0; i < 4; i++) balancer2.recordPublished('ADULT_18', now - 10_000 - i * 5_000);
+    for (let i = 0; i < 15; i++) balancer2.recordPublished('NORMAL', now - 5_000 - i * 3_000);
+
+    expect(balancer2.choosePreferredCategory({ normal: true, adult: true }, now)).toBe('ADULT_18');
+  });
 });

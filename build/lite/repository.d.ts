@@ -89,6 +89,7 @@ export interface LiteClaimOptions {
     chaptersOnly?: boolean;
     strictFocus?: boolean;
     requireP1A?: boolean;
+    preferredCategory?: PublicationCategory | null;
 }
 export interface P1FocusWorkEntry {
     workKey: string;

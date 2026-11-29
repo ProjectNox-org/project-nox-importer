@@ -207,7 +207,13 @@ export class SourcePerformanceTracker {
 
     // 1. Check SLOW conditions (with recovery hysteresis if currently SLOW).
     if (state.tier === 'SLOW') {
-      const stillSlow = !provenProductiveChapters && !fastCompletedPace && (
+      const sustainedFastRecovery =
+        state.sampleChapters >= 4 &&
+        state.ewmaChapterMs < 85_000 &&
+        normalizedChapterMs <= 65_000 &&
+        state.ewmaPageMs < 5_000 &&
+        state.ewmaSuccessRate >= 0.90;
+      const stillSlow = !sustainedFastRecovery && (
         state.ewmaPageMs >= 6_000 ||
         (state.pageLatencySamples.length >= 8 && p95Ms >= 13_500 && state.ewmaPageMs >= 3_800) ||
         (state.sampleChapters >= 2 && (normalizedChapterMs >= 95_000 || state.ewmaChapterMs >= 110_000)) ||

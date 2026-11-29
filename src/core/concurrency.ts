@@ -198,7 +198,7 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   // Eight pages lets three admitted chapters occupy that existing hard fence;
   // it never widens the global download, buffer, byte, Telegram, or YSQL cap.
   mangaflix: { maxChapters: 8, fairMaxChapters: 6, maxPagesPerChapter: 10 },
-  manhastro: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
+  manhastro: { maxChapters: 5, fairMaxChapters: 4, maxPagesPerChapter: 8 },
   mediocretoons: { maxChapters: 6, fairMaxChapters: 4, maxPagesPerChapter: 10 },
   mangotoons: { maxChapters: 8, fairMaxChapters: 4, maxPagesPerChapter: 10 },
   taimumangas: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
@@ -244,11 +244,11 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   hentaiteca: { maxChapters: 1, maxPagesPerChapter: 2 },
   imperiodabritannia: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 6 },
   hentaitokyo: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 4 },
-  universohentai: { maxChapters: 4, maxPagesPerChapter: 6 },
+  universohentai: { maxChapters: 2, maxPagesPerChapter: 6 },
   hentaifusion: { maxChapters: 4, maxPagesPerChapter: 6 },
   zettahq: { maxChapters: 4, maxPagesPerChapter: 6 },
   nhentaibr: { maxChapters: 4, maxPagesPerChapter: 6 },
-  brasilhentai: { maxChapters: 4, maxPagesPerChapter: 8 },
+  brasilhentai: { maxChapters: 3, maxPagesPerChapter: 6 },
 };
 
 export const DEFAULT_SOURCE_LIMIT: SourceConcurrencyConfig = {
