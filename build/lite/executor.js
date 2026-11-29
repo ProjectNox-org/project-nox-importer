@@ -1226,20 +1226,43 @@ export class LiteExecutor {
             return;
         }
         const pinnedSource = typeof task.checkpoint.selectedSource === 'string' ? task.checkpoint.selectedSource : null;
-        const routes = hasPersistedUpload
-            ? selection.routes.filter((route) => route.source === pinnedSource)
-            : selection.routes;
+        let effectiveHasPersistedUpload = hasPersistedUpload;
+        let routes = selection.routes;
+        if (effectiveHasPersistedUpload && pinnedSource) {
+            const pinnedRoutes = selection.routes.filter((route) => route.source === pinnedSource);
+            const alternativeRoutes = selection.routes.filter((route) => route.source !== pinnedSource);
+            if (pinnedRoutes.length > 0) {
+                routes = [...pinnedRoutes, ...alternativeRoutes];
+            }
+            else if (alternativeRoutes.length > 0 && typeof this.queue.clearPartialUploadForFallback === 'function') {
+                await this.queue.clearPartialUploadForFallback(task.id, pinnedSource, 'PINNED_SOURCE_UNAVAILABLE_FALLBACK');
+                effectiveHasPersistedUpload = false;
+                uploadReceipts.clear();
+                if (task.checkpoint && typeof task.checkpoint === 'object') {
+                    delete task.checkpoint.selectedSource;
+                    delete task.checkpoint.sourceChapterId;
+                    delete task.checkpoint.pageManifestHash;
+                    delete task.checkpoint.plannedPageCount;
+                }
+                routes = alternativeRoutes;
+            }
+            else {
+                routes = [];
+            }
+        }
         if (!routes.length) {
             await this.queue.finish(task, workerId, {
                 state: 'BLOCKED',
-                reason: hasPersistedUpload ? 'PARTIAL_UPLOAD_SOURCE_ROUTE_UNAVAILABLE' : 'NO_CONFIRMED_ROUTE',
+                reason: effectiveHasPersistedUpload ? 'PARTIAL_UPLOAD_SOURCE_ROUTE_UNAVAILABLE' : 'NO_CONFIRMED_ROUTE',
             });
             return;
         }
         let lastError = null;
         // A failed preferred source must not make a canonical chapter wait for a
         // confirmed, healthy alternative.  This loop is bounded by its routes.
-        for (const route of routes) {
+        for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
+            const route = routes[routeIdx];
+            const hasAlternativeFallback = routeIdx + 1 < routes.length;
             let sourcePermitWaitMs = 0;
             let sourceFetchMs = 0;
             let dbPreparationMs = 0;
@@ -1294,7 +1317,7 @@ export class LiteExecutor {
                 }
                 const pageManifestHash = calculateSha256(Buffer.from(JSON.stringify(urls)));
                 const previousManifestHash = typeof task.checkpoint.pageManifestHash === 'string' ? task.checkpoint.pageManifestHash : null;
-                if (hasPersistedUpload && previousManifestHash && previousManifestHash !== pageManifestHash) {
+                if (effectiveHasPersistedUpload && previousManifestHash && previousManifestHash !== pageManifestHash) {
                     throw new Error('SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE');
                 }
                 // Persist the chosen source and manifest before storing page bytes.
@@ -1649,9 +1672,13 @@ export class LiteExecutor {
             }
             catch (error) {
                 lastError = error;
-                if (isSourceFailure(error)) {
-                    const errMessage = String(error?.message || '');
-                    const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER)/.test(errMessage);
+                const errMessage = String(error?.message || '');
+                const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
+                const isFallbackableContentOrUploadError = !isLeaseLost &&
+                    hasAlternativeFallback &&
+                    /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED)/.test(errMessage);
+                if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
+                    const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN)/.test(errMessage);
                     if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
                         succeeded: false,
                         durationMs: performance.now() - taskStartedAt,
@@ -1662,13 +1689,27 @@ export class LiteExecutor {
                         this.onTierChanged?.(route.source);
                     }
                     await this.queue.recordSourceFailure(route.source, error);
-                    // Never blend a partially persisted chapter with an alternative
-                    // source. The task will retry the pinned route after its cooldown.
-                    const shouldCheckReceipts = hasPersistedUpload
+                    const shouldCheckReceipts = effectiveHasPersistedUpload
                         || persistedDuringAttempt
                         || (typeof this.queue.uploadReceipts === 'function' && 'mock' in this.queue.uploadReceipts);
-                    if (shouldCheckReceipts && [...(await this.queue.uploadReceipts(task.id)).values()].some((receipt) => receipt.state === 'PERSISTED'))
+                    const anyPersisted = shouldCheckReceipts
+                        && [...(await this.queue.uploadReceipts(task.id)).values()].some((receipt) => receipt.state === 'PERSISTED');
+                    if (anyPersisted) {
+                        if (hasAlternativeFallback && typeof this.queue.clearPartialUploadForFallback === 'function') {
+                            await this.queue.clearPartialUploadForFallback(task.id, route.source, errMessage);
+                            effectiveHasPersistedUpload = false;
+                            persistedDuringAttempt = false;
+                            uploadReceipts.clear();
+                            if (task.checkpoint && typeof task.checkpoint === 'object') {
+                                delete task.checkpoint.selectedSource;
+                                delete task.checkpoint.sourceChapterId;
+                                delete task.checkpoint.pageManifestHash;
+                                delete task.checkpoint.plannedPageCount;
+                            }
+                            continue;
+                        }
                         break;
+                    }
                     continue;
                 }
                 break;

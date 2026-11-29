@@ -643,6 +643,14 @@ export declare class LiteRepository {
      * never causes a global BLOCKED sweep. Terminal integrity failures stay
      * blocked until an operator changes the underlying condition.
      */
+    clearPartialUploadForFallback(taskId: string, failedSource: string, reason: string): Promise<void>;
+    /**
+     * Reopens BLOCKED IMPORT_CHAPTER tasks whenever at least one confirmed healthy
+     * alternative source exists for the same canonical work/chapter, wiping any
+     * abandoned partial receipts from the failed source first so the alternative
+     * restarts cleanly without mixed-edition corruption.
+     */
+    wakeBlockedChaptersWithHealthyAlternative(workId?: string, workKey?: string, limit?: number): Promise<number>;
     wakeCatalogBlocked(workId: string, workKey: string): Promise<number>;
     /**
      * Source health is durable operational evidence, shared by discovery,
