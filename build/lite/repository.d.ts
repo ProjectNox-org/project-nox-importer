@@ -118,6 +118,14 @@ export interface P1FocusGroupSnapshot {
     refreshedAt: string | null;
     normalFocusPoolSize?: number;
     adultFocusPoolSize?: number;
+    p1AGapPoolSizeNormal?: number;
+    p1AGapPoolSizeAdult?: number;
+    p1BEmptyPoolSizeNormal?: number;
+    p1BEmptyPoolSizeAdult?: number;
+    p1AClaims?: number;
+    p1BClaims?: number;
+    p1BAdmittedWhileP1AReady?: number;
+    p1AInternalGapWorksInFocus?: number;
 }
 /** Direct YSQL persistence. Network, adapters and Telegram are never invoked here. */
 export declare class LiteRepository {
@@ -133,7 +141,16 @@ export declare class LiteRepository {
     private p1FocusWorkKeys;
     private p1NormalFocusWorkKeys;
     private p1AdultFocusWorkKeys;
+    private p1NormalGapFocusWorkKeys;
+    private p1AdultGapFocusWorkKeys;
+    private p1NormalEmptyFocusWorkKeys;
+    private p1AdultEmptyFocusWorkKeys;
     private p1WorkCategoryByKey;
+    private p1WorkTierByKey;
+    private p1AClaims;
+    private p1BClaims;
+    private p1BAdmittedWhileP1AReady;
+    private p1AInternalGapWorksInFocus;
     private p1FocusMeta;
     private p1FocusTargetSize;
     private p1FocusRefreshedAt;
@@ -320,10 +337,22 @@ export declare class LiteRepository {
     getDiversityHistorySnapshot(): import("./dynamic-diversity-history.js").DiversityHistorySnapshot;
     getP1FocusWorkKeys(): string[];
     getP1CategoryFocusWorkKeys(category: PublicationCategory): string[];
+    getP1TieredCategoryFocusWorkKeys(tier: 'P1_A' | 'P1_B', category: PublicationCategory): string[];
     getP1CategoryAvailability(): {
         normal: boolean;
         adult: boolean;
     };
+    getP1TieredAvailability(): {
+        p1A: {
+            normal: boolean;
+            adult: boolean;
+        };
+        p1B: {
+            normal: boolean;
+            adult: boolean;
+        };
+    };
+    recordP1TierClaim(task: Pick<LiteTask, 'priority' | 'taskType' | 'workKey'>): void;
     getWorkCategoryHint(workKey: string): PublicationCategory | null;
     resolveTaskCategory(task: Pick<LiteTask, 'workId' | 'workKey' | 'payload'>): Promise<PublicationCategory>;
     getP1FocusGroupSnapshot(): P1FocusGroupSnapshot;
