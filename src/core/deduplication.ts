@@ -1616,7 +1616,7 @@ export class DeduplicationEngine {
   async syncWorkTags(
     workId: string,
     candidate: CandidateWork,
-    _isAdult: boolean,
+    isAdult: boolean,
     _kind?: string,
     source?: string
   ): Promise<number> {
@@ -1636,10 +1636,15 @@ export class DeduplicationEngine {
       // Age/content classification is persisted separately on `works`. Tags
       // are only labels explicitly returned by the provider, never guesses
       // based on a source name, cover, synopsis, title, kind or rating.
+      // Furthermore, explicit +18 tags must NEVER pollute a CONFIRMED_GENERAL work.
       if (Array.isArray(candidate.genres)) {
         for (const genre of candidate.genres) {
            if (!genre || this.isGarbageTag(genre)) continue;
-           desiredTags.add(this.normalizeTagName(genre));
+           const normalized = this.normalizeTagName(genre);
+           if (!isAdult && (normalized === CANONICAL_ADULT_TAG_NAME || canonicalAdultTagName(genre) !== null)) {
+             continue;
+           }
+           desiredTags.add(normalized);
         }
       }
       normalizedCount = desiredTags.size;

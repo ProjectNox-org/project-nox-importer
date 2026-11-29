@@ -13,7 +13,6 @@ const ADULT_ALIASES = new Set([
   'adulto +18',
   'adulto (+18)',
   'adults only',
-  'mature',
 ]);
 
 /** Returns the canonical adult term for an exact known alias, otherwise null. */

@@ -123,7 +123,7 @@ export declare class DeduplicationEngine {
      * associations are deliberately untouched.
      */
     removeLegacySystemGeneratedNonGenreTags(workId: string): Promise<void>;
-    syncWorkTags(workId: string, candidate: CandidateWork, _isAdult: boolean, _kind?: string, source?: string): Promise<number>;
+    syncWorkTags(workId: string, candidate: CandidateWork, isAdult: boolean, _kind?: string, source?: string): Promise<number>;
     private sanitizeSlug;
 }
 export {};

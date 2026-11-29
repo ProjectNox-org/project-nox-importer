@@ -100,6 +100,14 @@ export interface P1FocusWorkEntry {
     genres?: string[];
     popularityTier?: 'HIGH' | 'MID' | 'TAIL';
 }
+export interface P1LifecycleSummary {
+    p2CompletedWorks: number;
+    p1ActiveCohortWorks: number;
+    p1CompletedWorks: number;
+    p1BlockedWorks: number;
+    p0ActiveWorks: number;
+    pinnedCohortWorkIds: string[];
+}
 export interface P1FocusGroupSnapshot {
     targetSize: number;
     focusWorkCount: number;
@@ -127,6 +135,7 @@ export interface P1FocusGroupSnapshot {
     p1BClaims?: number;
     p1BAdmittedWhileP1AReady?: number;
     p1AInternalGapWorksInFocus?: number;
+    lifecycle?: P1LifecycleSummary;
 }
 /** Direct YSQL persistence. Network, adapters and Telegram are never invoked here. */
 export declare class LiteRepository {
@@ -157,6 +166,7 @@ export declare class LiteRepository {
     private p1FocusRefreshedAt;
     private p1CompletedWorksCount;
     private p1CompletedWorkIds;
+    private p1LifecycleSummary;
     private p1PrimaryClaims;
     private p1SecondaryClaims;
     private p1DiversityHistory;
@@ -357,6 +367,11 @@ export declare class LiteRepository {
     getWorkCategoryHint(workKey: string): PublicationCategory | null;
     resolveTaskCategory(task: Pick<LiteTask, 'workId' | 'workKey' | 'payload'>): Promise<PublicationCategory>;
     getP1FocusGroupSnapshot(): P1FocusGroupSnapshot;
+    markWorkP2Completed(workId: string, evidence?: Record<string, unknown>): Promise<void>;
+    isWorkP1Completed(workId: string): Promise<boolean>;
+    reopenWorkP1WithAudit(workId: string, reason: string, operator?: string): Promise<void>;
+    private persistPinnedCohortAndCrossSourceChecks;
+    reconcileP1CohortWorkLifecycle(workId: string): Promise<'STILL_ACTIVE' | 'P1_COMPLETED' | 'P1_BLOCKED' | 'NEEDS_CROSS_SOURCE'>;
     /**
      * Determines whether executable or recoverable P1 historical backlog exists
      * so P2 new-work discovery/onboarding remains subordinated to P1 without

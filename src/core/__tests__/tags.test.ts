@@ -12,10 +12,12 @@ describe('Tag Normalization', () => {
   
   it('normalizes Adult aliases', () => {
      const engine = new DeduplicationEngine({} as any);
-     for (const alias of ['Adulto', '+18', '18+', 'Adult', 'Adulto +18', 'Adulto (+18)', 'mature']) {
+     for (const alias of ['Adulto', '+18', '18+', 'Adult', 'Adulto +18', 'Adulto (+18)']) {
        expect(engine['normalizeTagName'](alias)).toBe(CANONICAL_ADULT_TAG_NAME);
        expect(canonicalAdultTagName(alias)).toBe(CANONICAL_ADULT_TAG_NAME);
      }
+     expect(canonicalAdultTagName('mature')).toBeNull();
+     expect(engine['normalizeTagName']('mature')).not.toBe(CANONICAL_ADULT_TAG_NAME);
      expect(canonicalAdultTagName('Adult adventure')).toBeNull();
   });
 

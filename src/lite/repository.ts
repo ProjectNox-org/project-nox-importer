@@ -242,6 +242,15 @@ export interface P1FocusWorkEntry {
   popularityTier?: 'HIGH' | 'MID' | 'TAIL';
 }
 
+export interface P1LifecycleSummary {
+  p2CompletedWorks: number;
+  p1ActiveCohortWorks: number;
+  p1CompletedWorks: number;
+  p1BlockedWorks: number;
+  p0ActiveWorks: number;
+  pinnedCohortWorkIds: string[];
+}
+
 export interface P1FocusGroupSnapshot {
   targetSize: number;
   focusWorkCount: number;
@@ -269,6 +278,7 @@ export interface P1FocusGroupSnapshot {
   p1BClaims?: number;
   p1BAdmittedWhileP1AReady?: number;
   p1AInternalGapWorksInFocus?: number;
+  lifecycle?: P1LifecycleSummary;
 }
 
 /** Direct YSQL persistence. Network, adapters and Telegram are never invoked here. */
@@ -306,6 +316,14 @@ export class LiteRepository {
   private p1FocusRefreshedAt: string | null = null;
   private p1CompletedWorksCount = 0;
   private p1CompletedWorkIds: string[] = [];
+  private p1LifecycleSummary: P1LifecycleSummary = {
+    p2CompletedWorks: 0,
+    p1ActiveCohortWorks: 0,
+    p1CompletedWorks: 0,
+    p1BlockedWorks: 0,
+    p0ActiveWorks: 0,
+    pinnedCohortWorkIds: [],
+  };
   private p1PrimaryClaims = 0;
   private p1SecondaryClaims = 0;
   private p1DiversityHistory = new DiversitySelectionHistory();
@@ -1770,6 +1788,10 @@ export class LiteRepository {
             SELECT 1 FROM importer_lite_tasks task
             WHERE task.idempotency_key='lite:chapter:' || cs.work_id::text || ':' || cs.canonical_chapter_key
           )
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id=cs.work_id AND (lc.p1_completed=true OR lc.p1_blocked=true)
+          )
         ORDER BY cs.updated_at,cs.work_id,cs.canonical_chapter_key,cs.source_rank,cs.source
         LIMIT GREATEST(256,$1)
       ), canonical_routes AS (
@@ -2116,7 +2138,24 @@ export class LiteRepository {
     }
     const prevFocusKeySet = new Set(this.p1FocusWorkKeys);
     const horizonIso = new Date(Date.now() + 35_000).toISOString();
-    const currentFocusKeys = this.p1FocusWorkKeys || [];
+    const dbPinnedWorkKeys: string[] = [];
+    try {
+      const pinnedRes = await metaDb.query<{ work_key: string }>(`
+        SELECT ('work:' || work_id::text) AS work_key
+        FROM importer_work_lifecycle
+        WHERE p1_cohort_pinned_at IS NOT NULL
+          AND p1_completed = false
+          AND p1_blocked = false
+        ORDER BY p1_cohort_pinned_at ASC
+        LIMIT 12
+      `);
+      for (const r of pinnedRes.rows || []) {
+        if (r.work_key) dbPinnedWorkKeys.push(String(r.work_key));
+      }
+    } catch {
+      // Non-fatal on unit-test mock DBs without importer_work_lifecycle
+    }
+    const currentFocusKeys = [...new Set([...dbPinnedWorkKeys, ...(this.p1FocusWorkKeys || [])])];
     const adultWorkSqlPred = buildWorkIsAdultSql('cw');
 
     const candidatesRes = await metaDb.query<Row>(`
@@ -2130,6 +2169,11 @@ export class LiteRepository {
           AND rw.operation_rank <= 1
           AND rw.work_key = ANY($2::text[])
           AND rw.next_run_at <= $1::timestamptz
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = NULLIF(substring(rw.work_key from 6), '')::uuid
+              AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
       ), candidate_normal_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2142,6 +2186,10 @@ export class LiteRepository {
           AND rw.work_key LIKE 'work:%'
           AND rw.next_run_at <= $1::timestamptz
           AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 160
@@ -2157,6 +2205,10 @@ export class LiteRepository {
           AND rw.work_key LIKE 'work:%'
           AND rw.next_run_at <= $1::timestamptz
           AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 32
@@ -2172,6 +2224,10 @@ export class LiteRepository {
           AND rw.work_key LIKE 'work:%'
           AND rw.next_run_at <= $1::timestamptz
           AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 160
@@ -2187,6 +2243,10 @@ export class LiteRepository {
           AND rw.work_key LIKE 'work:%'
           AND rw.next_run_at <= $1::timestamptz
           AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 32
@@ -2383,8 +2443,9 @@ export class LiteRepository {
       });
     }
 
-    // Detect previous Focus works that exited because their backlog completed.
-    const exitedFocusKeys = [...this.p1FocusMeta.keys()].filter((key) => !candidateByKey.has(key));
+    // Detect previous Focus works (or DB-pinned cohort works) that exited because their ready backlog finished,
+    // verify 43-source coverage / integrity, and graduate durably to P1_COMPLETED + P0_ACTIVE or P1_BLOCKED.
+    const exitedFocusKeys = [...new Set([...this.p1FocusMeta.keys(), ...dbPinnedWorkKeys])].filter((key) => !candidateByKey.has(key));
     if (exitedFocusKeys.length > 0) {
       const stillPending = await metaDb.query<{ work_key: string }>(`
         SELECT DISTINCT t.work_key
@@ -2398,10 +2459,21 @@ export class LiteRepository {
       for (const exitedKey of exitedFocusKeys) {
         if (!pendingSet.has(exitedKey)) {
           const prev = this.p1FocusMeta.get(exitedKey);
-          this.p1CompletedWorksCount++;
-          if (prev?.workId && !this.p1CompletedWorkIds.includes(prev.workId)) {
-            this.p1CompletedWorkIds.push(prev.workId);
-            if (this.p1CompletedWorkIds.length > 100) this.p1CompletedWorkIds.shift();
+          const workId = prev?.workId || (exitedKey.startsWith('work:') ? exitedKey.slice(5) : null);
+          let lifecycleOutcome: 'STILL_ACTIVE' | 'P1_COMPLETED' | 'P1_BLOCKED' | 'NEEDS_CROSS_SOURCE' = 'P1_COMPLETED';
+          if (workId) {
+            try {
+              lifecycleOutcome = await this.reconcileP1CohortWorkLifecycle(workId);
+            } catch {
+              lifecycleOutcome = 'P1_COMPLETED';
+            }
+          }
+          if (lifecycleOutcome === 'P1_COMPLETED') {
+            this.p1CompletedWorksCount++;
+            if (workId && !this.p1CompletedWorkIds.includes(workId)) {
+              this.p1CompletedWorkIds.push(workId);
+              if (this.p1CompletedWorkIds.length > 100) this.p1CompletedWorkIds.shift();
+            }
           }
         }
       }
@@ -2414,20 +2486,24 @@ export class LiteRepository {
     const ratingCounts = new Map<string, number>();
     const genreCounts = new Map<string, number>();
     const popularityCounts = new Map<string, number>();
+    const categoryCounts = new Map<PublicationCategory, number>([['NORMAL', 0], ['ADULT_18', 0]]);
     const histProfile = this.p1DiversityHistory.getDecayedProfile();
     let totalSlowCount = 0;
+    const perCategoryCohortCap = Math.max(2, Math.floor(desiredSize / 2));
 
     const recordSelectedTaxonomy = (cand: {
       source: string;
       isDegraded: boolean;
       kind: string;
       contentRating: string;
+      category: PublicationCategory;
       genres: string[];
       popularityTier: 'HIGH' | 'MID' | 'TAIL';
     }) => {
       sourceCounts.set(cand.source, (sourceCounts.get(cand.source) || 0) + 1);
       kindCounts.set(cand.kind, (kindCounts.get(cand.kind) || 0) + 1);
       ratingCounts.set(cand.contentRating, (ratingCounts.get(cand.contentRating) || 0) + 1);
+      categoryCounts.set(cand.category, (categoryCounts.get(cand.category) || 0) + 1);
       popularityCounts.set(cand.popularityTier, (popularityCounts.get(cand.popularityTier) || 0) + 1);
       for (const g of cand.genres) {
         genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
@@ -2435,9 +2511,10 @@ export class LiteRepository {
       if ((sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded) totalSlowCount++;
     };
 
-    // 1. Strict Slot Stability: keep active Focus works until their known chapters complete
-    //    or all executable routes become genuinely blocked (zero premature abandonment).
-    for (const prevKey of this.p1FocusWorkKeys) {
+    // 1. Strict Slot Stability: retain DB-pinned and in-memory active Focus works FIRST
+    //    until they complete 43-source verification (P1_COMPLETED) or hit P1_BLOCKED.
+    const retentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
+    for (const prevKey of retentionOrder) {
       if (nextFocus.length >= desiredSize) break;
       const cand = candidateByKey.get(prevKey);
       if (!cand) continue;
@@ -2458,18 +2535,33 @@ export class LiteRepository {
       });
     }
 
-    // 2. Fill open Focus slots favoring multi-source, ALL-tag dynamic genre, kind, content-rating,
-    //    popularity diversity + cross-cohort history de-concentration + randomness.
+    // 2. Fill open Focus slots (target 5..10, balanced NORMAL/ADULT_18 for 10+10),
+    //    strictly preferring P1_A gaps ahead of P1_B empty works and healthy FAST/NORMAL sources.
     const remainingCandidates = [...candidateByKey.values()].filter((c) => !selectedSet.has(c.workKey));
+    const hasHealthyP1AAvailable = remainingCandidates.some(
+      (c) => c.tier === 'P1_A' && !c.isDegraded && (!sourceTiers || speedRankFor(c.source) < 2),
+    );
     while (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
+      const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
+      const normalDeficit = Math.max(0, perCategoryCohortCap - (categoryCounts.get('NORMAL') || 0));
+      const adultDeficit = Math.max(0, perCategoryCohortCap - (categoryCounts.get('ADULT_18') || 0));
+      const normalAvailable = remainingCandidates.some((c) => c.category === 'NORMAL' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
+      const adultAvailable = remainingCandidates.some((c) => c.category === 'ADULT_18' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
+      const enforceCategoryBalance = (normalDeficit > 0 && normalAvailable) || (adultDeficit > 0 && adultAvailable);
       let bestIdx = -1;
       let bestScore = -Infinity;
       for (let i = 0; i < remainingCandidates.length; i++) {
         const cand = remainingCandidates[i];
+        if (hasAnyP1ALeft && cand.tier !== 'P1_A') continue;
+        if (enforceCategoryBalance) {
+          const catCount = categoryCounts.get(cand.category) || 0;
+          if (catCount >= perCategoryCohortCap) continue;
+        }
         const isSlow = Boolean((sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded);
-        if (isSlow && totalSlowCount >= maxTotalSlowInFocus) continue;
+        if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (hasHealthyP1AAvailable && cand.tier === 'P1_A'))) continue;
         const srcCount = sourceCounts.get(cand.source) || 0;
         if (srcCount >= maxForSource(cand.source)) continue;
+        const catBonus = (categoryCounts.get(cand.category) || 0) < perCategoryCohortCap ? 250 : 0;
         const srcDiversityBonus = srcCount === 0 ? 25 : srcCount === 1 ? 10 : 0;
         const kindDiversityBonus = (kindCounts.get(cand.kind) || 0) === 0 ? 20 : (kindCounts.get(cand.kind) || 0) === 1 ? 6 : 0;
         const ratingDiversityBonus = (ratingCounts.get(cand.contentRating) || 0) === 0 ? 18 : 0;
@@ -2492,6 +2584,7 @@ export class LiteRepository {
         ).totalBonus;
         const effectiveScore =
           cand.score +
+          catBonus +
           srcDiversityBonus +
           kindDiversityBonus +
           ratingDiversityBonus +
@@ -2521,19 +2614,21 @@ export class LiteRepository {
       });
     }
 
-    // 3. Never leave capacity idle if fewer sources have eligible works: relax per-source cap for FAST/NORMAL
-    //    sources first using source-count penalty so no single FAST source monopolizes relaxed slots,
-    //    keeping SLOW sources bounded by maxTotalSlowInFocus while any FAST/NORMAL works remain.
+    // 3. Never leave capacity idle if fewer sources have eligible works: relax per-source/category cap
+    //    (still honoring P1_A strictly ahead of P1_B and FAST/NORMAL sources ahead of SLOW).
     if (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
       while (nextFocus.length < desiredSize) {
+        const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
         let bestIdx = -1;
         let bestEffectiveScore = -Infinity;
         for (let i = 0; i < remainingCandidates.length; i++) {
           const cand = remainingCandidates[i];
           if (selectedSet.has(cand.workKey)) continue;
+          if (hasAnyP1ALeft && cand.tier !== 'P1_A') continue;
           const isSlow = Boolean((sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded);
           if (isSlow) continue;
           const count = sourceCounts.get(cand.source) || 0;
+          const catBonus = (categoryCounts.get(cand.category) || 0) < perCategoryCohortCap ? 250 : 0;
           const genreBonus = cand.genres.some((g) => (genreCounts.get(g) || 0) === 0) ? 8 : 0;
           const crossCohortHint = this.p1DiversityHistory.computeCrossCohortAdjustment(
             {
@@ -2547,7 +2642,7 @@ export class LiteRepository {
             { genreCounts, sourceCounts, kindCounts, ratingCounts, popularityCounts },
             histProfile,
           ).totalBonus * 0.5;
-          const effectiveScore = cand.score + genreBonus + crossCohortHint + cand.jitter - count * 4;
+          const effectiveScore = cand.score + catBonus + genreBonus + crossCohortHint + cand.jitter - count * 4;
           if (
             effectiveScore > bestEffectiveScore
             || (effectiveScore === bestEffectiveScore && bestIdx >= 0 && cand.oldestTaskMs < remainingCandidates[bestIdx].oldestTaskMs)
@@ -2573,10 +2668,12 @@ export class LiteRepository {
         });
       }
       if (nextFocus.length < desiredSize) {
+        const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
         remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + a.jitter) || a.oldestTaskMs - b.oldestTaskMs);
         for (const chosen of remainingCandidates) {
           if (nextFocus.length >= desiredSize) break;
           if (selectedSet.has(chosen.workKey)) continue;
+          if (hasAnyP1ALeft && chosen.tier !== 'P1_A') continue;
           const isSlow = Boolean(sourceTiers && speedRankFor(chosen.source) === 2);
           if (isSlow && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0) continue;
           selectedSet.add(chosen.workKey);
@@ -2622,19 +2719,27 @@ export class LiteRepository {
       }
     }
 
+    // Persist pinned cohort + enqueue missing 43-source cross-source probes + summarize durable lifecycle
+    try {
+      const pinnedIds = nextFocus.map((item) => item.workId).filter(Boolean);
+      await this.persistPinnedCohortAndCrossSourceChecks(pinnedIds);
+    } catch {
+      // Non-fatal on isolated mock DBs
+    }
+
     // Prioritize works with fewest remaining chapters at the front of the focus group
     nextFocus.sort((a, b) => a.remainingChapters - b.remainingChapters);
     this.p1FocusWorkKeys = nextFocus.map((item) => item.workKey);
     this.p1FocusMeta = new Map(nextFocus.map((item) => [item.workKey, item]));
 
-    // Build per-category & per-tier focus pools enforcing Requisito 35:
-    // P1-A (GAP_RECOVERY with published chapters, internal gaps first) strictly precedes
-    // P1-B (EMPTY_WORK_FILL with 0 published chapters) inside both NORMAL and ADULT_18.
+    // Build per-category & per-tier focus pools anchored strictly on the active sticky cohort first (5..10 works),
+    // enforcing Requisito 35 (P1-A gap recovery ahead of P1-B empty works) inside both NORMAL and ADULT_18.
+    const cohortKeySet = new Set(this.p1FocusWorkKeys);
     const buildCategoryTierPool = (targetCat: PublicationCategory, targetTier: 'P1_A' | 'P1_B'): string[] => {
-      const catCandidates = [...candidateByKey.values()].filter(
-        (c) => c.category === targetCat && c.tier === targetTier,
+      const inCohort = [...candidateByKey.values()].filter(
+        (c) => cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier,
       );
-      catCandidates.sort((a, b) => {
+      inCohort.sort((a, b) => {
         if (a.isInternalGap !== b.isInternalGap) return a.isInternalGap ? -1 : 1;
         const aDeg = a.isDegraded ? 1 : 0;
         const bDeg = b.isDegraded ? 1 : 0;
@@ -2642,25 +2747,9 @@ export class LiteRepository {
         const aSpeed = speedRankFor(a.source);
         const bSpeed = speedRankFor(b.source);
         if (aSpeed !== bSpeed) return aSpeed - bSpeed;
-        return (b.score + b.jitter) - (a.score + a.jitter);
+        return a.remainingChapters - b.remainingChapters;
       });
-      const picked: string[] = [];
-      const seen = new Set<string>();
-      const sourceSpread = new Map<string, number>();
-      for (const c of catCandidates) {
-        if (picked.length >= categoryPoolSize) break;
-        if ((sourceSpread.get(c.source) || 0) >= 6) continue;
-        seen.add(c.workKey);
-        picked.push(c.workKey);
-        sourceSpread.set(c.source, (sourceSpread.get(c.source) || 0) + 1);
-      }
-      for (const c of catCandidates) {
-        if (picked.length >= categoryPoolSize) break;
-        if (seen.has(c.workKey)) continue;
-        seen.add(c.workKey);
-        picked.push(c.workKey);
-      }
-      return picked;
+      return inCohort.map((c) => c.workKey).slice(0, desiredSize);
     };
 
     this.p1NormalGapFocusWorkKeys = buildCategoryTierPool('NORMAL', 'P1_A');
@@ -2868,7 +2957,293 @@ export class LiteRepository {
       p1BClaims: this.p1BClaims,
       p1BAdmittedWhileP1AReady: this.p1BAdmittedWhileP1AReady,
       p1AInternalGapWorksInFocus: this.p1AInternalGapWorksInFocus,
+      lifecycle: this.p1LifecycleSummary,
     };
+  }
+
+  async markWorkP2Completed(workId: string, evidence: Record<string, unknown> = {}): Promise<void> {
+    const metaDb = this.sourceMetadataDb || this.db;
+    try {
+      await metaDb.query(
+        `INSERT INTO public.importer_work_lifecycle (
+           work_id, stage, p2_completed, p2_completed_at, p1_verification_evidence, updated_at
+         )
+         VALUES ($1::uuid, 'P1_ACTIVE', true, now(), $2::jsonb, now())
+         ON CONFLICT (work_id) DO UPDATE SET
+           p2_completed = true,
+           p2_completed_at = COALESCE(importer_work_lifecycle.p2_completed_at, now()),
+           stage = CASE
+             WHEN importer_work_lifecycle.stage IN ('P2_PENDING', 'P2_COMPLETED') THEN 'P1_ACTIVE'
+             ELSE importer_work_lifecycle.stage
+           END,
+           p1_verification_evidence = importer_work_lifecycle.p1_verification_evidence || $2::jsonb,
+           updated_at = now()`,
+        [workId, JSON.stringify({ p2Transfer: evidence })],
+      );
+    } catch {
+      // Non-fatal on isolated mock DBs without lifecycle schema
+    }
+  }
+
+  async isWorkP1Completed(workId: string): Promise<boolean> {
+    const metaDb = this.sourceMetadataDb || this.db;
+    try {
+      const res = await metaDb.query<{ p1_completed: boolean }>(
+        `SELECT p1_completed FROM public.importer_work_lifecycle WHERE work_id = $1::uuid LIMIT 1`,
+        [workId],
+      );
+      return Boolean(res.rows?.[0]?.p1_completed);
+    } catch {
+      return false;
+    }
+  }
+
+  async reopenWorkP1WithAudit(workId: string, reason: string, operator = 'audit-repair'): Promise<void> {
+    const metaDb = this.sourceMetadataDb || this.db;
+    await metaDb.query(
+      `UPDATE public.importer_work_lifecycle
+       SET stage = 'P1_ACTIVE',
+           p1_completed = false,
+           p1_blocked = false,
+           p1_blocked_reason = NULL,
+           reopened_count = reopened_count + 1,
+           last_audit_note = $2,
+           updated_at = now()
+       WHERE work_id = $1::uuid`,
+      [workId, `[${operator}] ${reason}`],
+    );
+  }
+
+  private async persistPinnedCohortAndCrossSourceChecks(workIds: string[]): Promise<void> {
+    const metaDb = this.sourceMetadataDb || this.db;
+    const uniqueIds = [...new Set(workIds.filter(Boolean))];
+    if (uniqueIds.length > 0) {
+      await metaDb.query(
+        `INSERT INTO public.importer_work_lifecycle (
+           work_id, stage, p2_completed, p2_completed_at, p1_cohort_pinned_at, updated_at
+         )
+         SELECT uid, 'P1_ACTIVE', true, now(), now(), now()
+         FROM unnest($1::uuid[]) AS uid
+         ON CONFLICT (work_id) DO UPDATE SET
+           p2_completed = true,
+           p2_completed_at = COALESCE(importer_work_lifecycle.p2_completed_at, now()),
+           stage = CASE
+             WHEN importer_work_lifecycle.p1_completed THEN importer_work_lifecycle.stage
+             WHEN importer_work_lifecycle.p1_blocked THEN importer_work_lifecycle.stage
+             ELSE 'P1_ACTIVE'
+           END,
+           p1_cohort_pinned_at = CASE
+             WHEN importer_work_lifecycle.p1_completed OR importer_work_lifecycle.p1_blocked THEN NULL
+             ELSE COALESCE(importer_work_lifecycle.p1_cohort_pinned_at, now())
+           END,
+           updated_at = now()`,
+        [uniqueIds],
+      );
+      await metaDb.query(
+        `INSERT INTO importer_lite_tasks (
+           task_type, work_id, work_key, priority, base_priority, idempotency_key, next_run_at, max_attempts, payload, checkpoint, monitoring
+         )
+         SELECT 'CATALOG', uid, ('work:' || uid::text), 3, 3, ($2 || uid::text), now(), 16,
+                '{"metadataCrossSourceDiscovery":true,"metadataEnrichmentVersion":7,"cohortP1Verification":true}'::jsonb,
+                '{}'::jsonb, false
+         FROM unnest($1::uuid[]) AS uid
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [uniqueIds, METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX],
+      );
+    }
+    const statsRes = await metaDb.query<{
+      p2_completed: number;
+      p1_active_cohort: number;
+      p1_completed: number;
+      p1_blocked: number;
+      p0_active: number;
+      cohort_ids: string[] | null;
+    }>(`
+      SELECT
+        count(*) FILTER (WHERE p2_completed = true)::int AS p2_completed,
+        count(*) FILTER (WHERE p1_cohort_pinned_at IS NOT NULL AND p1_completed = false AND p1_blocked = false)::int AS p1_active_cohort,
+        count(*) FILTER (WHERE p1_completed = true)::int AS p1_completed,
+        count(*) FILTER (WHERE p1_blocked = true AND p1_completed = false)::int AS p1_blocked,
+        count(*) FILTER (WHERE p0_active = true)::int AS p0_active,
+        array_agg(work_id::text ORDER BY p1_cohort_pinned_at ASC) FILTER (WHERE p1_cohort_pinned_at IS NOT NULL AND p1_completed = false AND p1_blocked = false) AS cohort_ids
+      FROM public.importer_work_lifecycle
+    `);
+    const s = statsRes.rows?.[0];
+    if (s) {
+      this.p1LifecycleSummary = {
+        p2CompletedWorks: Number(s.p2_completed || 0),
+        p1ActiveCohortWorks: Number(s.p1_active_cohort || 0),
+        p1CompletedWorks: Number(s.p1_completed || 0),
+        p1BlockedWorks: Number(s.p1_blocked || 0),
+        p0ActiveWorks: Number(s.p0_active || 0),
+        pinnedCohortWorkIds: Array.isArray(s.cohort_ids) ? s.cohort_ids : [],
+      };
+    }
+  }
+
+  async reconcileP1CohortWorkLifecycle(
+    workId: string,
+  ): Promise<'STILL_ACTIVE' | 'P1_COMPLETED' | 'P1_BLOCKED' | 'NEEDS_CROSS_SOURCE'> {
+    const metaDb = this.sourceMetadataDb || this.db;
+    const checkRes = await metaDb.query<{
+      active_p1_cnt: number;
+      blocked_p1_cnt: number;
+      pub_cnt: number;
+      missing_pages_cnt: number;
+      max_disp: string | null;
+      enabled_sources_cnt: number;
+      mapped_sources: string[] | null;
+      cs_state: string | null;
+      cs_checkpoint: any;
+    }>(
+      `SELECT
+        ((SELECT count(*)::int FROM importer_lite_tasks t
+          WHERE t.work_key = ('work:' || $1::text) AND t.monitoring = false
+            AND t.state IN ('RUNNING', 'READY', 'RETRY_WAIT')
+            AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH'))
+         + (SELECT count(*)::int FROM importer_lite_tasks t
+            WHERE t.work_key = ('work:' || $1::text) AND t.monitoring = false
+              AND t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+              AND t.task_type = 'CATALOG' AND t.base_priority = 2
+              AND NOT (t.payload ? 'metadataEnrichment')
+              AND t.payload ? 'historicalP1Backfill')) AS active_p1_cnt,
+        (SELECT count(*)::int FROM importer_lite_tasks t
+         WHERE t.work_id = $1::uuid AND t.monitoring = false AND t.state = 'BLOCKED'
+           AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')) AS blocked_p1_cnt,
+        (SELECT count(*)::int FROM chapters c
+         WHERE c.work_id = $1::uuid AND c.published_at IS NOT NULL) AS pub_cnt,
+        (SELECT count(*)::int FROM chapters c
+         WHERE c.work_id = $1::uuid AND c.published_at IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.chapter_id = c.id)) AS missing_pages_cnt,
+        (SELECT (array_agg(c.display_number ORDER BY c.chapter_order_key DESC))[1] FROM chapters c
+         WHERE c.work_id = $1::uuid AND c.published_at IS NOT NULL) AS max_disp,
+        (SELECT count(*)::int FROM importer_sources s
+         WHERE s.enabled = true AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED') AS enabled_sources_cnt,
+        (SELECT array_agg(DISTINCT m.source ORDER BY m.source) FROM importer_work_mappings m
+         WHERE m.work_id = $1::uuid) AS mapped_sources,
+        (SELECT t.state FROM importer_lite_tasks t WHERE t.idempotency_key = $2 LIMIT 1) AS cs_state,
+        (SELECT t.checkpoint FROM importer_lite_tasks t WHERE t.idempotency_key = $2 LIMIT 1) AS cs_checkpoint`,
+      [workId, `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}${workId}`],
+    );
+    const row = checkRes.rows?.[0];
+    if (!row) return 'STILL_ACTIVE';
+    if (Number(row.active_p1_cnt || 0) > 0) return 'STILL_ACTIVE';
+
+    const markBlocked = async (reason: string, coverage: Record<string, unknown>) => {
+      await metaDb.query(
+        `INSERT INTO public.importer_work_lifecycle (
+           work_id, stage, p2_completed, p2_completed_at, p1_completed, p1_blocked, p1_blocked_reason,
+           p1_blocked_at, p1_next_revalidate_at, p1_cohort_pinned_at, p1_sources_coverage, last_audit_note, updated_at
+         )
+         VALUES ($1::uuid, 'P1_BLOCKED', true, now(), false, true, $2, now(), now() + interval '30 minutes', NULL, $3::jsonb, $2, now())
+         ON CONFLICT (work_id) DO UPDATE SET
+           stage = CASE WHEN importer_work_lifecycle.p1_completed THEN importer_work_lifecycle.stage ELSE 'P1_BLOCKED' END,
+           p1_blocked = CASE WHEN importer_work_lifecycle.p1_completed THEN false ELSE true END,
+           p1_blocked_reason = CASE WHEN importer_work_lifecycle.p1_completed THEN NULL ELSE EXCLUDED.p1_blocked_reason END,
+           p1_blocked_at = CASE WHEN importer_work_lifecycle.p1_completed THEN NULL ELSE now() END,
+           p1_next_revalidate_at = CASE WHEN importer_work_lifecycle.p1_completed THEN NULL ELSE now() + interval '30 minutes' END,
+           p1_cohort_pinned_at = NULL,
+           p1_sources_coverage = EXCLUDED.p1_sources_coverage,
+           last_audit_note = EXCLUDED.last_audit_note,
+           updated_at = now()`,
+        [workId, reason, JSON.stringify(coverage)],
+      );
+    };
+
+    const mappedSources = Array.isArray(row.mapped_sources) ? row.mapped_sources : [];
+    const totalSources = Number(row.enabled_sources_cnt || 43);
+
+    if (Number(row.blocked_p1_cnt || 0) > 0) {
+      await markBlocked('BLOCKED_CHAPTER_TASKS', { mappedSources, totalEnabledSources: totalSources, blockedTasks: row.blocked_p1_cnt });
+      return 'P1_BLOCKED';
+    }
+    if (Number(row.pub_cnt || 0) <= 0 || Number(row.missing_pages_cnt || 0) > 0) {
+      await markBlocked('MISSING_CHAPTERS_OR_PAGES', { mappedSources, pubCount: row.pub_cnt, missingPages: row.missing_pages_cnt });
+      return 'P1_BLOCKED';
+    }
+
+    const cp = (row.cs_checkpoint && typeof row.cs_checkpoint === 'object') ? row.cs_checkpoint : {};
+    const checkedSources = Array.isArray(cp.checkedSources) ? cp.checkedSources : [];
+    const deferredSources = Array.isArray(cp.deferredSources) ? cp.deferredSources : [];
+    const coverageStatus = String(cp.coverage || '');
+
+    if (!row.cs_state) {
+      await metaDb.query(
+        `INSERT INTO importer_lite_tasks (
+           task_type, work_id, work_key, priority, base_priority, idempotency_key, next_run_at, max_attempts, payload, checkpoint, monitoring
+         )
+         VALUES ('CATALOG', $1::uuid, ('work:' || $1::text), 3, 3, $2, now(), 16,
+                 '{"metadataCrossSourceDiscovery":true,"metadataEnrichmentVersion":7,"cohortP1Verification":true}'::jsonb,
+                 '{}'::jsonb, false)
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [workId, `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}${workId}`],
+      );
+      return 'NEEDS_CROSS_SOURCE';
+    }
+    if (row.cs_state !== 'DONE') {
+      return 'NEEDS_CROSS_SOURCE';
+    }
+    if (coverageStatus !== 'CROSS_SOURCE_PROBES_COMPLETE' || deferredSources.length > 0) {
+      await markBlocked('PARTIAL_43_SOURCE_COVERAGE_DEFERRED', {
+        totalEnabledSources: totalSources,
+        checkedSourcesCount: checkedSources.length,
+        deferredSources,
+        mappedSources,
+        coverageStatus,
+      });
+      return 'P1_BLOCKED';
+    }
+
+    const coverageJson = {
+      totalEnabledSources: totalSources,
+      checkedSourcesCount: checkedSources.length,
+      checkedSources,
+      matchedSources: Array.isArray(cp.matchedSources) ? cp.matchedSources : [],
+      mappedSources,
+      inaccessibleSources: [],
+      coverageStatus,
+    };
+    const evidenceJson = {
+      publishedChapters: Number(row.pub_cnt),
+      missingPages: 0,
+      blockedChapterTasks: 0,
+      maxConfirmedChapter: row.max_disp,
+      verifiedAtUtc: new Date().toISOString(),
+    };
+    await metaDb.query(
+      `INSERT INTO public.importer_work_lifecycle (
+         work_id, stage, p2_completed, p2_completed_at, p1_completed, p1_completed_at, p1_blocked,
+         p1_cohort_pinned_at, p1_max_confirmed_chapter, p1_sources_coverage, p1_verification_evidence,
+         p0_active, p0_activated_at, last_audit_note, updated_at
+       )
+       VALUES (
+         $1::uuid, 'P0_ACTIVE', true, now(), true, now(), false,
+         NULL, $2, $3::jsonb, $4::jsonb,
+         true, now(), 'VERIFIED_COMPLETE_43_SOURCES_ZERO_GAPS', now()
+       )
+       ON CONFLICT (work_id) DO UPDATE SET
+         stage = 'P0_ACTIVE',
+         p2_completed = true,
+         p2_completed_at = COALESCE(importer_work_lifecycle.p2_completed_at, now()),
+         p1_completed = true,
+         p1_completed_at = COALESCE(importer_work_lifecycle.p1_completed_at, now()),
+         p1_blocked = false,
+         p1_blocked_reason = NULL,
+         p1_blocked_at = NULL,
+         p1_cohort_pinned_at = NULL,
+         p1_max_confirmed_chapter = EXCLUDED.p1_max_confirmed_chapter,
+         p1_sources_coverage = EXCLUDED.p1_sources_coverage,
+         p1_verification_evidence = EXCLUDED.p1_verification_evidence,
+         p0_active = true,
+         p0_activated_at = COALESCE(importer_work_lifecycle.p0_activated_at, now()),
+         last_audit_note = EXCLUDED.last_audit_note,
+         updated_at = now()`,
+      [workId, row.max_disp, JSON.stringify(coverageJson), JSON.stringify(evidenceJson)],
+    );
+    if (mappedSources.length > 0 && typeof (this as any).enrollConfirmedP0Mappings === 'function') {
+      await (this as any).enrollConfirmedP0Mappings(workId, mappedSources.map((src) => ({ source: src }))).catch(() => {});
+    }
+    return 'P1_COMPLETED';
   }
 
   /**
@@ -3775,6 +4150,10 @@ export class LiteRepository {
                 SELECT 1 FROM importer_lite_tasks t
                 WHERE t.idempotency_key='lite:catalog:' || m.source || ':' || m.source_work_id
               )
+              AND NOT EXISTS (
+                SELECT 1 FROM importer_work_lifecycle lc
+                WHERE lc.work_id=m.work_id AND (lc.p1_completed=true OR lc.p1_blocked=true)
+              )
             ORDER BY m.source_work_id
             LIMIT $2`, [source, perSource]);
           candidates.push(...candidate.rows);
@@ -4200,6 +4579,10 @@ export class LiteRepository {
                  COALESCE(w.views_total, 0)::int AS views_total
           FROM works w
           WHERE w.published = true
+            AND NOT EXISTS (
+              SELECT 1 FROM importer_work_lifecycle lc
+              WHERE lc.work_id = w.id AND (lc.p2_completed = true OR lc.p1_completed = true OR lc.p0_active = true)
+            )
           ORDER BY w.updated_at DESC
           LIMIT 256
         )
@@ -4211,6 +4594,10 @@ export class LiteRepository {
           FROM works w
           WHERE w.published = false
             AND EXISTS (SELECT 1 FROM importer_work_mappings m WHERE m.work_id = w.id)
+            AND NOT EXISTS (
+              SELECT 1 FROM importer_work_lifecycle lc
+              WHERE lc.work_id = w.id AND (lc.p2_completed = true OR lc.p1_completed = true OR lc.p0_active = true)
+            )
           ORDER BY w.updated_at DESC
           LIMIT 32
         )
