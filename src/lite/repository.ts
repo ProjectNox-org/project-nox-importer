@@ -227,6 +227,7 @@ export interface LiteClaimOptions {
   preferFocus?: boolean;
   excludedSources?: string[] | null;
   chaptersOnly?: boolean;
+  strictFocus?: boolean;
 }
 
 export interface P1FocusWorkEntry {
@@ -1947,11 +1948,12 @@ export class LiteRepository {
         || options.preferFocus !== undefined
         || (options.excludedSources && options.excludedSources.length > 0)
         || options.chaptersOnly
+        || options.strictFocus !== undefined
       ),
     );
     const result = useFocused
       ? await this.db.query<Row>(
-          'SELECT * FROM public.importer_lite_claim_task_focused($1,$2::interval,$3::text[],$4::boolean,$5::text[],$6::boolean)',
+          'SELECT * FROM public.importer_lite_claim_task_focused($1,$2::interval,$3::text[],$4::boolean,$5::text[],$6::boolean,$7::boolean)',
           [
             workerId,
             lease,
@@ -1959,6 +1961,7 @@ export class LiteRepository {
             options?.preferFocus ?? true,
             options?.excludedSources?.length ? options.excludedSources : null,
             Boolean(options?.chaptersOnly),
+            Boolean(options?.strictFocus),
           ],
         )
       : await this.db.query<Row>(
@@ -1967,7 +1970,13 @@ export class LiteRepository {
         );
     const task = result.rows[0] ? asTask(result.rows[0]) : null;
     if (task && task.priority === 'P1' && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH')) {
-      if (this.p1FocusWorkKeys.includes(task.workKey)) this.p1PrimaryClaims++;
+      const inFocusedPool =
+        this.p1FocusWorkKeys.includes(task.workKey)
+        || this.p1NormalGapFocusWorkKeys.includes(task.workKey)
+        || this.p1AdultGapFocusWorkKeys.includes(task.workKey)
+        || this.p1NormalEmptyFocusWorkKeys.includes(task.workKey)
+        || this.p1AdultEmptyFocusWorkKeys.includes(task.workKey);
+      if (inFocusedPool) this.p1PrimaryClaims++;
       else this.p1SecondaryClaims++;
     }
     return task;
@@ -2059,7 +2068,7 @@ export class LiteRepository {
     // V3.0 Contract E: standard cohort of 10 works (adaptable 5..9 under measured bottleneck).
     const desiredSize = Math.max(5, Math.min(10, Math.floor(options.targetSize || 10)));
     const maxPerSource = Math.max(2, Math.min(16, Math.floor(options.maxPerSource || 6)));
-    const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 24)));
+    const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 36)));
     const sourceTiers = options.sourceTiers;
     const maxFastPerSource = Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
     const maxSlowPerSource = Math.min(maxPerSource, 2);
@@ -2129,7 +2138,7 @@ export class LiteRepository {
           AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 96
+        LIMIT 160
       ), candidate_normal_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2159,7 +2168,7 @@ export class LiteRepository {
           AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 96
+        LIMIT 160
       ), candidate_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2634,7 +2643,7 @@ export class LiteRepository {
       const sourceSpread = new Map<string, number>();
       for (const c of catCandidates) {
         if (picked.length >= categoryPoolSize) break;
-        if ((sourceSpread.get(c.source) || 0) >= 4) continue;
+        if ((sourceSpread.get(c.source) || 0) >= 6) continue;
         seen.add(c.workKey);
         picked.push(c.workKey);
         sourceSpread.set(c.source, (sourceSpread.get(c.source) || 0) + 1);

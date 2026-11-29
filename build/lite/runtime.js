@@ -3828,6 +3828,7 @@ export class ImporterLiteRuntime {
                     task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: primaryA,
                         preferFocus: true,
+                        strictFocus: true,
                         excludedSources: activeExcluded,
                         chaptersOnly: true,
                     });
@@ -3835,6 +3836,7 @@ export class ImporterLiteRuntime {
                         task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                             focusWorkKeys: secondaryA,
                             preferFocus: true,
+                            strictFocus: true,
                             excludedSources: activeExcluded,
                             chaptersOnly: true,
                         });
@@ -3847,14 +3849,21 @@ export class ImporterLiteRuntime {
                             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                                 focusWorkKeys: allP1AKeys,
                                 preferFocus: true,
+                                strictFocus: true,
                                 excludedSources: activeExcluded,
                                 chaptersOnly: true,
                             });
                         }
                     }
+                    if (!task) {
+                        // Strict Requisito 35 barrier: never spill into P1-B or unfocused works while P1-A has ready inventory;
+                        // force an immediate P1 focus refresh and let the worker take a short backoff instead.
+                        this.lastP1FocusRefreshAt = 0;
+                        void this.refreshP1FocusGroupNow(true);
+                    }
                 }
-                // Phase 2: P1-B (empty works) ONLY when no executable P1-A work could be claimed.
-                if (!task && hasP1BPools) {
+                // Phase 2: P1-B (empty works) ONLY when no P1-A pool exists.
+                if (!task && !hasP1APools && hasP1BPools) {
                     const prefB = balancer.choosePreferredCategory({
                         normal: p1BNormalKeys.length > 0,
                         adult: p1BAdultKeys.length > 0,
@@ -3866,6 +3875,7 @@ export class ImporterLiteRuntime {
                     task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: primaryB,
                         preferFocus: true,
+                        strictFocus: true,
                         excludedSources: activeExcluded,
                         chaptersOnly: true,
                     });
@@ -3873,13 +3883,14 @@ export class ImporterLiteRuntime {
                         task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                             focusWorkKeys: secondaryB,
                             preferFocus: true,
+                            strictFocus: true,
                             excludedSources: activeExcluded,
                             chaptersOnly: true,
                         });
                     }
                 }
-                // Last-resort unfocused sweep only if neither P1-A nor P1-B focus pools yielded a claim.
-                if (!task && effectiveFocusKeys.length > 0) {
+                // Last-resort unfocused sweep only when neither P1-A nor P1-B focus pools exist.
+                if (!task && !hasP1APools && !hasP1BPools && effectiveFocusKeys.length > 0) {
                     task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: effectiveFocusKeys,
                         preferFocus: false,
@@ -3887,7 +3898,7 @@ export class ImporterLiteRuntime {
                         chaptersOnly: true,
                     });
                 }
-                if (!task && activeExcluded.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
+                if (!task && !hasP1APools && !hasP1BPools && activeExcluded.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
                     const hardExcluded = this.executor.getHardSaturatedSources();
                     if (hardExcluded.length < activeExcluded.length) {
                         activeExcluded = hardExcluded;
@@ -3971,7 +3982,7 @@ export class ImporterLiteRuntime {
                 if (await this.refreshSourceFairness(true))
                     this.fairDemandImportPriority = task.priority;
             }
-            this.lastClaimFilteredByExclusions = !task && activeExcluded.length > 0;
+            this.lastClaimFilteredByExclusions = !task && (activeExcluded.length > 0 || hasP1APools);
             this.idleClaimUntil = task || this.lastClaimFilteredByExclusions ? 0 : Date.now() + 150;
             return task;
         };

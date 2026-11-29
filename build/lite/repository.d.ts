@@ -87,6 +87,7 @@ export interface LiteClaimOptions {
     preferFocus?: boolean;
     excludedSources?: string[] | null;
     chaptersOnly?: boolean;
+    strictFocus?: boolean;
 }
 export interface P1FocusWorkEntry {
     workKey: string;

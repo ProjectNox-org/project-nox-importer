@@ -95,7 +95,7 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     expect(repo.getP1TieredCategoryFocusWorkKeys('P1_A', 'NORMAL')[0]).toBe('work:frag-normal');
     expect(repo.getP1TieredCategoryFocusWorkKeys('P1_A', 'ADULT_18')[0]).toBe('work:frag-adult');
     const p1BNormal = repo.getP1TieredCategoryFocusWorkKeys('P1_B', 'NORMAL');
-    expect(p1BNormal).toHaveLength(24);
+    expect(p1BNormal).toHaveLength(36);
     expect(p1BNormal.every((k) => k.startsWith('work:empty-n-'))).toBe(true);
     expect(snap.p1AGapPoolSizeNormal).toBe(2);
     expect(snap.p1AGapPoolSizeAdult).toBe(1);
@@ -138,12 +138,13 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     const firstTask = await rt.claimNext('worker-1', false);
     expect(firstTask?.id).toBe('t-gap-3');
     expect(claimedCalls).toHaveLength(1);
+    expect(claimedCalls[0].strictFocus).toBe(true);
     expect(claimedCalls[0].focusWorkKeys).not.toContain('work:empty-n-0');
     expect(repo.getP1FocusGroupSnapshot().p1AClaims).toBe(1);
     expect(repo.getP1FocusGroupSnapshot().p1BClaims).toBe(0);
   });
 
-  it('scens 6-14: ordered chapter key normalization, non-blocking blocked gap, special & decimal ordering, and P2 only when P1-A is exhausted', async () => {
+  it('scens 6-14: ordered chapter key normalization, non-blocking blocked gap, strict P1-A barrier blocking P1-B, and P1-B only when P1-A pool is empty', async () => {
     // Canonical ordering invariants: 0 < 2 < 2.5 < 2.10 < 3 < 8.5 (special) < 9 < 11 < 21
     const seq = ['21', '11', '2', '9', '3', '2.10', '2.5', '0'].map((n) => ({
       n,
@@ -203,18 +204,20 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     const insertedPayload = JSON.parse(capturedParams[0][9]);
     expect(insertedPayload.orderKey).toBe(chapterOrderKey({ displayNumber: '7' }));
 
-    // P1-B admission ONLY occurs once P1-A pools return null / are empty (non-blocking deadlock protection)
+    // Strict Requisito 35 guard: while P1-A pool is non-empty, P1-B and unfocused sweeps MUST NEVER run even if P1-A returns null.
     const rt: any = Object.create(ImporterLiteRuntime.prototype);
     rt.isRuntimeLeader = true;
     rt.manualProtectiveStop = { active: false };
     rt.idleClaimUntil = 0;
+    rt.lastP1FocusRefreshAt = Date.now();
     rt.p1ClaimCounter = 0;
     rt.lastClaimFilteredByExclusions = false;
     rt.refreshP1FocusGroupNow = vi.fn().mockResolvedValue(undefined);
     rt.refreshSourceFairness = vi.fn().mockResolvedValue(false);
     rt.claimGate = { runExclusive: async (fn: any) => fn() };
     rt.config = { QUEUE_LEASE_DURATION_SECONDS: 300 };
-    rt.executor = { getSaturatedFairSources: () => [], getHardSaturatedSources: () => [] };
+    rt.executor = { getSaturatedFairSources: () => ['saturated-src'], getHardSaturatedSources: () => [] };
+    let p1ANow: string[] = ['work:blocked-gap-1'];
     rt.queue = {
       claim: vi.fn().mockImplementation(async (_w: string, _l: number, opts: any) => {
         if (opts.focusWorkKeys?.includes('work:empty-1')) {
@@ -227,22 +230,33 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
             payload: { displayNumber: '1', source: 'mangaflix' },
           };
         }
-        return null; // Simulate P1-A blocked/cooling right now -> falls cleanly through to P1-B without idle deadlock
+        return null;
       }),
-      getP1FocusWorkKeys: () => ['work:blocked-gap-1', 'work:empty-1'],
+      getP1FocusWorkKeys: () => [...p1ANow, 'work:empty-1'],
       getP1TieredCategoryFocusWorkKeys: (tier: string, cat: string) => {
-        if (tier === 'P1_A' && cat === 'NORMAL') return ['work:blocked-gap-1'];
+        if (tier === 'P1_A' && cat === 'NORMAL') return p1ANow;
         if (tier === 'P1_B' && cat === 'NORMAL') return ['work:empty-1'];
         return [];
       },
       recordP1TierClaim: vi.fn(),
     };
 
-    const fallbackTask = await rt.claimNext('worker-2', false);
-    expect(fallbackTask?.id).toBe('t-empty-1');
+    const blockedTask = await rt.claimNext('worker-2', false);
+    expect(blockedTask).toBeNull();
+    expect(rt.lastClaimFilteredByExclusions).toBe(true);
+    expect(rt.refreshP1FocusGroupNow).toHaveBeenCalledWith(true);
+    // Called twice in Phase 1 (primaryA then hard-excluded allP1AKeys), NEVER Phase 2 (P1-B)!
     expect(rt.queue.claim).toHaveBeenCalledTimes(2);
-    expect(rt.queue.claim.mock.calls[0][2].focusWorkKeys).toEqual(['work:blocked-gap-1']);
-    expect(rt.queue.claim.mock.calls[1][2].focusWorkKeys).toEqual(['work:empty-1']);
+    expect(rt.queue.claim.mock.calls[0][2]).toMatchObject({ focusWorkKeys: ['work:blocked-gap-1'], strictFocus: true });
+    expect(rt.queue.claim.mock.calls[1][2]).toMatchObject({ focusWorkKeys: ['work:blocked-gap-1'], strictFocus: true });
+
+    // Once P1-A pool becomes empty, P1-B IS admitted with strictFocus: true
+    p1ANow = [];
+    rt.queue.claim.mockClear();
+    const p1bTask = await rt.claimNext('worker-2', false);
+    expect(p1bTask?.id).toBe('t-empty-1');
+    expect(rt.queue.claim).toHaveBeenCalledTimes(1);
+    expect(rt.queue.claim.mock.calls[0][2]).toMatchObject({ focusWorkKeys: ['work:empty-1'], strictFocus: true });
   });
 
   it('runP0CycleTurn traverses multi-page cursors and only claims isFullCatalog=true when sweep finishes from cursor=null', async () => {
