@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { type LitePriority, type LiteTask, type LiteTaskState, type LiteTaskType } from './types.js';
 import { DiversitySelectionHistory } from './dynamic-diversity-history.js';
+import { type PublicationCategory } from './category-balancer.js';
 type Db = Pick<Pool, 'query' | 'connect'>;
 /**
  * Older catalog passes could put two legacy mappings for one canonical chapter
@@ -115,6 +116,8 @@ export interface P1FocusGroupSnapshot {
     completedWorksSinceBoot: number;
     recentCompletedWorkIds: string[];
     refreshedAt: string | null;
+    normalFocusPoolSize?: number;
+    adultFocusPoolSize?: number;
 }
 /** Direct YSQL persistence. Network, adapters and Telegram are never invoked here. */
 export declare class LiteRepository {
@@ -128,6 +131,9 @@ export declare class LiteRepository {
     private manifestP1ReserveCache;
     private readonly coolingSources;
     private p1FocusWorkKeys;
+    private p1NormalFocusWorkKeys;
+    private p1AdultFocusWorkKeys;
+    private p1WorkCategoryByKey;
     private p1FocusMeta;
     private p1FocusTargetSize;
     private p1FocusRefreshedAt;
@@ -307,11 +313,19 @@ export declare class LiteRepository {
     refreshP1FocusGroup(options?: {
         targetSize?: number;
         maxPerSource?: number;
+        categoryPoolSize?: number;
         sourceTiers?: ReadonlyMap<string, 'FAST' | 'NORMAL' | 'SLOW'>;
     }): Promise<P1FocusGroupSnapshot>;
     getDiversityHistory(): DiversitySelectionHistory;
     getDiversityHistorySnapshot(): import("./dynamic-diversity-history.js").DiversityHistorySnapshot;
     getP1FocusWorkKeys(): string[];
+    getP1CategoryFocusWorkKeys(category: PublicationCategory): string[];
+    getP1CategoryAvailability(): {
+        normal: boolean;
+        adult: boolean;
+    };
+    getWorkCategoryHint(workKey: string): PublicationCategory | null;
+    resolveTaskCategory(task: Pick<LiteTask, 'workId' | 'workKey' | 'payload'>): Promise<PublicationCategory>;
     getP1FocusGroupSnapshot(): P1FocusGroupSnapshot;
     /**
      * Determines whether executable or recoverable P1 historical backlog exists

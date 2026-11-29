@@ -428,7 +428,11 @@ export class LiteExecutor {
         this.slowBackgroundGate = new AsyncSemaphore(Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.25)), 'lite_slow_source_background_pool');
     }
     onTierChanged;
+    onChapterPublished;
     mediocrePreferred = String(process.env.MEDIOCRE_PREFERRED || '').trim().toLowerCase() === 'true';
+    setOnChapterPublished(callback) {
+        this.onChapterPublished = callback;
+    }
     setMediocrePreferred(enabled) {
         this.mediocrePreferred = Boolean(enabled);
     }
@@ -1588,6 +1592,9 @@ export class LiteExecutor {
                     : await this.queue.completeImportAndEnqueuePublish(task, workerId, completionPayload);
                 if (!completed)
                     throw new Error('LEASE_LOST_AFTER_MEDIA_STORAGE');
+                if (canInlinePublish) {
+                    this.onChapterPublished?.(task, 'INLINE_PUBLISHED');
+                }
                 const dbPublishMs = performance.now() - dbPublishStartedAt;
                 const totalDurationMs = performance.now() - taskStartedAt;
                 // This stays entirely in the existing bounded in-memory telemetry
@@ -1701,8 +1708,11 @@ export class LiteExecutor {
             return;
         }
         try {
-            await this.queue.publish({ task, workerId, chapterId, workId,
+            const published = await this.queue.publish({ task, workerId, chapterId, workId,
                 mediaIds, fresh: task.priority === 'P0' || task.priority === 'STAFF' });
+            if (published !== false) {
+                this.onChapterPublished?.(task, 'PUBLISHED');
+            }
         }
         catch (error) {
             const presentation = String(error?.message || '').includes('WORK_PRESENTATION_INCOMPLETE');

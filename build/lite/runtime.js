@@ -25,6 +25,7 @@ import { detectContainerRamMiB, LiteMemoryPressureGuard } from './memory-pressur
 import { SourcePerformanceTracker } from './source-performance.js';
 import { isMediocrePreferredEnv, resolveMediocrePreferred } from '../sources/mediocretoons/mediocretoons-diagnostic.js';
 import { classifyWorkContentRating } from '../core/content-rating.js';
+import { classifyPublicationCategory, DualCategoryThroughputBalancer, } from './category-balancer.js';
 import { ALIAS_ONLY_SOURCE_IDS, AliasOnlyEnrichmentService, AliasOnlyRepository, } from '../alias-sources/index.js';
 import { P0CycleCoordinator, SourceCatalogMatcher, SqlP0CyclePersistence, SettingsP0CyclePersistence, ResilientP0CyclePersistence, } from './p0-cycle-coordinator.js';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -475,6 +476,46 @@ export class ImporterLiteRuntime {
     p0CycleLedgerId = null;
     p0CycleFastPathMatches = 0;
     p0CycleFastPathWoken = 0;
+    categoryBalancer;
+    isDualCategoryBalancingEnabled() {
+        const raw = String(process.env.V3_DUAL_CATEGORY_BALANCING_ENABLED ?? 'true').trim().toLowerCase();
+        return raw !== 'false' && raw !== '0' && raw !== 'off';
+    }
+    getCategoryBalancer() {
+        if (!this.categoryBalancer) {
+            const rawTarget = Number(process.env.V3_CATEGORY_TARGET_PER_MIN ?? 10);
+            const targetPerCategoryPerMin = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : 10;
+            this.categoryBalancer = new DualCategoryThroughputBalancer({
+                targetPerCategoryPerMin,
+            });
+        }
+        return this.categoryBalancer;
+    }
+    getTaskCategoryFast(task) {
+        const queueHint = typeof this.queue?.getWorkCategoryHint === 'function'
+            ? this.queue.getWorkCategoryHint(task.workKey)
+            : null;
+        if (queueHint)
+            return queueHint;
+        const payload = (task.payload ?? {});
+        const rawRating = payload.contentRating ?? payload.content_rating;
+        const rawAge = payload.ageRating ?? payload.age_rating;
+        if (rawRating !== undefined || rawAge !== undefined) {
+            const parsedAge = Number(rawAge);
+            return classifyPublicationCategory({
+                contentRating: typeof rawRating === 'string' ? rawRating : null,
+                ageRating: Number.isFinite(parsedAge) ? parsedAge : null,
+            });
+        }
+        return null;
+    }
+    async recordPublishedTaskCategory(task) {
+        let category = this.getTaskCategoryFast(task);
+        if (!category && typeof this.queue?.resolveTaskCategory === 'function') {
+            category = await this.queue.resolveTaskCategory(task);
+        }
+        this.getCategoryBalancer().recordPublished(category ?? 'NORMAL');
+    }
     /**
      * A queued checkout from the importer's two-connection pool is a local,
      * transient condition, not proof that the Reader is unhealthy. Claims are
@@ -768,6 +809,9 @@ export class ImporterLiteRuntime {
             if (Date.now() - this.lastP1FocusRefreshAt >= 15_000) {
                 void this.refreshP1FocusGroupNow(true).catch(() => { });
             }
+        });
+        this.executor.setOnChapterPublished((publishedTask) => {
+            void this.recordPublishedTaskCategory(publishedTask).catch(() => { });
         });
         this.dedupe = new DeduplicationEngine(catalogClient);
         this.historicalMetadataDedupe = sourceMetadataPool === pool
@@ -3549,6 +3593,7 @@ export class ImporterLiteRuntime {
                 finally {
                     this.claimGate.release();
                 }
+                let activeCategory = null;
                 try {
                     if (!task) {
                         if (this.lastClaimFilteredByExclusions) {
@@ -3563,6 +3608,11 @@ export class ImporterLiteRuntime {
                         await sleep(6_000 + Math.floor(Math.random() * 4_000));
                         continue;
                     }
+                    if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
+                        activeCategory = this.getTaskCategoryFast(task);
+                        if (activeCategory)
+                            this.getCategoryBalancer().acquireActive(activeCategory);
+                    }
                     telemetryCollector.setSlotState(slotIndex, task.taskType === 'IMPORT_CHAPTER' ? 'ACTIVE_DOWNLOAD' : task.taskType === 'PUBLISH' ? 'ACTIVE_DB' : 'ACTIVE_SOURCE', task.taskType);
                     this.setWorkerLiveness(workerId, task.taskType === 'PUBLISH' ? 'PUBLISH' : task.taskType === 'IMPORT_CHAPTER' ? 'DOWNLOAD' : 'FETCH', task);
                     await this.handle(task, workerId, { inlinePublish: true });
@@ -3571,6 +3621,8 @@ export class ImporterLiteRuntime {
                     this.setWorkerLiveness(workerId, 'IDLE');
                 }
                 finally {
+                    if (activeCategory)
+                        this.getCategoryBalancer().releaseActive(activeCategory);
                     if (admissionAcquired)
                         this.chapterAdmissionGate.release();
                 }
@@ -3652,14 +3704,45 @@ export class ImporterLiteRuntime {
             const focusWorkKeys = typeof this.queue.getP1FocusWorkKeys === 'function'
                 ? this.queue.getP1FocusWorkKeys()
                 : [];
+            const normalFocusKeys = this.isDualCategoryBalancingEnabled()
+                && typeof this.queue.getP1CategoryFocusWorkKeys === 'function'
+                ? this.queue.getP1CategoryFocusWorkKeys('NORMAL')
+                : [];
+            const adultFocusKeys = this.isDualCategoryBalancingEnabled()
+                && typeof this.queue.getP1CategoryFocusWorkKeys === 'function'
+                ? this.queue.getP1CategoryFocusWorkKeys('ADULT_18')
+                : [];
+            const hasCategoryPools = normalFocusKeys.length > 0 || adultFocusKeys.length > 0;
+            const availability = hasCategoryPools
+                ? (typeof this.queue.getP1CategoryAvailability === 'function'
+                    ? this.queue.getP1CategoryAvailability()
+                    : { normal: normalFocusKeys.length > 0, adult: adultFocusKeys.length > 0 })
+                : null;
+            const preferredCategory = availability
+                ? this.getCategoryBalancer().choosePreferredCategory(availability)
+                : null;
+            const primaryFocusKeys = preferredCategory === 'ADULT_18'
+                ? (adultFocusKeys.length > 0 ? adultFocusKeys : normalFocusKeys)
+                : preferredCategory === 'NORMAL'
+                    ? (normalFocusKeys.length > 0 ? normalFocusKeys : adultFocusKeys)
+                    : focusWorkKeys;
+            const secondaryFocusKeys = preferredCategory === 'ADULT_18'
+                ? normalFocusKeys
+                : preferredCategory === 'NORMAL'
+                    ? adultFocusKeys
+                    : [];
+            const effectiveFocusKeys = focusWorkKeys.length > 0
+                ? focusWorkKeys
+                : [...new Set([...normalFocusKeys, ...adultFocusKeys])];
             const excludedSources = typeof this.executor.getSaturatedFairSources === 'function'
                 ? this.executor.getSaturatedFairSources()
                 : [];
             const preferFocus = (this.p1ClaimCounter++ % 10) !== 9;
             let activeExcluded = excludedSources;
-            let task = (focusWorkKeys.length > 0 || activeExcluded.length > 0)
+            const initialFocusKeys = preferFocus ? primaryFocusKeys : effectiveFocusKeys;
+            let task = (initialFocusKeys.length > 0 || activeExcluded.length > 0)
                 ? await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                    focusWorkKeys,
+                    focusWorkKeys: initialFocusKeys,
                     preferFocus,
                     excludedSources: activeExcluded,
                     chaptersOnly: true,
@@ -3667,9 +3750,20 @@ export class ImporterLiteRuntime {
                 : await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                     chaptersOnly: true,
                 });
-            if (!task && preferFocus && focusWorkKeys.length > 0) {
+            // Work-conserving category spillover: if the preferred category has no
+            // ready non-saturated P1 work right now, immediately try the
+            // complementary category's focus pool before scanning the broad queue.
+            if (!task && preferFocus && secondaryFocusKeys.length > 0) {
                 task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                    focusWorkKeys,
+                    focusWorkKeys: secondaryFocusKeys,
+                    preferFocus: true,
+                    excludedSources: activeExcluded,
+                    chaptersOnly: true,
+                });
+            }
+            if (!task && preferFocus && effectiveFocusKeys.length > 0) {
+                task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                    focusWorkKeys: effectiveFocusKeys,
                     preferFocus: false,
                     excludedSources: activeExcluded,
                     chaptersOnly: true,
@@ -3680,7 +3774,7 @@ export class ImporterLiteRuntime {
                 if (hardExcluded.length < activeExcluded.length) {
                     activeExcluded = hardExcluded;
                     task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                        focusWorkKeys,
+                        focusWorkKeys: effectiveFocusKeys,
                         preferFocus: false,
                         excludedSources: activeExcluded,
                         chaptersOnly: true,
@@ -4094,6 +4188,7 @@ export class ImporterLiteRuntime {
                 p1FocusGroup: typeof this.queue.getP1FocusGroupSnapshot === 'function'
                     ? this.queue.getP1FocusGroupSnapshot()
                     : null,
+                categoryThroughput: this.getCategoryBalancer().getSnapshot(),
                 p2NewWorkPolicy: this.p2SubordinationState,
                 sourceFairness: {
                     effectiveChapterAdmissionCap: this.executor.getEffectiveChapterAdmissionCap(),
@@ -4248,6 +4343,7 @@ export class ImporterLiteRuntime {
             p1FocusGroup: typeof this.queue.getP1FocusGroupSnapshot === 'function'
                 ? this.queue.getP1FocusGroupSnapshot()
                 : null,
+            categoryThroughput: this.getCategoryBalancer().getSnapshot(),
             p2NewWorkPolicy: this.p2SubordinationState,
             sourceFairness: {
                 readySources: fairSources,
