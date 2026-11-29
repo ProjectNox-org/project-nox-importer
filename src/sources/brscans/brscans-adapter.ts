@@ -79,12 +79,32 @@ export class BRScansAdapter implements SourceAdapter {
   private chapters(workId: string, work: BrWork): SourceChapterSummary[] {
     const sourceChapters: any[] = Array.isArray(work.chapters) ? work.chapters : [];
     return sourceChapters.map((chapter: any): SourceChapterSummary => {
-      const displayNumber = String(chapter.slug || chapter.number || chapter.title || chapter.id);
-      const parsed = Number.parseFloat(displayNumber.replace(',', '.'));
+      const explicitRaw = chapter.number !== undefined && chapter.number !== null
+        ? String(chapter.number).trim().replace(',', '.')
+        : '';
+      const explicitNumeric = /^\d+(?:\.\d+)?$/.test(explicitRaw) ? explicitRaw : null;
+      const numericFromTitleOrSlug = extractChapterNumber(String(chapter.title || chapter.slug || ''));
+      const hasExplicitZero = explicitNumeric !== null
+        ? Number.parseFloat(explicitNumeric) === 0
+        : /(?:capitulo|cap[ií]tulo|cap\.?|chapter|ch\.?)[-_\s]*0(?:\.0+)?(?:\D|$)|^0(?:\.0+)?$/i.test(
+            String(chapter.title || chapter.slug || ''),
+          );
+      const validExtracted = Number.isFinite(numericFromTitleOrSlug)
+        && (numericFromTitleOrSlug > 0 || (numericFromTitleOrSlug === 0 && hasExplicitZero))
+        ? Number(numericFromTitleOrSlug.toFixed(4))
+        : null;
+      const resolvedNumber = explicitNumeric !== null
+        ? Number(Number.parseFloat(explicitNumeric).toFixed(4))
+        : (validExtracted ?? 0);
+      const displayNumber = explicitNumeric !== null
+        ? explicitNumeric
+        : validExtracted !== null
+          ? String(validExtracted)
+          : String(chapter.title || chapter.slug || chapter.id || '0').trim();
       return {
         sourceChapterId: `${workId}:${chapter.id}`,
         displayNumber,
-        number: Number.isFinite(parsed) ? parsed : extractChapterNumber(String(chapter.title || displayNumber)),
+        number: resolvedNumber,
         title: chapter.title || undefined,
         createdAt: chapter.release_date || chapter.created_at || undefined,
         pageCount: chapter.quantity_pages ?? null,
