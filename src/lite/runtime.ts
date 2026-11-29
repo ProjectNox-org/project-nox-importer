@@ -544,6 +544,9 @@ export class ImporterLiteRuntime {
   private p0CycleCoordinatorPromise: Promise<P0CycleCoordinator> | null = null;
   private readonly p0CycleRunnerGate = new AsyncSemaphore(1, 'lite_p0_cycle_runner');
   private p0CycleSourceIndex = 0;
+  private p0CycleLedgerId: string | null = null;
+  private p0CycleFastPathMatches = 0;
+  private p0CycleFastPathWoken = 0;
 
   /**
    * A queued checkout from the importer's two-connection pool is a local,
@@ -1598,6 +1601,13 @@ export class ImporterLiteRuntime {
         return false;
       }
 
+      const activeCycleId = coordinator.getCycleMetrics().cycleId;
+      if (this.p0CycleLedgerId !== activeCycleId) {
+        this.p0CycleLedgerId = activeCycleId;
+        this.p0CycleFastPathMatches = 0;
+        this.p0CycleFastPathWoken = 0;
+      }
+
       // Prioritize uninspected sources in the current active cycle to complete cycles efficiently
       const processedSources = new Set(Object.keys(coordinator.getSourceProgress()));
       const pendingSources = enabledSources.filter((s) => !processedSources.has(s));
@@ -1610,8 +1620,18 @@ export class ImporterLiteRuntime {
         const metrics = coordinator.getCycleMetrics();
         if (metrics.sourcesProcessed >= enabledSources.length) {
           await coordinator.completeCycle({ expectedSources: enabledSources });
-          this.logger.info('P0 universal cycle completed', coordinator.getCycleMetrics());
+          const completedMetrics = coordinator.getCycleMetrics();
+          this.logger.info('P0 universal cycle completed', completedMetrics);
+          // Persist the completed 43/43 ledger snapshot BEFORE advancing resets metrics & completedSources.
+          await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
+            source,
+            fastPathMatches: this.p0CycleFastPathMatches,
+            fastPathWoken: this.p0CycleFastPathWoken,
+          });
           await coordinator.advanceToNextCycle();
+          this.p0CycleLedgerId = coordinator.getCycleMetrics().cycleId;
+          this.p0CycleFastPathMatches = 0;
+          this.p0CycleFastPathWoken = 0;
         }
       };
 
@@ -1699,11 +1719,14 @@ export class ImporterLiteRuntime {
         }
       }
 
+      this.p0CycleFastPathMatches += fastPathPairs.size;
+      this.p0CycleFastPathWoken += fastPathWoken;
+
       await checkCycleAdvancement();
       await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
         source,
-        fastPathMatches: fastPathPairs.size,
-        fastPathWoken,
+        fastPathMatches: this.p0CycleFastPathMatches,
+        fastPathWoken: this.p0CycleFastPathWoken,
       });
       return true;
     } catch (err: any) {

@@ -470,6 +470,9 @@ export class ImporterLiteRuntime {
     p0CycleCoordinatorPromise = null;
     p0CycleRunnerGate = new AsyncSemaphore(1, 'lite_p0_cycle_runner');
     p0CycleSourceIndex = 0;
+    p0CycleLedgerId = null;
+    p0CycleFastPathMatches = 0;
+    p0CycleFastPathWoken = 0;
     /**
      * A queued checkout from the importer's two-connection pool is a local,
      * transient condition, not proof that the Reader is unhealthy. Claims are
@@ -1521,6 +1524,12 @@ export class ImporterLiteRuntime {
                 this.logger.warn('P0 universal cycle skipped: no enabled or registered sources available');
                 return false;
             }
+            const activeCycleId = coordinator.getCycleMetrics().cycleId;
+            if (this.p0CycleLedgerId !== activeCycleId) {
+                this.p0CycleLedgerId = activeCycleId;
+                this.p0CycleFastPathMatches = 0;
+                this.p0CycleFastPathWoken = 0;
+            }
             // Prioritize uninspected sources in the current active cycle to complete cycles efficiently
             const processedSources = new Set(Object.keys(coordinator.getSourceProgress()));
             const pendingSources = enabledSources.filter((s) => !processedSources.has(s));
@@ -1532,8 +1541,18 @@ export class ImporterLiteRuntime {
                 const metrics = coordinator.getCycleMetrics();
                 if (metrics.sourcesProcessed >= enabledSources.length) {
                     await coordinator.completeCycle({ expectedSources: enabledSources });
-                    this.logger.info('P0 universal cycle completed', coordinator.getCycleMetrics());
+                    const completedMetrics = coordinator.getCycleMetrics();
+                    this.logger.info('P0 universal cycle completed', completedMetrics);
+                    // Persist the completed 43/43 ledger snapshot BEFORE advancing resets metrics & completedSources.
+                    await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
+                        source,
+                        fastPathMatches: this.p0CycleFastPathMatches,
+                        fastPathWoken: this.p0CycleFastPathWoken,
+                    });
                     await coordinator.advanceToNextCycle();
+                    this.p0CycleLedgerId = coordinator.getCycleMetrics().cycleId;
+                    this.p0CycleFastPathMatches = 0;
+                    this.p0CycleFastPathWoken = 0;
                 }
             };
             const policy = await this.queue.sourcePolicy(source);
@@ -1611,11 +1630,13 @@ export class ImporterLiteRuntime {
                     this.logger.warn('Fast path monitor wake failed non-fatally', { source, error: wakeErr?.message });
                 }
             }
+            this.p0CycleFastPathMatches += fastPathPairs.size;
+            this.p0CycleFastPathWoken += fastPathWoken;
             await checkCycleAdvancement();
             await this.persistP0PairCoverageCheckpoint(coordinator, enabledSources, {
                 source,
-                fastPathMatches: fastPathPairs.size,
-                fastPathWoken,
+                fastPathMatches: this.p0CycleFastPathMatches,
+                fastPathWoken: this.p0CycleFastPathWoken,
             });
             return true;
         }
