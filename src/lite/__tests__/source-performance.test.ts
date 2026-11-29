@@ -59,6 +59,17 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
     expect(tracker.getTier('unknown-scan')).toBe('FAST');
   });
 
+  it('keeps heavy high-duration chapter sources in SLOW even when per-page normalized duration looks medium', () => {
+    const tracker = new SourcePerformanceTracker({ useWarmStartPriors: true });
+    expect(tracker.getTier('mangaflix')).toBe('SLOW');
+    for (let i = 0; i < 12; i++) {
+      tracker.recordPageDownload('mangaflix', 2_500, 600_000);
+    }
+    tracker.recordChapterOutcome('mangaflix', { succeeded: true, durationMs: 185_000, pageCount: 120 });
+    tracker.recordChapterOutcome('mangaflix', { succeeded: true, durationMs: 210_000, pageCount: 130 });
+    expect(tracker.getTier('mangaflix')).toBe('SLOW');
+  });
+
   it('dynamically demotes a warm-start FAST source when upstream stalls or fails repeatedly', () => {
     const tracker = new SourcePerformanceTracker({ useWarmStartPriors: true });
     expect(tracker.getTier('nexus')).toBe('FAST');
@@ -294,5 +305,26 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
     expect(snap.focusWorkCount).toBe(10);
     expect(snap.focusContentRatings?.GENERAL || 0).toBeLessThanOrEqual(5);
     expect(snap.focusContentRatings?.ADULT_18 || 0).toBe(5);
+  });
+
+  it('reports hard-saturated sources with extra in-flight claim counts before executor acquire runs', () => {
+    const tracker = new SourcePerformanceTracker({ useWarmStartPriors: true });
+    const executor = new LiteExecutor(
+      {} as Pool,
+      {} as LiteRepository,
+      {} as SourceRegistry,
+      {} as StorageProvider,
+      '00000000-0000-4000-8000-000000000009',
+      new AsyncSemaphore(24, 'test-downloads'),
+      8,
+      new AsyncSemaphore(80, 'test-buffers'),
+      new HostRateLimiter(5),
+      12,
+    );
+    executor.setPerformanceTracker(tracker);
+    const inFlight = new Map<string, number>([['mundohentai', 4], ['mangaflix', 2]]);
+    const saturated = executor.getSaturatedFairSources(inFlight);
+    expect(saturated).toContain('mundohentai');
+    expect(saturated).toContain('mangaflix');
   });
 });

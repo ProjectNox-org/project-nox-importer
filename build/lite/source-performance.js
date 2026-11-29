@@ -137,17 +137,19 @@ export class SourcePerformanceTracker {
             ? state.ewmaChapterMs * (24 / state.ewmaPagesPerChapter)
             : state.ewmaChapterMs;
         const provenProductiveChapters = state.sampleChapters >= 2 &&
+            state.ewmaChapterMs < 110_000 &&
             normalizedChapterMs <= 75_000 &&
             state.ewmaSuccessRate >= 0.90 &&
             state.ewmaPageMs < 7_500;
         const fastCompletedPace = state.sampleChapters >= 1 &&
+            state.ewmaChapterMs < 110_000 &&
             normalizedChapterMs <= 55_000 &&
             state.ewmaSuccessRate >= 0.85;
         // 1. Check SLOW conditions (with recovery hysteresis if currently SLOW).
         if (state.tier === 'SLOW') {
             const stillSlow = !provenProductiveChapters && !fastCompletedPace && (state.ewmaPageMs >= 6_000 ||
                 (state.pageLatencySamples.length >= 8 && p95Ms >= 13_500 && state.ewmaPageMs >= 3_800) ||
-                (state.sampleChapters >= 2 && normalizedChapterMs >= 95_000) ||
+                (state.sampleChapters >= 2 && (normalizedChapterMs >= 95_000 || state.ewmaChapterMs >= 110_000)) ||
                 state.ewmaSuccessRate < 0.84);
             if (stillSlow)
                 return 'SLOW';
@@ -155,7 +157,7 @@ export class SourcePerformanceTracker {
         else {
             const enterSlow = !provenProductiveChapters && !fastCompletedPace && (state.ewmaPageMs >= 7_000 ||
                 (state.pageLatencySamples.length >= 8 && p95Ms >= 15_000 && state.ewmaPageMs >= 4_500) ||
-                (state.sampleChapters >= 2 && normalizedChapterMs >= 135_000) ||
+                (state.sampleChapters >= 2 && (normalizedChapterMs >= 135_000 || state.ewmaChapterMs >= 135_000)) ||
                 ((state.sampleChapters + state.sampleFailures) >= 3 && state.ewmaSuccessRate < 0.72));
             if (enterSlow)
                 return 'SLOW';

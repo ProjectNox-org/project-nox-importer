@@ -621,11 +621,21 @@ export class LiteExecutor {
             return baseCap;
         return Math.min(fairCap, baseCap + Math.min(3, idleWorkers - 1));
     }
-    getHardSaturatedSources() {
+    getHardSaturatedSources(extraActiveBySource) {
         const saturated = [];
-        for (const [source, slot] of this.sourceSlots) {
-            const hardCap = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2;
-            if (slot.active >= hardCap)
+        const candidateSources = new Set(this.sourceSlots.keys());
+        if (extraActiveBySource) {
+            for (const s of extraActiveBySource.keys())
+                candidateSources.add(s);
+        }
+        for (const source of candidateSources) {
+            const slotActive = this.sourceSlots.get(source)?.active ?? 0;
+            const active = Math.max(slotActive, extraActiveBySource?.get(source) ?? 0);
+            const isSlow = this.performanceTracker?.getTier(source) === 'SLOW';
+            const hardCap = isSlow
+                ? Math.min(2, SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2)
+                : (SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2);
+            if (active >= hardCap)
                 saturated.push(source);
         }
         return saturated;
@@ -758,20 +768,22 @@ export class LiteExecutor {
         return this.fairDemandSources.size > 1 &&
             [...this.fairDemandSources].some((candidate) => candidate !== source);
     }
-    getSaturatedFairSources() {
-        if (this.fairDemandSources.size <= 1)
-            return [];
-        const saturatedSet = new Set();
+    getSaturatedFairSources(extraActiveBySource) {
+        if (this.fairDemandSources.size <= 1) {
+            return this.getHardSaturatedSources(extraActiveBySource);
+        }
+        const saturatedSet = new Set(this.getHardSaturatedSources(extraActiveBySource));
         const candidateSources = new Set([
             ...this.fairDemandSources,
             ...this.sourceSlots.keys(),
+            ...(extraActiveBySource ? extraActiveBySource.keys() : []),
         ]);
         for (const source of candidateSources) {
             const slot = this.sourceSlots.get(source);
             const capacity = this.sourceCapacity(source);
             if (slot)
                 slot.setCapacity(capacity);
-            const active = slot ? slot.active : 0;
+            const active = Math.max(slot ? slot.active : 0, extraActiveBySource?.get(source) ?? 0);
             if (active >= capacity)
                 saturatedSet.add(source);
         }
@@ -1736,7 +1748,8 @@ export class LiteExecutor {
             }
         }
         const message = String(lastError?.message || 'IMPORT_FAILED');
-        const permanent = /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|INVALID_PAGE_MANIFEST/.test(message);
+        const permanent = /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER/.test(message)
+            || (/INVALID_PAGE_MANIFEST/.test(message) && task.attempts >= 3);
         const retryAfter = Number(lastError?.retryAfter || lastError?.parameters?.retry_after || 0);
         await this.queue.finish(task, workerId, {
             state: permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT', reason: message.slice(0, 500),

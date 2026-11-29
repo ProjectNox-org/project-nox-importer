@@ -50,6 +50,7 @@ export declare class ImporterLiteRuntime {
     private readonly configuredPageBufferCapacity;
     private readonly memoryPressureEnabled;
     private readonly claimGate;
+    private readonly inFlightClaimsBySource;
     private monitorEmptyBackoffMs;
     private monitorTurnScheduled;
     private readonly chapterAdmissionGate;
