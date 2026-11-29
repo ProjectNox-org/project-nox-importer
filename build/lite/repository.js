@@ -2729,6 +2729,11 @@ export class LiteRepository {
     async persistPinnedCohortAndCrossSourceChecks(workIds) {
         const metaDb = this.sourceMetadataDb || this.db;
         const uniqueIds = [...new Set(workIds.filter(Boolean))];
+        // Keep pinned cohort strictly bounded to the active selected set (5..10 works).
+        await metaDb.query(`UPDATE public.importer_work_lifecycle
+       SET p1_cohort_pinned_at = NULL, updated_at = now()
+       WHERE p1_cohort_pinned_at IS NOT NULL
+         AND NOT (work_id = ANY($1::uuid[]))`, [uniqueIds]);
         if (uniqueIds.length > 0) {
             await metaDb.query(`INSERT INTO public.importer_work_lifecycle (
            work_id, stage, p2_completed, p2_completed_at, p1_cohort_pinned_at, updated_at
@@ -2755,7 +2760,37 @@ export class LiteRepository {
                 '{"metadataCrossSourceDiscovery":true,"metadataEnrichmentVersion":7,"cohortP1Verification":true}'::jsonb,
                 '{}'::jsonb, false
          FROM unnest($1::uuid[]) AS uid
-         ON CONFLICT (idempotency_key) DO NOTHING`, [uniqueIds, METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX]);
+         ON CONFLICT (idempotency_key) DO UPDATE SET
+           payload = importer_lite_tasks.payload || '{"cohortP1Verification":true}'::jsonb,
+           next_run_at = CASE
+             WHEN importer_lite_tasks.state IN ('READY', 'RETRY_WAIT') THEN LEAST(importer_lite_tasks.next_run_at, now())
+             ELSE importer_lite_tasks.next_run_at
+           END,
+           updated_at = now()`, [uniqueIds, METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX]);
+        }
+        // Reconcile any un-pinned P1_ACTIVE works that now have zero pending chapter tasks so
+        // completed v7 cross-source verifications graduate promptly to P1_COMPLETED / P0_ACTIVE or P1_BLOCKED.
+        const pendingGraduation = await metaDb.query(`
+      SELECT l.work_id::text AS work_id
+      FROM public.importer_work_lifecycle l
+      WHERE l.stage = 'P1_ACTIVE'
+        AND l.p1_completed = false
+        AND l.p1_blocked = false
+        AND l.p1_cohort_pinned_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM importer_lite_tasks t
+          WHERE t.work_key = ('work:' || l.work_id::text)
+            AND t.monitoring = false
+            AND t.state IN ('RUNNING', 'READY', 'RETRY_WAIT')
+            AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+        )
+      ORDER BY l.updated_at ASC
+      LIMIT 8
+    `);
+        for (const row of pendingGraduation.rows || []) {
+            if (row.work_id) {
+                await this.reconcileP1CohortWorkLifecycle(String(row.work_id)).catch(() => { });
+            }
         }
         const statsRes = await metaDb.query(`
       SELECT
@@ -3142,6 +3177,36 @@ export class LiteRepository {
         const dbToUse = (process.env.METADATA_TURBO_MODE === 'true' && this.sourceMetadataDb && this.sourceMetadataDb !== this.db && (this.sourceMetadataDb.waitingCount || 0) > 0 && (this.db.idleCount || 0) > 0)
             ? this.db
             : this.sourceMetadataDb;
+        const cohortPriorityResult = await dbToUse.query(`
+      WITH picked AS (
+        SELECT /*+ IndexScan(t importer_lite_tasks_v7_claim_idx) */ t.id
+        FROM importer_lite_tasks t
+        WHERE t.task_type='CATALOG'
+          AND t.state = ANY (ARRAY['READY', 'RUNNING', 'RETRY_WAIT'])
+          AND t.idempotency_key >= $1 AND t.idempotency_key < $2
+          AND t.payload ? 'cohortP1Verification'
+          AND (
+            (t.state IN ('READY','RETRY_WAIT') AND t.next_run_at<=now())
+            OR (t.state='RUNNING' AND t.lease_until<now())
+          )
+        ORDER BY t.next_run_at ASC, t.id ASC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE importer_lite_tasks target
+      SET state='RUNNING',lease_owner=$3,lease_until=now()+$4::interval,
+          attempts=target.attempts+1,updated_at=now()
+      FROM picked
+      WHERE target.id=picked.id
+      RETURNING target.*`, [
+            METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX,
+            `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}~`,
+            workerId,
+            `${Math.max(30, leaseSeconds)} seconds`
+        ]);
+        if (cohortPriorityResult.rows[0]) {
+            return asTask(cohortPriorityResult.rows[0]);
+        }
         const result = await dbToUse.query(`
       WITH picked AS (
         SELECT /*+ IndexScan(t importer_lite_tasks_v7_claim_idx) */ t.id
