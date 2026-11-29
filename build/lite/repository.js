@@ -163,6 +163,7 @@ export class LiteRepository {
     p1FocusMeta = new Map();
     p1FocusTargetSize = 10;
     p1FocusRefreshedAt = null;
+    lastLifecycleGraduationSweepAt = 0;
     p1CompletedWorksCount = 0;
     p1CompletedWorkIds = [];
     p1LifecycleSummary = {
@@ -1954,6 +1955,21 @@ export class LiteRepository {
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
+          AND EXISTS (
+            SELECT 1 FROM importer_lite_tasks rt
+            JOIN importer_lite_chapter_sources rcs
+              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
+             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+            JOIN importer_sources rsrc ON rsrc.id = rcs.source
+            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
+            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
+              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
+              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
+              AND ${sourceExecutionEligibilitySql('rsrc')}
+              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
+          )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 160
@@ -1972,6 +1988,21 @@ export class LiteRepository {
           AND NOT EXISTS (
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
+          AND EXISTS (
+            SELECT 1 FROM importer_lite_tasks rt
+            JOIN importer_lite_chapter_sources rcs
+              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
+             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+            JOIN importer_sources rsrc ON rsrc.id = rcs.source
+            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
+            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
+              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
+              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
+              AND ${sourceExecutionEligibilitySql('rsrc')}
+              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
@@ -1992,6 +2023,21 @@ export class LiteRepository {
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
+          AND EXISTS (
+            SELECT 1 FROM importer_lite_tasks rt
+            JOIN importer_lite_chapter_sources rcs
+              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
+             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+            JOIN importer_sources rsrc ON rsrc.id = rcs.source
+            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
+            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
+              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
+              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
+              AND ${sourceExecutionEligibilitySql('rsrc')}
+              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
+          )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 160
@@ -2010,6 +2056,21 @@ export class LiteRepository {
           AND NOT EXISTS (
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
+          AND EXISTS (
+            SELECT 1 FROM importer_lite_tasks rt
+            JOIN importer_lite_chapter_sources rcs
+              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
+             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+            JOIN importer_sources rsrc ON rsrc.id = rcs.source
+            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
+            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
+              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
+              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
+              AND ${sourceExecutionEligibilitySql('rsrc')}
+              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
@@ -2261,14 +2322,20 @@ export class LiteRepository {
                 totalSlowCount++;
         };
         // 1. Strict Slot Stability: retain DB-pinned and in-memory active Focus works FIRST
-        //    until they complete 43-source verification (P1_COMPLETED) or hit P1_BLOCKED.
+        //    within their category cap whenever the opposite category has candidates waiting,
+        //    preventing one category (e.g. 10 GENERAL works) from locking the other out at 0/10.
         const retentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
+        const oppositeHasCandidates = (cat) => [...candidateByKey.values()].some((c) => c.category !== cat && !selectedSet.has(c.workKey));
         for (const prevKey of retentionOrder) {
             if (nextFocus.length >= desiredSize)
                 break;
             const cand = candidateByKey.get(prevKey);
             if (!cand)
                 continue;
+            const currentCatCount = categoryCounts.get(cand.category) || 0;
+            if (currentCatCount >= capForCategory(cand.category) && oppositeHasCandidates(cand.category)) {
+                continue;
+            }
             const prevMeta = this.p1FocusMeta.get(prevKey);
             const enteredAt = prevMeta?.enteredAt || now;
             selectedSet.add(prevKey);
@@ -2288,7 +2355,11 @@ export class LiteRepository {
         // 2. Fill open Focus slots (target 5..10, balanced NORMAL/ADULT_18 for 10+10),
         //    strictly preferring P1_A gaps ahead of P1_B empty works and healthy FAST/NORMAL sources.
         const remainingCandidates = [...candidateByKey.values()].filter((c) => !selectedSet.has(c.workKey));
-        const hasHealthyP1AAvailable = remainingCandidates.some((c) => c.tier === 'P1_A' && !c.isDegraded && (!sourceTiers || speedRankFor(c.source) < 2));
+        const isSlowCandidate = (c) => Boolean((sourceTiers && speedRankFor(c.source) === 2) || c.isDegraded);
+        const healthyP1AByCategory = {
+            NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
+            ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
+        };
         while (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
             const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
             const normalDeficit = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
@@ -2300,15 +2371,19 @@ export class LiteRepository {
             let bestScore = -Infinity;
             for (let i = 0; i < remainingCandidates.length; i++) {
                 const cand = remainingCandidates[i];
-                if (hasAnyP1ALeft && cand.tier !== 'P1_A')
+                const catDeficitNeeded = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
+                // Let a deficit category satisfy its cap with P1_B/SLOW works rather than letting another category
+                // with excess P1_A works lock the cohort at 10-vs-0.
+                if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !(enforceCategoryBalance && catDeficitNeeded))
                     continue;
                 if (enforceCategoryBalance) {
                     const catCount = categoryCounts.get(cand.category) || 0;
                     if (catCount >= capForCategory(cand.category))
                         continue;
                 }
-                const isSlow = Boolean((sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded);
-                if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (hasHealthyP1AAvailable && cand.tier === 'P1_A')))
+                const isSlow = isSlowCandidate(cand);
+                const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
+                if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A')))
                     continue;
                 const srcCount = sourceCounts.get(cand.source) || 0;
                 if (srcCount >= maxForSource(cand.source))
@@ -2366,19 +2441,22 @@ export class LiteRepository {
         if (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
             while (nextFocus.length < desiredSize) {
                 const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
+                const normalDeficit = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
+                const adultDeficit = Math.max(0, adultCohortCap - (categoryCounts.get('ADULT_18') || 0));
                 let bestIdx = -1;
                 let bestEffectiveScore = -Infinity;
                 for (let i = 0; i < remainingCandidates.length; i++) {
                     const cand = remainingCandidates[i];
                     if (selectedSet.has(cand.workKey))
                         continue;
-                    if (hasAnyP1ALeft && cand.tier !== 'P1_A')
+                    const catNeedsFill = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
+                    if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !catNeedsFill)
                         continue;
-                    const isSlow = Boolean((sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded);
-                    if (isSlow)
+                    const isSlow = isSlowCandidate(cand);
+                    if (isSlow && (!catNeedsFill || healthyP1AByCategory[cand.category]))
                         continue;
                     const count = sourceCounts.get(cand.source) || 0;
-                    const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
+                    const catBonus = catNeedsFill ? 500 : 0;
                     const genreBonus = cand.genres.some((g) => (genreCounts.get(g) || 0) === 0) ? 8 : 0;
                     const crossCohortHint = this.p1DiversityHistory.computeCrossCohortAdjustment({
                         genres: cand.genres,
@@ -2420,10 +2498,11 @@ export class LiteRepository {
                         break;
                     if (selectedSet.has(chosen.workKey))
                         continue;
-                    if (hasAnyP1ALeft && chosen.tier !== 'P1_A')
+                    const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
+                    if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill)
                         continue;
                     const isSlow = Boolean(sourceTiers && speedRankFor(chosen.source) === 2);
-                    if (isSlow && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0)
+                    if (isSlow && !catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0)
                         continue;
                     selectedSet.add(chosen.workKey);
                     recordSelectedTaxonomy(chosen);
@@ -2467,7 +2546,12 @@ export class LiteRepository {
         // Persist pinned cohort + enqueue missing 43-source cross-source probes + summarize durable lifecycle
         try {
             const pinnedIds = nextFocus.map((item) => item.workId).filter(Boolean);
-            await this.persistPinnedCohortAndCrossSourceChecks(pinnedIds);
+            const shouldSweepGraduations = exitedFocusKeys.length > 0
+                || (now - this.lastLifecycleGraduationSweepAt >= 20_000);
+            if (shouldSweepGraduations) {
+                this.lastLifecycleGraduationSweepAt = now;
+            }
+            await this.persistPinnedCohortAndCrossSourceChecks(pinnedIds, shouldSweepGraduations);
         }
         catch {
             // Non-fatal on isolated mock DBs
@@ -2733,7 +2817,7 @@ export class LiteRepository {
            updated_at = now()
        WHERE work_id = $1::uuid`, [workId, `[${operator}] ${reason}`]);
     }
-    async persistPinnedCohortAndCrossSourceChecks(workIds) {
+    async persistPinnedCohortAndCrossSourceChecks(workIds, runGraduationSweep = true) {
         const metaDb = this.sourceMetadataDb || this.db;
         const uniqueIds = [...new Set(workIds.filter(Boolean))];
         // Keep pinned cohort strictly bounded to the active selected set (5..10 works).
@@ -2779,6 +2863,9 @@ export class LiteRepository {
         // completed v7 cross-source verifications graduate promptly to P1_COMPLETED / P0_ACTIVE or P1_BLOCKED.
         // Prioritize works whose cross-source task is already DONE (or not yet created) so READY/RETRY_WAIT
         // cross-source scans never starve completed works out of a small LIMIT window.
+        if (!runGraduationSweep) {
+            return;
+        }
         const pendingGraduation = await metaDb.query(`SELECT l.work_id::text AS work_id
        FROM public.importer_work_lifecycle l
        WHERE l.stage = 'P1_ACTIVE'

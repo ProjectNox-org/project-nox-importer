@@ -43,6 +43,7 @@ export declare class MadaraAdapter implements SourceAdapter {
         nextCursor: string | null;
     }>;
     private parseWorkDetails;
+    private extractOwnedUrls;
     private extractChaptersFromHtml;
     fetchWorkDetails(sourceWorkId: string): Promise<SourceWorkDetails>;
     /**

@@ -223,7 +223,7 @@ export class NexusAdapter implements SourceAdapter {
     if (this.transport === fetch && this.ensureCatalogLoaded()) {
       row = this.catalogById.get(String(sourceWorkId)) || this.catalogBySlug.get(String(sourceWorkId));
     }
-    if (!row) {
+    if (!row && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(sourceWorkId))) {
       const url = `${this.apiUrl}/works?id=eq.${sourceWorkId}&select=id,title,slug,cover_url,description,alternative_title,status,type,content_rating,release_year,author,artist,work_genres(genre:genres(name))`;
       const rows = await this.request<any[]>(url);
       row = rows?.[0];
@@ -318,6 +318,9 @@ export class NexusAdapter implements SourceAdapter {
   }
 
   async fetchChapters(sourceWorkId: string): Promise<SourceChapterSummary[]> {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(sourceWorkId))) {
+      return [];
+    }
     const url = `${this.apiUrl}/chapters?work_id=eq.${sourceWorkId}&select=id,number,title,created_at,page_count&order=number.asc&limit=1000`;
     const rows = await this.request<any[]>(url);
 

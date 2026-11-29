@@ -1309,6 +1309,7 @@ export class LiteExecutor {
       let rateLimitWaitMs = 0;
       let totalBytes = 0;
       let persistedDuringAttempt = false;
+      let manifestResetAttempted = false;
       this.onRouteSelected?.(task.id, route.source);
       const adapter = this.registry.get(route.source);
       if (!adapter) { lastError = new Error('SOURCE_ADAPTER_UNAVAILABLE'); continue; }
@@ -1350,7 +1351,22 @@ export class LiteExecutor {
         const pageManifestHash = calculateSha256(Buffer.from(JSON.stringify(urls)));
         const previousManifestHash = typeof task.checkpoint.pageManifestHash === 'string' ? task.checkpoint.pageManifestHash : null;
         if (effectiveHasPersistedUpload && previousManifestHash && previousManifestHash !== pageManifestHash) {
-          throw new Error('SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE');
+          // Rotating CDN tokens or chapter republishes can change manifest URLs between retries.
+          // Purge partial uploads first and restart cleanly from page 0 so mixed-edition bytes are impossible.
+          if (!manifestResetAttempted && typeof (this.queue as any).clearPartialUploadForFallback === 'function') {
+            manifestResetAttempted = true;
+            await (this.queue as any).clearPartialUploadForFallback(task.id, route.source, 'SOURCE_PAGE_MANIFEST_CHANGED_CLEAN_RESTART');
+            effectiveHasPersistedUpload = false;
+            uploadReceipts.clear();
+            if (task.checkpoint && typeof task.checkpoint === 'object') {
+              delete (task.checkpoint as any).selectedSource;
+              delete (task.checkpoint as any).sourceChapterId;
+              delete (task.checkpoint as any).pageManifestHash;
+              delete (task.checkpoint as any).plannedPageCount;
+            }
+          } else {
+            throw new Error('SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE');
+          }
         }
         // Persist the chosen source and manifest before storing page bytes.
         // From this point a partial chapter can only resume from the exact
