@@ -322,4 +322,102 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     expect(enrolledCalls.length).toBeGreaterThanOrEqual(2);
     expect(wokenCalls.length).toBeGreaterThanOrEqual(2);
   });
+
+  it('short-circuits canonical chapters already published in chapters without downloading pages or inflating onChapterPublished', async () => {
+    const { LiteExecutor } = await import('../src/lite/executor.js');
+    const publishedAt = new Date('2026-11-15T10:00:00Z');
+    const queriedSqls: string[] = [];
+    const mockDb = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        queriedSqls.push(sql);
+        if (sql.includes('FROM importer_lite_chapter_sources s')) {
+          return {
+            rows: [{
+              source: 'mangaflix',
+              source_work_id: 'sw-1',
+              source_chapter_id: 'sc-1',
+              canonical_chapter_key: 'pt-br|default|chapter|15|-',
+              work_id: '11111111-1111-4111-8111-111111111111',
+              language: 'pt-br',
+              edition: 'default',
+              source_rank: 1,
+              confirmed: true,
+              has_chapter: true,
+              created_at: new Date(),
+              health: 'HEALTHY',
+              cooldown_until: null,
+              enabled: true,
+              status: 'ACTIVE',
+              source_cooldown: null,
+              chapter_ingestion_enabled: true,
+              legacy_chapter_id: '22222222-2222-4222-8222-222222222222',
+              legacy_published_at: publishedAt,
+              has_upload_receipts: false,
+            }],
+          };
+        }
+        return { rows: [] };
+      }),
+      connect: vi.fn().mockResolvedValue({
+        query: vi.fn().mockImplementation(async (sql: string) => {
+          if (sql.includes('INSERT INTO importer_lite_chapters')) {
+            return { rows: [{ chapter_id: '22222222-2222-4222-8222-222222222222' }] };
+          }
+          return { rows: [] };
+        }),
+        release: vi.fn(),
+      }),
+    };
+    const finishMock = vi.fn().mockResolvedValue(undefined);
+    const mockQueue: any = {
+      finish: finishMock,
+    };
+    const fetchChapterPagesMock = vi.fn();
+    const mockRegistry: any = {
+      get: () => ({ fetchChapterPages: fetchChapterPagesMock }),
+    };
+    const onPublishedMock = vi.fn();
+    const exec = new LiteExecutor(
+      mockDb as any,
+      mockQueue,
+      mockRegistry,
+      {} as any,
+      'importer-user-1',
+      { capacity: 12 } as any,
+    );
+    exec.setOnChapterPublished(onPublishedMock);
+
+    await exec.importChapter({
+      id: 'task-dup-15',
+      taskType: 'IMPORT_CHAPTER',
+      priority: 'P1',
+      basePriority: 'P1',
+      state: 'RUNNING',
+      idempotencyKey: 'lite:chapter:11111111-1111-4111-8111-111111111111:pt-br|default|chapter|15|-',
+      workId: '11111111-1111-4111-8111-111111111111',
+      workKey: 'work:11111111-1111-4111-8111-111111111111',
+      chapterKey: 'pt-br|default|chapter|15|-',
+      attempts: 1,
+      maxAttempts: 8,
+      nextRunAt: new Date(),
+      leaseOwner: 'w-1',
+      leaseUntil: new Date(Date.now() + 60_000),
+      monitoring: false,
+      payload: { displayNumber: '15', language: 'pt-br', edition: 'default' },
+      checkpoint: {},
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    } as any, 'w-1', { inlinePublish: true });
+
+    expect(queriedSqls[0]).toContain('LEFT JOIN chapters cc ON cc.work_id=s.work_id AND cc.canonical_chapter_key=s.canonical_chapter_key');
+    expect(fetchChapterPagesMock).not.toHaveBeenCalled();
+    expect(onPublishedMock).not.toHaveBeenCalled();
+    expect(finishMock).toHaveBeenCalledWith(expect.anything(), 'w-1', expect.objectContaining({
+      state: 'DONE',
+      checkpoint: expect.objectContaining({
+        chapterId: '22222222-2222-4222-8222-222222222222',
+        legacyPublishedReuse: true,
+      }),
+    }));
+  });
 });
