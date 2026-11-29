@@ -152,6 +152,8 @@ export declare class ImporterLiteRuntime {
     private readonly historicalP1CatalogExecGate;
     private readonly historicalP1CatalogClaimGate;
     private p2SubordinationState;
+    private lastP2PacedSlotAt;
+    private activeP2PacedTurn;
     private lastSiteProbe;
     private p0CycleCoordinator;
     private p0CycleCoordinatorPromise;
@@ -358,6 +360,7 @@ export declare class ImporterLiteRuntime {
      * fetching the source, and memory/site/pool guardrails are shared with the
      * low-priority metadata lanes.
      */
+    private getP2PacedSlotIntervalMs;
     private runNewWorkCatalog;
     /**
      * A new work is not limited to the aliases exposed by its first source.
