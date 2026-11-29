@@ -22,6 +22,8 @@ export declare class ImperioDaBritanniaAdapter implements SourceAdapter {
     };
     private apiToken;
     private tokenFetchedAt;
+    private tokenFailureUntil;
+    private tokenRefreshInFlight;
     private readonly logger;
     private catalogItems;
     private catalogByNormalizedTitle;

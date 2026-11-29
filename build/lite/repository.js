@@ -1855,8 +1855,8 @@ export class LiteRepository {
      * fairness + multi-source diversity, while detecting completed P1 works.
      */
     async refreshP1FocusGroup(options = {}) {
-        // V3.0 Contract E: standard cohort of 10 works (adaptable 5..9 under measured bottleneck).
-        const desiredSize = Math.max(5, Math.min(10, Math.floor(options.targetSize || 10)));
+        // V3.0 Contract E: standard cohort defaults to 10 works, scaling up to 24 when chapter worker cap > 10.
+        const desiredSize = Math.max(5, Math.min(24, Math.floor(options.targetSize || 10)));
         const maxPerSource = Math.max(2, Math.min(16, Math.floor(options.maxPerSource || 6)));
         const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 36)));
         const sourceTiers = options.sourceTiers;
@@ -1911,7 +1911,7 @@ export class LiteRepository {
           AND p1_completed = false
           AND p1_blocked = false
         ORDER BY p1_cohort_pinned_at ASC
-        LIMIT 12
+        LIMIT 24
       `);
             for (const r of pinnedRes.rows || []) {
                 if (r.work_key)
