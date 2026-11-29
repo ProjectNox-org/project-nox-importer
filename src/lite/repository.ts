@@ -1761,6 +1761,12 @@ export class LiteRepository {
             WHERE chapter.work_id=cs.work_id AND chapter.canonical_chapter_key=cs.canonical_chapter_key
           )
           AND NOT EXISTS (
+            SELECT 1 FROM chapters pub_ch
+            WHERE pub_ch.work_id=cs.work_id
+              AND pub_ch.canonical_chapter_key=cs.canonical_chapter_key
+              AND pub_ch.published_at IS NOT NULL
+          )
+          AND NOT EXISTS (
             SELECT 1 FROM importer_lite_tasks task
             WHERE task.idempotency_key='lite:chapter:' || cs.work_id::text || ':' || cs.canonical_chapter_key
           )

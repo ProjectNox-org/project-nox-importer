@@ -984,22 +984,26 @@ export class LiteExecutor {
          s.confirmed,s.has_chapter,s.created_at,COALESCE(h.health,'HEALTHY') health,h.cooldown_until,
          p.enabled,p.status,p.cooldown_until AS source_cooldown,
          COALESCE((to_jsonb(p)->>'chapter_ingestion_enabled')::boolean,true) AS chapter_ingestion_enabled,
-         c.id AS legacy_chapter_id,c.published_at AS legacy_published_at,
+         COALESCE(c.id, cc.id) AS legacy_chapter_id,
+         COALESCE(c.published_at, cc.published_at) AS legacy_published_at,
          CASE WHEN $4::boolean THEN EXISTS(SELECT 1 FROM importer_lite_uploads u WHERE u.task_id=$3::uuid) ELSE false END AS has_upload_receipts
        FROM importer_lite_chapter_sources s
        JOIN importer_sources p ON p.id=s.source
        LEFT JOIN importer_lite_source_health h ON h.source=s.source
        LEFT JOIN importer_chapter_mappings m ON m.source=s.source AND m.source_chapter_id=s.source_chapter_id
        LEFT JOIN chapters c ON c.id=m.chapter_id AND c.work_id=s.work_id
+       LEFT JOIN chapters cc ON cc.work_id=s.work_id AND cc.canonical_chapter_key=s.canonical_chapter_key
+         AND cc.published_at IS NOT NULL
+         AND EXISTS (SELECT 1 FROM pages pg_chk WHERE pg_chk.chapter_id=cc.id)
        WHERE s.work_id=$1::uuid AND s.canonical_chapter_key=$2`, [task.workId, task.chapterKey, task.id, checkReceipts],
     );
     // Every import formerly issued a second, almost-identical indexed lookup
     // solely to find an exact legacy mapping.  Carry that scalar through the
     // route snapshot instead.  It is still constrained to the canonical work
-    // and confirmed source identity, and createOrLoadChapter retains its
+    // and confirmed/published canonical chapter identity, and createOrLoadChapter retains its
     // conservative query for callers without this snapshot.
     const legacyRow = result.rows
-      .filter((row) => row.confirmed === true && row.legacy_chapter_id)
+      .filter((row) => row.legacy_chapter_id && (row.confirmed === true || Boolean(row.legacy_published_at)))
       .sort((left, right) => Number(left.source_rank || 0) - Number(right.source_rank || 0) ||
         String(left.created_at || '').localeCompare(String(right.created_at || '')))[0];
     const legacy = legacyRow ? {
