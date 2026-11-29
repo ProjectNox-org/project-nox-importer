@@ -54,6 +54,8 @@ export class ImperioDaBritanniaAdapter implements SourceAdapter {
 
   private apiToken: string | null = null;
   private tokenFetchedAt = 0;
+  private tokenFailureUntil = 0;
+  private tokenRefreshInFlight: Promise<string | null> | null = null;
   private readonly logger = new Logger('ImperioDaBritanniaAdapter');
 
   private catalogItems: any[] = [];
@@ -111,23 +113,33 @@ export class ImperioDaBritanniaAdapter implements SourceAdapter {
   }
 
   private async refreshApiToken(force = false): Promise<string | null> {
-    if (!force && this.apiToken && Date.now() - this.tokenFetchedAt < 30 * 60_000) return this.apiToken;
-    try {
-      const page = await this.transport(BASE_URL, { signal: AbortSignal.timeout(15_000) });
-      const html = await page.text();
-      const envPath = html.match(/<link[^>]+href=["']([^"']*env[^"']*)/i)?.[1];
-      if (!envPath) return this.apiToken;
-      const envUrl = new URL(envPath, BASE_URL).href;
-      const asset = await this.transport(envUrl, { signal: AbortSignal.timeout(15_000) });
-      const text = await asset.text();
-      const token = text.split('apiToken:')[1]?.split(String.fromCharCode(96))[0]
-        ?.replace(/^[^A-Za-z0-9_-]+/, '').trim();
-      if (token) this.apiToken = token;
-      this.tokenFetchedAt = Date.now();
-    } catch (error: any) {
-      this.logger.warn('Could not refresh Britannia public API token', { error: error?.message });
-    }
-    return this.apiToken;
+    const now = Date.now();
+    if (!force && this.apiToken && now - this.tokenFetchedAt < 30 * 60_000) return this.apiToken;
+    if (!force && now < this.tokenFailureUntil) return this.apiToken;
+    if (this.tokenRefreshInFlight) return this.tokenRefreshInFlight;
+    this.tokenRefreshInFlight = (async () => {
+      try {
+        const page = await this.transport(BASE_URL, { signal: AbortSignal.timeout(6_000) });
+        const html = await page.text();
+        const envPath = html.match(/<link[^>]+href=["']([^"']*env[^"']*)/i)?.[1];
+        if (!envPath) return this.apiToken;
+        const envUrl = new URL(envPath, BASE_URL).href;
+        const asset = await this.transport(envUrl, { signal: AbortSignal.timeout(6_000) });
+        const text = await asset.text();
+        const token = text.split('apiToken:')[1]?.split(String.fromCharCode(96))[0]
+          ?.replace(/^[^A-Za-z0-9_-]+/, '').trim();
+        if (token) this.apiToken = token;
+        this.tokenFetchedAt = Date.now();
+        this.tokenFailureUntil = 0;
+      } catch (error: any) {
+        this.tokenFailureUntil = Date.now() + 60_000;
+        this.logger.warn('Could not refresh Britannia public API token', { error: error?.message });
+      } finally {
+        this.tokenRefreshInFlight = null;
+      }
+      return this.apiToken;
+    })();
+    return this.tokenRefreshInFlight;
   }
 
   private async request(path: string, retry = true): Promise<any> {

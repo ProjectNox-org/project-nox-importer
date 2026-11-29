@@ -249,7 +249,7 @@ export class ImporterLiteRuntime {
     // it against the real process.
     memoryPressureEnabled = process.env.NODE_ENV !== 'test';
     claimGate = new AsyncSemaphore(1, 'lite_claim_gate');
-    inFlightClaimsBySource = new Map();
+    inFlightClaimSourceByTaskId = new Map();
     monitorEmptyBackoffMs = 2_000;
     monitorTurnScheduled = false;
     chapterAdmissionGate;
@@ -1864,27 +1864,33 @@ export class ImporterLiteRuntime {
         // V3.0 Contract E: P1 cohort defaults to 10 works (5 NORMAL + 5 ADULT_18, adaptable 5..9 only on sustained heavy contention).
         const measuredBottleneck = (this.sourceMetadataPool.waitingCount || 0) > 3
             || this.hasSustainedSourceMetadataPoolPressure();
-        const targetSize = measuredBottleneck ? 7 : 10;
+        const effectiveCap = Math.max(8, this.chapterAdmissionGate.capacity || this.chapterWorkerCapacity || 10);
+        const targetSize = measuredBottleneck ? 7 : Math.max(10, Math.min(20, effectiveCap + 2));
         const catSnap = this.getCategoryBalancer().getSnapshot();
         const categoryCaps = (() => {
             if (targetSize < 8)
                 return { normal: 3, adult: 4 };
+            const half = Math.floor(targetSize / 2);
+            const minor = Math.max(3, half - 2);
+            const major = Math.max(4, targetSize - minor);
+            const slightMinor = Math.max(3, half - 1);
+            const slightMajor = Math.max(4, targetSize - slightMinor);
             const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
             if (sampleCount >= 15) {
                 if (catSnap.adultRate5mPerMin < 7.5 && catSnap.normalRate5mPerMin >= 13.5) {
-                    return { normal: 3, adult: 7 };
+                    return { normal: minor, adult: major };
                 }
                 if (catSnap.adultRate5mPerMin < 10 && catSnap.normalRate5mPerMin >= 12.0) {
-                    return { normal: 4, adult: 6 };
+                    return { normal: slightMinor, adult: slightMajor };
                 }
                 if (catSnap.normalRate5mPerMin < 7.5 && catSnap.adultRate5mPerMin >= 13.5) {
-                    return { normal: 7, adult: 3 };
+                    return { normal: major, adult: minor };
                 }
                 if (catSnap.normalRate5mPerMin < 10 && catSnap.adultRate5mPerMin >= 12.0) {
-                    return { normal: 6, adult: 4 };
+                    return { normal: slightMajor, adult: slightMinor };
                 }
             }
-            return { normal: 5, adult: 5 };
+            return { normal: half, adult: targetSize - half };
         })();
         const sourceTiers = this.sourcePerformance.getTierMap([
             ...this.executor.getFairSourceDemand(),
@@ -3715,13 +3721,13 @@ export class ImporterLiteRuntime {
                     this.claimGate.release();
                 }
                 let activeCategory = null;
-                let trackedClaimSource = null;
+                let trackedClaimTaskId = null;
                 try {
                     if (!task) {
                         if (this.lastClaimFilteredByExclusions) {
                             this.setWorkerLiveness(workerId, 'IDLE');
                             telemetryCollector.setSlotState(slotIndex, 'IDLE');
-                            await sleep(350 + Math.floor(Math.random() * 250));
+                            await sleep(900 + Math.floor(Math.random() * 500));
                             continue;
                         }
                         this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 6_000 + Math.floor(Math.random() * 4_000));
@@ -3736,8 +3742,8 @@ export class ImporterLiteRuntime {
                             this.getCategoryBalancer().acquireActive(activeCategory);
                         const rawSrc = String(task.payload?.source || task.checkpoint?.selectedSource || '').trim();
                         if (rawSrc) {
-                            trackedClaimSource = rawSrc;
-                            this.inFlightClaimsBySource.set(rawSrc, (this.inFlightClaimsBySource.get(rawSrc) || 0) + 1);
+                            trackedClaimTaskId = task.id;
+                            this.inFlightClaimSourceByTaskId.set(task.id, rawSrc);
                         }
                     }
                     telemetryCollector.setSlotState(slotIndex, task.taskType === 'IMPORT_CHAPTER' ? 'ACTIVE_DOWNLOAD' : task.taskType === 'PUBLISH' ? 'ACTIVE_DB' : 'ACTIVE_SOURCE', task.taskType);
@@ -3748,12 +3754,8 @@ export class ImporterLiteRuntime {
                     this.setWorkerLiveness(workerId, 'IDLE');
                 }
                 finally {
-                    if (trackedClaimSource) {
-                        const rem = (this.inFlightClaimsBySource.get(trackedClaimSource) || 1) - 1;
-                        if (rem <= 0)
-                            this.inFlightClaimsBySource.delete(trackedClaimSource);
-                        else
-                            this.inFlightClaimsBySource.set(trackedClaimSource, rem);
+                    if (trackedClaimTaskId) {
+                        this.inFlightClaimSourceByTaskId.delete(trackedClaimTaskId);
                     }
                     if (activeCategory)
                         this.getCategoryBalancer().releaseActive(activeCategory);
@@ -3777,6 +3779,9 @@ export class ImporterLiteRuntime {
         });
     }
     setWorkerSource(taskId, source) {
+        if (this.inFlightClaimSourceByTaskId.has(taskId)) {
+            this.inFlightClaimSourceByTaskId.set(taskId, source);
+        }
         for (const value of this.workerLiveness.values()) {
             if (value.taskId === taskId)
                 value.source = source;
@@ -3866,11 +3871,15 @@ export class ImporterLiteRuntime {
             const effectiveFocusKeys = focusWorkKeys.length > 0
                 ? focusWorkKeys
                 : [...new Set([...normalFocusKeys, ...adultFocusKeys])];
-            const liveCounts = new Map(this.inFlightClaimsBySource);
+            const activeSourceByTaskId = new Map(this.inFlightClaimSourceByTaskId);
             for (const lv of this.workerLiveness.values()) {
-                if (lv.source && (lv.stage === 'DOWNLOAD' || lv.stage === 'FINALIZE' || lv.stage === 'PUBLISH')) {
-                    liveCounts.set(lv.source, (liveCounts.get(lv.source) || 0) + 1);
+                if (lv.taskId && lv.source && (lv.stage === 'DOWNLOAD' || lv.stage === 'FINALIZE' || lv.stage === 'PUBLISH')) {
+                    activeSourceByTaskId.set(lv.taskId, lv.source);
                 }
+            }
+            const liveCounts = new Map();
+            for (const src of activeSourceByTaskId.values()) {
+                liveCounts.set(src, (liveCounts.get(src) || 0) + 1);
             }
             const excludedSources = typeof this.executor.getSaturatedFairSources === 'function'
                 ? this.executor.getSaturatedFairSources(liveCounts)
@@ -3922,7 +3931,20 @@ export class ImporterLiteRuntime {
                     // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).
                     void this.refreshP1FocusGroupNow(true);
                 }
-                // Last-resort unfocused sweep only when neither P1-A nor P1-B focus pools exist.
+                // Bounded unfocused fallback when every active Focus work is currently busy or source-saturated,
+                // preventing worker starvation in CLAIM while healthy P1 backlog remains ready.
+                if (!task && effectiveFocusKeys.length > 0) {
+                    const prefFocusKeys = prefCategory === 'ADULT_18'
+                        ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
+                        : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
+                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                        focusWorkKeys: prefFocusKeys,
+                        preferFocus: true,
+                        strictFocus: false,
+                        excludedSources: activeExcluded,
+                        chaptersOnly: true,
+                    });
+                }
                 if (!task && !hasP1APools && !hasP1BPools && effectiveFocusKeys.length > 0) {
                     task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: effectiveFocusKeys,
