@@ -426,6 +426,7 @@ export class ImporterLiteRuntime {
     // normal health cadence remains authoritative during a real outage.
     siteRecoveryProbeScheduled = false;
     idleClaimUntil = 0;
+    lastClaimFilteredByExclusions = false;
     idleMonitorUntil = 0;
     // `readyImportSources` is sampled outside the durable claim SQL. When the
     // highest runnable import priority changes, retaining the prior P0-only
@@ -3501,6 +3502,12 @@ export class ImporterLiteRuntime {
                 }
                 try {
                     if (!task) {
+                        if (this.lastClaimFilteredByExclusions) {
+                            this.setWorkerLiveness(workerId, 'IDLE');
+                            telemetryCollector.setSlotState(slotIndex, 'IDLE');
+                            await sleep(350 + Math.floor(Math.random() * 250));
+                            continue;
+                        }
                         this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 6_000 + Math.floor(Math.random() * 4_000));
                         this.setWorkerLiveness(workerId, 'IDLE');
                         telemetryCollector.setSlotState(slotIndex, 'IDLE');
@@ -3600,16 +3607,37 @@ export class ImporterLiteRuntime {
                 ? this.executor.getSaturatedFairSources()
                 : [];
             const preferFocus = (this.p1ClaimCounter++ % 10) !== 9;
-            const task = (focusWorkKeys.length > 0 || excludedSources.length > 0)
+            let activeExcluded = excludedSources;
+            let task = (focusWorkKeys.length > 0 || activeExcluded.length > 0)
                 ? await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                     focusWorkKeys,
                     preferFocus,
-                    excludedSources,
+                    excludedSources: activeExcluded,
                     chaptersOnly: true,
                 })
                 : await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                     chaptersOnly: true,
                 });
+            if (!task && preferFocus && focusWorkKeys.length > 0) {
+                task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                    focusWorkKeys,
+                    preferFocus: false,
+                    excludedSources: activeExcluded,
+                    chaptersOnly: true,
+                });
+            }
+            if (!task && activeExcluded.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
+                const hardExcluded = this.executor.getHardSaturatedSources();
+                if (hardExcluded.length < activeExcluded.length) {
+                    activeExcluded = hardExcluded;
+                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                        focusWorkKeys,
+                        preferFocus: false,
+                        excludedSources: activeExcluded,
+                        chaptersOnly: true,
+                    });
+                }
+            }
             if (task?.taskType === 'IMPORT_CHAPTER' && task.priority !== this.fairDemandImportPriority) {
                 // The claim gate makes this a true priority-boundary refresh: no
                 // second worker can begin a stale P0-sized source wave while the
@@ -3618,7 +3646,8 @@ export class ImporterLiteRuntime {
                 if (await this.refreshSourceFairness(true))
                     this.fairDemandImportPriority = task.priority;
             }
-            this.idleClaimUntil = task ? 0 : Date.now() + 150;
+            this.lastClaimFilteredByExclusions = !task && activeExcluded.length > 0;
+            this.idleClaimUntil = task || this.lastClaimFilteredByExclusions ? 0 : Date.now() + 150;
             return task;
         };
         return claimGateHeld ? claim() : this.claimGate.runExclusive(claim);

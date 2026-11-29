@@ -593,6 +593,11 @@ export class LiteExecutor {
   }
 
   private sourceCapacity(source: string): number {
+    const baseCap = this.baseSourceCapacity(source);
+    return this.applyWorkConservingExpansion(source, baseCap);
+  }
+
+  private baseSourceCapacity(source: string): number {
     const sourceLimits = SOURCE_CONCURRENCY_LIMITS[source];
     const configured = sourceLimits?.maxChapters ?? 2;
     if (this.fairDemandSources.size <= 1 || !this.fairDemandSources.has(source)) return configured;
@@ -615,6 +620,29 @@ export class LiteExecutor {
       return Math.min(baseShare, slowCap);
     }
     return baseShare;
+  }
+
+  private applyWorkConservingExpansion(source: string, baseCap: number): number {
+    if (this.performanceTracker && this.performanceTracker.getTier(source) === 'SLOW') {
+      return baseCap;
+    }
+    const sourceLimits = SOURCE_CONCURRENCY_LIMITS[source];
+    const configured = sourceLimits?.maxChapters ?? 2;
+    const fairCap = Math.min(configured, sourceLimits?.fairMaxChapters ?? configured);
+    if (baseCap >= fairCap) return baseCap;
+    const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
+    const idleWorkers = Math.max(0, this.effectiveChapterAdmissionCap - totalActive);
+    if (idleWorkers < 2) return baseCap;
+    return Math.min(fairCap, baseCap + Math.min(3, idleWorkers - 1));
+  }
+
+  public getHardSaturatedSources(): string[] {
+    const saturated: string[] = [];
+    for (const [source, slot] of this.sourceSlots) {
+      const hardCap = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2;
+      if (slot.active >= hardCap) saturated.push(source);
+    }
+    return saturated;
   }
 
   private demandAwareSourceCapacity(source: string, configured: number): number {
@@ -767,7 +795,8 @@ export class LiteExecutor {
     ]);
     for (const source of candidateSources) {
       const slot = this.sourceSlots.get(source);
-      const capacity = slot ? slot.capacity : this.sourceCapacity(source);
+      const capacity = this.sourceCapacity(source);
+      if (slot) slot.setCapacity(capacity);
       const active = slot ? slot.active : 0;
       if (active >= capacity) saturatedSet.add(source);
     }
