@@ -1754,9 +1754,10 @@ export class LiteRepository {
             || options.preferFocus !== undefined
             || (options.excludedSources && options.excludedSources.length > 0)
             || options.chaptersOnly
-            || options.strictFocus !== undefined));
+            || options.strictFocus !== undefined
+            || options.requireP1A !== undefined));
         const result = useFocused
-            ? await this.db.query('SELECT * FROM public.importer_lite_claim_task_focused($1,$2::interval,$3::text[],$4::boolean,$5::text[],$6::boolean,$7::boolean)', [
+            ? await this.db.query('SELECT * FROM public.importer_lite_claim_task_focused($1,$2::interval,$3::text[],$4::boolean,$5::text[],$6::boolean,$7::boolean,$8::boolean)', [
                 workerId,
                 lease,
                 options?.focusWorkKeys?.length ? options.focusWorkKeys : null,
@@ -1764,6 +1765,7 @@ export class LiteRepository {
                 options?.excludedSources?.length ? options.excludedSources : null,
                 Boolean(options?.chaptersOnly),
                 Boolean(options?.strictFocus),
+                Boolean(options?.requireP1A),
             ])
             : await this.db.query('SELECT * FROM public.importer_lite_claim_task($1,$2::interval)', [workerId, lease]);
         const task = result.rows[0] ? asTask(result.rows[0]) : null;
@@ -5103,12 +5105,12 @@ export class LiteRepository {
             SELECT work_key FROM importer_lite_ready_works
             WHERE operation_rank <= 1 AND operation_rank = 1
             ORDER BY priority ASC, last_claimed_at ASC NULLS FIRST, next_run_at ASC
-            LIMIT 24
+            LIMIT 200
           ) rw
           JOIN importer_lite_tasks t
             ON t.work_key = rw.work_key
            AND t.state='READY' AND t.monitoring=false AND t.task_type='IMPORT_CHAPTER'
-          LIMIT 128
+          LIMIT 500
         ), candidates AS (
           SELECT t.id
           FROM raw_tasks r

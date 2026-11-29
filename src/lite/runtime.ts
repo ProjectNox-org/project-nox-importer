@@ -4043,23 +4043,8 @@ export class ImporterLiteRuntime {
           task = await claimFocusPool(keys, activeExcluded);
           if (task) break;
         }
-        if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
-          if (hardExcluded.length < activeExcluded.length) {
-            activeExcluded = hardExcluded;
-            for (const keys of orderedPools) {
-              task = await claimFocusPool(keys, activeExcluded);
-              if (task) break;
-            }
-          }
-        }
-        if (!task && hasP1APools) {
-          // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).
-          void this.refreshP1FocusGroupNow(true);
-        }
-
-        // Bounded unfocused fallback when every active Focus work is currently busy or source-saturated,
-        // preventing worker starvation in CLAIM while healthy P1 backlog remains ready.
+        // Bounded unfocused fallback BEFORE relaxing soft source caps: keeps source diversity healthy
+        // while strictly holding P1-A works ahead of P1-B whenever any P1-A pool is active.
         if (!task && effectiveFocusKeys.length > 0) {
           const prefFocusKeys = prefCategory === 'ADULT_18'
             ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
@@ -4068,9 +4053,37 @@ export class ImporterLiteRuntime {
             focusWorkKeys: prefFocusKeys,
             preferFocus: true,
             strictFocus: false,
+            requireP1A: hasP1APools,
             excludedSources: activeExcluded,
             chaptersOnly: true,
           });
+        }
+        if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
+          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
+          if (hardExcluded.length < activeExcluded.length) {
+            activeExcluded = hardExcluded;
+            for (const keys of orderedPools) {
+              task = await claimFocusPool(keys, activeExcluded);
+              if (task) break;
+            }
+            if (!task && effectiveFocusKeys.length > 0) {
+              const prefFocusKeys = prefCategory === 'ADULT_18'
+                ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
+                : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
+              task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                focusWorkKeys: prefFocusKeys,
+                preferFocus: true,
+                strictFocus: false,
+                requireP1A: hasP1APools,
+                excludedSources: activeExcluded,
+                chaptersOnly: true,
+              });
+            }
+          }
+        }
+        if (!task && hasP1APools) {
+          // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).
+          void this.refreshP1FocusGroupNow(true);
         }
         if (!task && !hasP1APools && !hasP1BPools && effectiveFocusKeys.length > 0) {
           task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
