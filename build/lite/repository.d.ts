@@ -343,6 +343,10 @@ export declare class LiteRepository {
         maxPerSource?: number;
         categoryPoolSize?: number;
         sourceTiers?: ReadonlyMap<string, 'FAST' | 'NORMAL' | 'SLOW'>;
+        categoryCaps?: {
+            normal: number;
+            adult: number;
+        };
     }): Promise<P1FocusGroupSnapshot>;
     getDiversityHistory(): DiversitySelectionHistory;
     getDiversityHistorySnapshot(): import("./dynamic-diversity-history.js").DiversityHistorySnapshot;

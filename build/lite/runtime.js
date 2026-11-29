@@ -1862,15 +1862,45 @@ export class ImporterLiteRuntime {
         const measuredBottleneck = (this.sourceMetadataPool.waitingCount || 0) > 3
             || this.hasSustainedSourceMetadataPoolPressure();
         const targetSize = measuredBottleneck ? 7 : 10;
+        const catSnap = this.getCategoryBalancer().getSnapshot();
+        const categoryCaps = (() => {
+            if (targetSize < 8)
+                return { normal: 3, adult: 4 };
+            const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
+            if (sampleCount >= 15) {
+                if (catSnap.adultRate5mPerMin < 7.5 && catSnap.normalRate5mPerMin >= 13.5) {
+                    return { normal: 3, adult: 7 };
+                }
+                if (catSnap.adultRate5mPerMin < 10 && catSnap.normalRate5mPerMin >= 12.0) {
+                    return { normal: 4, adult: 6 };
+                }
+                if (catSnap.normalRate5mPerMin < 7.5 && catSnap.adultRate5mPerMin >= 13.5) {
+                    return { normal: 7, adult: 3 };
+                }
+                if (catSnap.normalRate5mPerMin < 10 && catSnap.adultRate5mPerMin >= 12.0) {
+                    return { normal: 6, adult: 4 };
+                }
+            }
+            return { normal: 5, adult: 5 };
+        })();
         const sourceTiers = this.sourcePerformance.getTierMap([
             ...this.executor.getFairSourceDemand(),
             'nexus', 'taimumangas', 'tankouhentai', 'pizzariascan', 'nocturnesummer',
             'mangaflix', 'mangotoons', 'hipercool', 'manhastro',
         ]);
-        this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({ targetSize, maxPerSource: 4, sourceTiers })
+        this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({
+            targetSize,
+            maxPerSource: 4,
+            sourceTiers,
+            categoryCaps,
+        })
             .then((snap) => {
             if (snap?.focusSources && typeof this.executor.mergeFairSourceDemandCounts === 'function') {
                 this.executor.mergeFairSourceDemandCounts(snap.focusSources);
+            }
+            // Wake cross-source v7 verifier promptly so exited cohort works graduate without sitting idle in READY.
+            if (typeof this.runCrossSourceMetadataDiscovery === 'function') {
+                void this.runCrossSourceMetadataDiscovery().catch(() => { });
             }
             if (snap) {
                 const sig = `${snap.targetSize}:${snap.focusWorkKeys.join(',')}`;

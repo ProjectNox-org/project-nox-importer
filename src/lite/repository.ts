@@ -2092,6 +2092,7 @@ export class LiteRepository {
     maxPerSource?: number;
     categoryPoolSize?: number;
     sourceTiers?: ReadonlyMap<string, 'FAST' | 'NORMAL' | 'SLOW'>;
+    categoryCaps?: { normal: number; adult: number };
   } = {}): Promise<P1FocusGroupSnapshot> {
     // V3.0 Contract E: standard cohort of 10 works (adaptable 5..9 under measured bottleneck).
     const desiredSize = Math.max(5, Math.min(10, Math.floor(options.targetSize || 10)));
@@ -2100,12 +2101,13 @@ export class LiteRepository {
     const sourceTiers = options.sourceTiers;
     const maxFastPerSource = Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
     const maxSlowPerSource = Math.min(maxPerSource, 2);
-    const maxTotalSlowInFocus = Math.max(3, Math.floor(desiredSize * 0.22));
+    const maxTotalSlowInFocus = Math.max(2, Math.floor(desiredSize * 0.2));
+    const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool']);
     const degradedSources = new Set<string>();
     const maxForSource = (source: string): number => {
       if (degradedSources.has(source)) return 1;
-      if (!sourceTiers) return maxPerSource;
-      const tier = sourceTiers.get(source) || 'NORMAL';
+      const tier = sourceTiers?.get(source)
+        || (COLD_BOOT_CONSERVATIVE_SLOW.has(source) ? 'SLOW' : 'NORMAL');
       if (tier === 'FAST') {
         const sourceMaxChapters = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 6;
         return Math.max(maxPerSource, Math.min(maxFastPerSource, sourceMaxChapters + 2));
@@ -2115,8 +2117,8 @@ export class LiteRepository {
     };
     const speedRankFor = (source: string): number => {
       if (degradedSources.has(source)) return 2;
-      if (!sourceTiers) return 1;
-      const tier = sourceTiers.get(source) || 'NORMAL';
+      const tier = sourceTiers?.get(source)
+        || (COLD_BOOT_CONSERVATIVE_SLOW.has(source) ? 'SLOW' : 'NORMAL');
       return tier === 'FAST' ? 0 : tier === 'NORMAL' ? 1 : 2;
     };
     this.p1FocusTargetSize = desiredSize;
@@ -2422,6 +2424,12 @@ export class LiteRepository {
         tags: rawGenres,
         sources: [source, ...(row.has_adult_only_source ? ['hipercool'] : [])],
       });
+      const isExplicitAdultRating = contentRating === 'ADULT_18'
+        || ageRating >= 18
+        || Boolean(row.has_adult_only_source);
+      const explicitAdultPriorityBonus = category === 'ADULT_18'
+        ? (isExplicitAdultRating ? 20 : -20)
+        : 0;
       const viewsTotal = Number(row.views_total || 0);
       const genres = normalizeDynamicTaxonomyTags(rawGenres);
       candidateByKey.set(String(row.work_key), {
@@ -2438,7 +2446,7 @@ export class LiteRepository {
         isInternalGap,
         genres,
         popularityTier: classifyPopularity(viewsTotal),
-        score: tierBonus + completionScore + fairnessScore + speedBonus,
+        score: tierBonus + completionScore + fairnessScore + speedBonus + explicitAdultPriorityBonus,
         jitter: Math.random() * 14,
       });
     }
@@ -2489,7 +2497,10 @@ export class LiteRepository {
     const categoryCounts = new Map<PublicationCategory, number>([['NORMAL', 0], ['ADULT_18', 0]]);
     const histProfile = this.p1DiversityHistory.getDecayedProfile();
     let totalSlowCount = 0;
-    const perCategoryCohortCap = Math.max(2, Math.floor(desiredSize / 2));
+    const normalCohortCap = Math.max(2, Math.min(desiredSize - 2, Math.trunc(options.categoryCaps?.normal ?? Math.floor(desiredSize / 2))));
+    const adultCohortCap = Math.max(2, Math.min(desiredSize - 2, Math.trunc(options.categoryCaps?.adult ?? Math.floor(desiredSize / 2))));
+    const capForCategory = (category: PublicationCategory): number =>
+      category === 'ADULT_18' ? adultCohortCap : normalCohortCap;
 
     const recordSelectedTaxonomy = (cand: {
       source: string;
@@ -2543,8 +2554,8 @@ export class LiteRepository {
     );
     while (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
       const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
-      const normalDeficit = Math.max(0, perCategoryCohortCap - (categoryCounts.get('NORMAL') || 0));
-      const adultDeficit = Math.max(0, perCategoryCohortCap - (categoryCounts.get('ADULT_18') || 0));
+      const normalDeficit = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
+      const adultDeficit = Math.max(0, adultCohortCap - (categoryCounts.get('ADULT_18') || 0));
       const normalAvailable = remainingCandidates.some((c) => c.category === 'NORMAL' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
       const adultAvailable = remainingCandidates.some((c) => c.category === 'ADULT_18' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
       const enforceCategoryBalance = (normalDeficit > 0 && normalAvailable) || (adultDeficit > 0 && adultAvailable);
@@ -2555,13 +2566,13 @@ export class LiteRepository {
         if (hasAnyP1ALeft && cand.tier !== 'P1_A') continue;
         if (enforceCategoryBalance) {
           const catCount = categoryCounts.get(cand.category) || 0;
-          if (catCount >= perCategoryCohortCap) continue;
+          if (catCount >= capForCategory(cand.category)) continue;
         }
         const isSlow = Boolean((sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded);
         if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (hasHealthyP1AAvailable && cand.tier === 'P1_A'))) continue;
         const srcCount = sourceCounts.get(cand.source) || 0;
         if (srcCount >= maxForSource(cand.source)) continue;
-        const catBonus = (categoryCounts.get(cand.category) || 0) < perCategoryCohortCap ? 250 : 0;
+        const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
         const srcDiversityBonus = srcCount === 0 ? 25 : srcCount === 1 ? 10 : 0;
         const kindDiversityBonus = (kindCounts.get(cand.kind) || 0) === 0 ? 20 : (kindCounts.get(cand.kind) || 0) === 1 ? 6 : 0;
         const ratingDiversityBonus = (ratingCounts.get(cand.contentRating) || 0) === 0 ? 18 : 0;
@@ -2628,7 +2639,7 @@ export class LiteRepository {
           const isSlow = Boolean((sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded);
           if (isSlow) continue;
           const count = sourceCounts.get(cand.source) || 0;
-          const catBonus = (categoryCounts.get(cand.category) || 0) < perCategoryCohortCap ? 250 : 0;
+          const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
           const genreBonus = cand.genres.some((g) => (genreCounts.get(g) || 0) === 0) ? 8 : 0;
           const crossCohortHint = this.p1DiversityHistory.computeCrossCohortAdjustment(
             {
