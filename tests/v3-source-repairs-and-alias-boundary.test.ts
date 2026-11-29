@@ -55,6 +55,30 @@ describe('Gate G1 — Source Repairs and ALIAS_ONLY Boundary', () => {
     expect(updated.works[0]?.title).toBe('Obra Teste');
   });
 
+  it('BRScansAdapter emits numeric displayNumber instead of raw chapter slugs', async () => {
+    const mockFetch = (async () => new Response(JSON.stringify({
+      id: 42,
+      title: 'Soberano',
+      chapters: [
+        { id: 100, number: 0, slug: 'chapter-0', title: 'Chapter 0' },
+        { id: 101, number: 6, slug: 'chapter-6', title: 'Chapter 6' },
+        { id: 102, slug: 'chronicles-of-the-lazy-sovereign-chapter-74', title: 'Chapter 74' },
+        { id: 103, number: '12.10', slug: 'chapter-12-10', title: 'Chapter 12.10' },
+        { id: 104, slug: 'aviso-importante', title: 'Extra' },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch;
+
+    const adapter = new BRScansAdapter(new HostRateLimiter(100), mockFetch);
+    const chapters = await adapter.fetchChapters('42');
+    expect(chapters.map((c) => ({ id: c.sourceChapterId, displayNumber: c.displayNumber, number: c.number }))).toEqual([
+      { id: '42:100', displayNumber: '0', number: 0 },
+      { id: '42:104', displayNumber: 'Extra', number: 0 },
+      { id: '42:101', displayNumber: '6', number: 6 },
+      { id: '42:103', displayNumber: '12.10', number: 12.1 },
+      { id: '42:102', displayNumber: '74', number: 74 },
+    ]);
+  });
+
   it('ImperioDaBritanniaAdapter fetches /capitulos when /obras/:id omits capitulos', async () => {
     const calls: string[] = [];
     const mockFetch = (async (url: string) => {
