@@ -1068,7 +1068,7 @@ describe('Segment 01/24 Remediation Regressions', () => {
         views_total: 80,
       });
     }
-    const adultSources = ['nhentaibr', 'hentaihome', 'hentaitokyo', 'mundohentai'];
+    const adultSources = ['hanamiheaven', 'hentaihome', 'brasilhentai', 'hipercool', 'imperiodabritannia', 'neotoons'];
     for (let i = 0; i < 18; i++) {
       const id = `00000000-0000-4000-7300-${String(400 + i).padStart(12, '0')}`;
       const src = adultSources[i % adultSources.length];
@@ -1106,10 +1106,12 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(snap.deficitSlots).toBe(0);
     expect((snap.focusSources.mangaflix || 0)).toBeLessThanOrEqual(8);
     expect(
-      (snap.focusSources.nhentaibr || 0)
+      (snap.focusSources.hanamiheaven || 0)
       + (snap.focusSources.hentaihome || 0)
-      + (snap.focusSources.hentaitokyo || 0)
-      + (snap.focusSources.mundohentai || 0),
+      + (snap.focusSources.brasilhentai || 0)
+      + (snap.focusSources.hipercool || 0)
+      + (snap.focusSources.imperiodabritannia || 0)
+      + (snap.focusSources.neotoons || 0),
     ).toBeGreaterThanOrEqual(16);
   });
 
@@ -1150,5 +1152,46 @@ describe('Segment 01/24 Remediation Regressions', () => {
 
     expect(queries[0]).toContain('COALESCE(health.consecutive_failures,0) >= 4');
     expect(rt.queue.recordSourceSuccess).toHaveBeenCalledWith('hanamiheaven');
+  });
+
+  it('caps single-chapter doujin sources (nhentaibr, hentaitokyo) at <=2 slots in a 36-work focus cohort', async () => {
+    const rows: any[] = [];
+    const makeRow = (idx: number, src: string, adult: boolean) => {
+      const id = `00000000-0000-4000-8800-${String(idx).padStart(12, '0')}`;
+      return {
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: adult && (src === 'nhentaibr' || src === 'hentaitokyo') ? 1 : 30,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 2,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+        work_kind: adult ? 'DOUJINSHI' : 'MANHWA',
+        content_rating: adult ? 'ADULT_18' : 'GENERAL',
+        age_rating: adult ? 18 : 0,
+        genres: adult ? ['hentai'] : ['action'],
+        views_total: 50,
+      };
+    };
+    const normalSrcs = ['nexus', 'cerisescans', 'covenscan', 'taimumangas', 'animy', 'montetai'];
+    for (let i = 0; i < 18; i++) rows.push(makeRow(i, normalSrcs[i % normalSrcs.length], false));
+    for (let i = 0; i < 10; i++) rows.push(makeRow(100 + i, 'nhentaibr', true));
+    for (let i = 0; i < 10; i++) rows.push(makeRow(200 + i, 'hentaitokyo', true));
+    const multiAdultSrcs = ['hanamiheaven', 'imperiodabritannia', 'mangaflix', 'brasilhentai', 'hipercool', 'manhastro'];
+    for (let i = 0; i < 14; i++) rows.push(makeRow(300 + i, multiAdultSrcs[i % multiAdultSrcs.length], true));
+
+    const dbMock = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) return { rows };
+        return { rows: [] };
+      }),
+    };
+    const repo = new LiteRepository(dbMock as any, dbMock as any);
+    const snap = await repo.refreshP1FocusGroup({ targetSize: 36, maxPerSource: 4, categoryCaps: { normal: 18, adult: 18 } });
+
+    expect(snap.focusWorkCount).toBe(36);
+    expect(snap.focusSources.nhentaibr || 0).toBeLessThanOrEqual(2);
+    expect(snap.focusSources.hentaitokyo || 0).toBeLessThanOrEqual(2);
   });
 });

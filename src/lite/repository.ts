@@ -2820,6 +2820,7 @@ export class LiteRepository {
     const maxCohortSourceCeiling = (source: string): number => {
       if (desiredSize >= 20 && source === 'manhastro') return 3;
       if (desiredSize >= 20 && source === 'mrtenzus') return 1;
+      if (desiredSize >= 20 && (source === 'hentaitokyo' || source === 'nhentaibr')) return 2;
       if (source === 'mangotoons') return Math.max(4, maxPerSource);
       if (source === 'universohentai') return Math.max(2, maxPerSource);
       return maxEmergencySourceCeiling;
@@ -2869,7 +2870,7 @@ export class LiteRepository {
           );
           if (hasHealthySameCategoryLeft || srcCount >= 1) continue;
         }
-        if (srcCount >= maxForSource(cand.source)) continue;
+        if (srcCount >= Math.min(maxForSource(cand.source), maxCohortSourceCeiling(cand.source))) continue;
         const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
         const srcDiversityBonus = srcCount === 0 ? 25 : srcCount === 1 ? 10 : 0;
         const kindDiversityBonus = (kindCounts.get(cand.kind) || 0) === 0 ? 20 : (kindCounts.get(cand.kind) || 0) === 1 ? 6 : 0;
@@ -2966,6 +2967,7 @@ export class LiteRepository {
           } else {
             const relaxedSourceCap = Math.min(
               Math.max(maxForSource(cand.source), 2),
+              maxCohortSourceCeiling(cand.source),
               Math.max(3, Math.floor(desiredSize / 5)),
             );
             if (count >= relaxedSourceCap) continue;
@@ -3023,7 +3025,7 @@ export class LiteRepository {
               && c.category === category
               && !isSlowCandidate(c)
               && (!sameCatP1ALeft || c.tier === 'P1_A')
-              && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source)), SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? passCap),
+              && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source)), maxCohortSourceCeiling(c.source), SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? passCap),
           );
         const baseFallbackCap = Math.max(2, maxPerSource);
         const strictFallbackCap = Math.max(3, maxPerSource);
@@ -3048,9 +3050,14 @@ export class LiteRepository {
               (chosen.source === 'manhastro' && chosenSourceCount >= 3)
               || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
               || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
-              || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1);
+              || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
+              || (desiredSize >= 20 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2);
             if (!isEmergencyPass && isCappedSlowishFocus) return false;
-            if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'manhastro' && chosenSourceCount >= 3) || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
+            if (isEmergencyPass && desiredSize >= 20 && (
+              (chosen.source === 'manhastro' && chosenSourceCount >= 3)
+              || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
+              || ((chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2)
+            )) {
               return false;
             }
             if (chosenSourceCount >= maxSourceCap) return false;
