@@ -1,4 +1,4 @@
-import { HostRateLimiter } from '../../core/rate-limiter.js';
+import { HostRateLimiter, abortableDelay } from '../../core/rate-limiter.js';
 import { Logger } from '../../core/logger.js';
 import { normalizeWorkStatus, parseChapterDisplayAndNumber, parseFlexibleDate, slugify } from './html-utils.js';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -89,18 +89,27 @@ export class HiperAdapter {
             url.searchParams.set('input', JSON.stringify({ json: input }));
         }
         const host = url.host;
-        for (let attempt = 1; attempt <= 2; attempt++) {
+        for (let attempt = 1; attempt <= 3; attempt++) {
             await this.rateLimiter.acquire(host);
             const res = await this.transport(url.toString(), {
                 headers: this.apiHeaders(),
                 signal: AbortSignal.timeout(15_000),
             });
-            if (res.status === 401 && attempt === 1) {
+            if (res.status === 401 && attempt < 3) {
                 try {
                     await res.text();
                 }
                 catch { }
                 await this.ensureSessionCookie(true);
+                continue;
+            }
+            if (res.status === 429 && attempt < 3) {
+                this.rateLimiter.handle429(host, res.headers.get('Retry-After'), attempt);
+                try {
+                    await res.body?.cancel();
+                }
+                catch { }
+                await abortableDelay(900 * attempt);
                 continue;
             }
             if (!res.ok) {

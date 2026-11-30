@@ -1,0 +1,70 @@
+import { describe, expect, it, vi } from 'vitest';
+import { ImperioDaBritanniaAdapter } from '../src/sources/imperiodabritannia/imperiodabritannia-adapter.js';
+import { EgoToonsAdapter } from '../src/sources/egotoons/egotoons-adapter.js';
+import { HipertoonAdapter } from '../src/sources/hipertoon/hipertoon-adapter.js';
+import { DropeScanAdapter } from '../src/sources/dropescan/dropescan-adapter.js';
+import { SOURCE_CONCURRENCY_LIMITS } from '../src/core/concurrency.js';
+import { HostRateLimiter } from '../src/core/rate-limiter.js';
+
+describe('Segment 01/24 Remediation Regressions', () => {
+  it('normalizes fixed-2-decimal chapter display numbers from imperiodabritannia while preserving API chapter ids', async () => {
+    const transport: typeof fetch = vi.fn(async () => new Response(JSON.stringify({
+      id: 1471,
+      titulo: 'Obra Teste',
+      capitulos: [
+        { id: 1, numero: '0.00', nome: 'Prólogo' },
+        { id: 2, numero: '10.00', nome: 'Capítulo 10' },
+        { id: 3, numero: '50.50', nome: 'Capítulo 50.5' },
+        { id: 4, numero: '12.25', nome: 'Extra' },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    const adapter = new ImperioDaBritanniaAdapter(new HostRateLimiter(10), transport);
+    const snap = await adapter.fetchWorkSnapshot('1471');
+    expect(snap.chapters.map((c) => [c.displayNumber, c.number, c.sourceChapterId])).toEqual([
+      ['0', 0, '1471:0.00'],
+      ['10', 10, '1471:10.00'],
+      ['12.25', 12.25, '1471:12.25'],
+      ['50.5', 50.5, '1471:50.50'],
+    ]);
+  });
+
+  it('sends Origin and Referer on egotoons image fetches and keeps hipertoon/egotoons concurrency bounded', () => {
+    const ego = new EgoToonsAdapter(new HostRateLimiter(10));
+    expect(ego.getImageHeaders()).toMatchObject({
+      Origin: 'https://egotoons.com',
+      Referer: 'https://egotoons.com/',
+    });
+    expect(SOURCE_CONCURRENCY_LIMITS.egotoons.maxPagesPerChapter).toBeLessThanOrEqual(4);
+    expect(SOURCE_CONCURRENCY_LIMITS.hipertoon.maxPagesPerChapter).toBeLessThanOrEqual(4);
+  });
+
+  it('retries 429 on hipertoon tRPC calls instead of failing immediately', async () => {
+    let calls = 0;
+    const transport: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url === 'https://hipertoon.com/') {
+        return new Response('<html></html>', { status: 200, headers: { 'set-cookie': 'sid=abc; Path=/' } });
+      }
+      calls++;
+      if (calls === 1) {
+        return new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '0' } });
+      }
+      return new Response(JSON.stringify({ result: { data: { json: { items: [] } } } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const adapter = new HipertoonAdapter(new HostRateLimiter(20), transport);
+    const res = await adapter.fetchUpdatedWorks(null);
+    expect(res.works).toEqual([]);
+    expect(calls).toBe(2);
+  });
+
+  it('keeps custom mock transport active for dropescan without invoking shell fallback', async () => {
+    const transport: typeof fetch = vi.fn(async () => new Response('Forbidden', { status: 403 }));
+    const adapter = new DropeScanAdapter(new HostRateLimiter(10), transport);
+    await expect(adapter.fetchUpdatedWorks(null)).rejects.toThrow(/HTTP 403/);
+  });
+});

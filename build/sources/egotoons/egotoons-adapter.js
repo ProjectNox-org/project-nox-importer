@@ -1,4 +1,4 @@
-import { HostRateLimiter } from '../../core/rate-limiter.js';
+import { HostRateLimiter, abortableDelay } from '../../core/rate-limiter.js';
 import { normalizeWorkStatus, parseChapterDisplayAndNumber, parseFlexibleDate, slugify, stripHtml } from '../common/html-utils.js';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 export class EgoToonsAdapter {
@@ -12,7 +12,7 @@ export class EgoToonsAdapter {
         this.rateLimiter = rateLimiter;
         this.transport = transport;
         this.rateLimiter.setHostRate('egotoons.com', 2.0, 4, 4);
-        this.rateLimiter.setHostRate('api.egotoons.com', 3.0, 6, 6);
+        this.rateLimiter.setHostRate('api.egotoons.com', 1.8, 3, 3);
     }
     get probeUrl() {
         return `${this.baseUrl}/api/obras.js?pagina=1&limite=1&ordenarPor=recentes`;
@@ -25,17 +25,30 @@ export class EgoToonsAdapter {
             'User-Agent': DEFAULT_UA,
             Accept: 'application/json, text/plain, */*',
             'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+            Origin: this.baseUrl,
             Referer: referer,
         };
     }
     async getJson(url, referer) {
         const host = new URL(url).host;
-        await this.rateLimiter.acquire(host);
-        const res = await this.transport(url, { headers: this.headers(referer), signal: AbortSignal.timeout(15_000) });
-        if (!res.ok)
-            throw new Error(`EgoToons HTTP ${res.status} from ${url}`);
-        this.rateLimiter.recordSuccess(host);
-        return (await res.json());
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            await this.rateLimiter.acquire(host);
+            const res = await this.transport(url, { headers: this.headers(referer), signal: AbortSignal.timeout(15_000) });
+            if (res.status === 429 && attempt === 1) {
+                this.rateLimiter.handle429(host, res.headers.get('Retry-After'), attempt);
+                try {
+                    await res.body?.cancel();
+                }
+                catch { }
+                await abortableDelay(900);
+                continue;
+            }
+            if (!res.ok)
+                throw new Error(`EgoToons HTTP ${res.status} from ${url}`);
+            this.rateLimiter.recordSuccess(host);
+            return (await res.json());
+        }
+        throw new Error(`EgoToons failed from ${url}`);
     }
     resolveUrl(pathOrUrl, base = this.baseUrl) {
         if (!pathOrUrl)
@@ -150,6 +163,14 @@ export class EgoToonsAdapter {
         }));
     }
     getImageHeaders() {
-        return { Referer: `${this.baseUrl}/`, 'User-Agent': DEFAULT_UA, Accept: 'image/avif,image/webp,image/*,*/*;q=0.8' };
+        return {
+            Origin: this.baseUrl,
+            Referer: `${this.baseUrl}/`,
+            'User-Agent': DEFAULT_UA,
+            Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+            'Sec-Fetch-Site': 'same-site',
+            'Sec-Fetch-Mode': 'no-cors',
+            'Sec-Fetch-Dest': 'image',
+        };
     }
 }

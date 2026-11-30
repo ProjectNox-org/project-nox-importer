@@ -6,7 +6,7 @@ import { SourceChapterSummary, SourceWorkDetails, SourceWorkSnapshot, SourceWork
 export class HqDeSexoAdapter extends HtmlSourceBase {
   constructor(rateLimiter?: HostRateLimiter, transport?: typeof fetch) {
     super(
-      { id: 'hqdesexo', name: 'HQ de Sexo', baseUrl: 'https://www.hqdesexo.com', rateLimitRps: 2.0 },
+      { id: 'hqdesexo', name: 'HQ de Sexo', baseUrl: 'https://www.hqdesexo.com', rateLimitRps: 3.0 },
       rateLimiter,
       transport,
     );

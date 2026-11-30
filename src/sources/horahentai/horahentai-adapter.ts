@@ -12,7 +12,7 @@ import { SourceChapterSummary, SourceWorkDetails, SourceWorkSnapshot, SourceWork
 export class HoraHentaiAdapter extends HtmlSourceBase {
   constructor(rateLimiter?: HostRateLimiter, transport?: typeof fetch) {
     super(
-      { id: 'horahentai', name: 'Hora Hentai', baseUrl: 'https://horahentai.com', rateLimitRps: 2.0 },
+      { id: 'horahentai', name: 'Hora Hentai', baseUrl: 'https://horahentai.com', rateLimitRps: 3.0 },
       rateLimiter,
       transport,
     );

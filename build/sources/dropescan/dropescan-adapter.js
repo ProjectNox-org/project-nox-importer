@@ -1,5 +1,6 @@
 import { HostRateLimiter } from '../../core/rate-limiter.js';
 import { normalizeWorkStatus, parseChapterDisplayAndNumber, parseFlexibleDate, slugify } from '../common/html-utils.js';
+import { fetchWithCurlFallback, curlAwareFetch } from '../common/html-source-base.js';
 import { canonicalChapterKey, chapterKind } from '../../lite/chapter-identity.js';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const PAGE_SIZE = 24;
@@ -21,7 +22,12 @@ export class DropeScanAdapter {
         return `${this.apiBase}/obras?limit=1&offset=0&sortBy=views`;
     }
     get admissionProbe() {
-        return { url: this.probeUrl, headers: this.headers(), expectedType: 'json' };
+        return {
+            url: this.probeUrl,
+            headers: this.headers(),
+            expectedType: 'json',
+            request: async () => (await curlAwareFetch(this.probeUrl, { headers: this.headers() }, this.transport, 10_000)).response,
+        };
     }
     headers() {
         return {
@@ -35,11 +41,11 @@ export class DropeScanAdapter {
     async getJson(url) {
         const host = new URL(url).host;
         await this.rateLimiter.acquire(host);
-        const res = await this.transport(url, { headers: this.headers(), signal: AbortSignal.timeout(15_000) });
+        const res = await fetchWithCurlFallback(url, { headers: this.headers() }, this.transport, 15_000);
         if (!res.ok)
             throw new Error(`DropeScan HTTP ${res.status} from ${url}`);
         this.rateLimiter.recordSuccess(host);
-        return (await res.json());
+        return JSON.parse(res.body);
     }
     resolveCover(work) {
         const banners = Array.isArray(work?.Banners) ? work.Banners : [];

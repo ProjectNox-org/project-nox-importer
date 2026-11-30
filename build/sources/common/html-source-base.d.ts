@@ -2,6 +2,24 @@ import { SourceAdapter, SourceChapterSummary, SourceWorkDetails, SourceWorkSnaps
 import { HostRateLimiter } from '../../core/rate-limiter.js';
 import { Logger } from '../../core/logger.js';
 export declare const DEFAULT_BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/**
+ * Drop-in `fetch` wrapper that falls back to system `curl` (OpenSSL TLS fingerprint)
+ * when live Node `fetch` hits a Cloudflare JA3/bot challenge (`403`/`503` + challenge markup).
+ * No-ops when a custom mock `transport` is injected (preserving unit tests).
+ */
+export declare function curlAwareFetch(url: string, init?: RequestInit, transport?: typeof fetch, timeoutMs?: number): Promise<{
+    status: number;
+    ok: boolean;
+    headers: Headers;
+    body: string;
+    response: Response;
+}>;
+export declare function fetchWithCurlFallback(url: string, init?: RequestInit, transport?: typeof fetch, timeoutMs?: number): Promise<{
+    status: number;
+    ok: boolean;
+    headers: Headers;
+    body: string;
+}>;
 export interface HtmlSourceOptions {
     id: string;
     name: string;

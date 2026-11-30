@@ -9,6 +9,7 @@ export declare class HentaiDaTiaAdapter extends HtmlSourceBase {
         headers: Record<string, string>;
         expectedType: "html";
         usableHtmlMarker: RegExp;
+        request: () => Promise<Response>;
     };
     private extractImgUrl;
     private parseListing;

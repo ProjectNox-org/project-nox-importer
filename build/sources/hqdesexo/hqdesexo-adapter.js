@@ -2,7 +2,7 @@ import { HtmlSourceBase } from '../common/html-source-base.js';
 import { decodeHtmlEntities, parseFlexibleDate, slugify, stripHtml } from '../common/html-utils.js';
 export class HqDeSexoAdapter extends HtmlSourceBase {
     constructor(rateLimiter, transport) {
-        super({ id: 'hqdesexo', name: 'HQ de Sexo', baseUrl: 'https://www.hqdesexo.com', rateLimitRps: 2.0 }, rateLimiter, transport);
+        super({ id: 'hqdesexo', name: 'HQ de Sexo', baseUrl: 'https://www.hqdesexo.com', rateLimitRps: 3.0 }, rateLimiter, transport);
     }
     get probeUrl() {
         return `${this.baseUrl}/`;

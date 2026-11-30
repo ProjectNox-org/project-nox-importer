@@ -1,5 +1,5 @@
 import { HostRateLimiter } from '../../core/rate-limiter.js';
-import { HtmlSourceBase } from '../common/html-source-base.js';
+import { HtmlSourceBase, curlAwareFetch } from '../common/html-source-base.js';
 import {
   decodeHtmlEntities,
   extractLargestSrcsetUrl,
@@ -25,7 +25,13 @@ export class HentaiDaTiaAdapter extends HtmlSourceBase {
   }
 
   get admissionProbe() {
-    return { url: this.probeUrl, headers: this.headers, expectedType: 'html' as const, usableHtmlMarker: /thumb-conteudo/i };
+    return {
+      url: this.probeUrl,
+      headers: this.headers,
+      expectedType: 'html' as const,
+      usableHtmlMarker: /thumb-conteudo/i,
+      request: async () => (await curlAwareFetch(this.probeUrl, { headers: this.headers }, this.transport, 10_000)).response,
+    };
   }
 
   private extractImgUrl(tag: string): string | null {

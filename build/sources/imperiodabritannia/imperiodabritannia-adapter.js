@@ -32,6 +32,19 @@ function chapterNumber(value) {
     return Number.isFinite(parsed) ? parsed : 0;
 }
 /**
+ * Império da Britannia's API serializes SQL `DECIMAL(n,2)` values as
+ * fixed-2-decimal strings (`"0.00"`, `"10.00"`, `"50.50"`, `"10.10"`).
+ * Normalize trailing fractional zeros so `"50.50"` aligns canonically with
+ * `"50.5"` across sources while keeping raw IDs for API requests.
+ */
+function normalizeImperioDisplayNumber(raw) {
+    const trimmed = raw.trim().replace(',', '.');
+    if (!/^\d+\.\d*0$/.test(trimmed))
+        return trimmed;
+    const parsed = Number.parseFloat(trimmed);
+    return Number.isFinite(parsed) ? String(parsed) : trimmed;
+}
+/**
  * Current implementation of the public MangoTheme API used by Sagrado
  * Império da Britannia. The token is an optional public cache hint exposed by
  * its own `env` asset; the adapter continues to work when that hint rotates.
@@ -320,9 +333,10 @@ export class ImperioDaBritanniaAdapter {
         const work = await this.work(sourceWorkId, true);
         const details = this.buildWorkDetails(work, sourceWorkId);
         const chapters = (work.capitulos || []).map((chapter) => {
-            const display = String(chapter.numero ?? chapter.id);
+            const rawDisplay = String(chapter.numero ?? chapter.id);
+            const display = normalizeImperioDisplayNumber(rawDisplay);
             return {
-                sourceChapterId: `${sourceWorkId}:${encodeURIComponent(display)}`,
+                sourceChapterId: `${sourceWorkId}:${encodeURIComponent(rawDisplay)}`,
                 displayNumber: display,
                 number: chapterNumber(display),
                 title: chapter.nome || chapter.title || undefined,
