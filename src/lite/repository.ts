@@ -2305,6 +2305,11 @@ export class LiteRepository {
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
           AND NOT ${adultWorkSqlPred}
+          AND EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
+            WHERE iwm_r.work_id = cw.id
+          )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 256
       ), candidate_normal_works AS (
@@ -2331,8 +2336,13 @@ export class LiteRepository {
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
           AND NOT ${adultWorkSqlPred}
+          AND EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
+            WHERE iwm_r.work_id = cw.id
+          )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 48
+        LIMIT 96
       ), candidate_normal_empty_works AS (
         SELECT rnew.work_key, rnew.work_id, rnew.next_run_at, rnew.last_claimed_at
         FROM raw_normal_empty_works rnew
@@ -2357,6 +2367,11 @@ export class LiteRepository {
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
           AND ${adultWorkSqlPred}
+          AND EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
+            WHERE iwm_r.work_id = cw.id
+          )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 400
       ), candidate_adult_works AS (
@@ -2383,14 +2398,19 @@ export class LiteRepository {
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
           AND ${adultWorkSqlPred}
+          AND EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
+            WHERE iwm_r.work_id = cw.id
+          )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 32
+        LIMIT 160
       ), candidate_adult_empty_works AS (
         SELECT raew.work_key, raew.work_id, raew.next_run_at, raew.last_claimed_at
         FROM raw_adult_empty_works raew
         CROSS JOIN runnable_source_arr rsa
         WHERE ${buildRunnableTaskFilterSql('raew.work_key', 'rcs.source = ANY(rsa.arr)')}
-        LIMIT 24
+        LIMIT 48
       ), pre_ranked_source_diverse AS (
         SELECT
           rw.work_key,
