@@ -3972,15 +3972,15 @@ export class ImporterLiteRuntime {
                     : excludedKey;
                 const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
                 const memoMap = (this.emptyTierClaimMemo ??= new Map());
-                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia'];
+                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans'];
                 const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
                     const baseExcl = useHardExcluded ? hardExcludedForMemo : excludedSources;
-                    const a1mNow = balancer.countInWindow('ADULT_18', 60_000);
-                    const a5mRate = balancer.ratePerMin('ADULT_18', 300_000);
-                    const n1mNow = balancer.countInWindow('NORMAL', 60_000);
+                    const a1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('ADULT_18', 60_000) : 0;
+                    const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
+                    const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
                     const reserveAdultMixed = cat === 'NORMAL'
-                        && (a1mNow < 15 || a5mRate < 12)
-                        && (n1mNow >= 8 || a1mNow < n1mNow)
+                        && (a1mNow < 13 || a5mRate < 11)
+                        && !(n1mNow < 5 && a1mNow >= 10)
                         && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                     const excl = reserveAdultMixed
                         ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
@@ -4014,7 +4014,9 @@ export class ImporterLiteRuntime {
                 // Keep P1-A strictly ahead of P1-B within each category, and exhaust fair-unsaturated sources across
                 // preferred/opposite categories before relaxing to hardExcluded caps. When preferredCat is <12/min
                 // in the last 60s, relax fairMaxChapters->maxChapters for P1-A before spilling workers to otherCat.
-                const prefUrgentLag = balancer.countInWindow(preferredCat, 60_000) < 15;
+                const prefUrgentLag = typeof balancer.countInWindow === 'function'
+                    ? balancer.countInWindow(preferredCat, 60_000) < 15
+                    : false;
                 task = await tryClaimCategoryTier(preferredCat, true, false);
                 if (!task && prefUrgentLag && hardExcludedForMemo.length < excludedSources.length) {
                     task = await tryClaimCategoryTier(preferredCat, true, true);
