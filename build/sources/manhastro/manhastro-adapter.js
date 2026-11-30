@@ -50,7 +50,7 @@ export class ManhastroAdapter {
     constructor(rateLimiter = new HostRateLimiter(2.0), transport = fetch) {
         this.rateLimiter = rateLimiter;
         this.transport = transport;
-        this.rateLimiter.setHostRate('api.manhastro.net', 1.4, 2, 1.8, 0.7);
+        this.rateLimiter.setHostRate('api.manhastro.net', 1.1, 2, 1.4, 0.5);
         this.rateLimiter.setHostRate('albums.manhastro.net', 12.0, 24, 24.0);
     }
     ensureCatalogLoaded() {
