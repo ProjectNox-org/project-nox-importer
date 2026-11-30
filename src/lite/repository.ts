@@ -2209,7 +2209,7 @@ export class LiteRepository {
           )
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
-          (COALESCE(sh.health, 'HEALTHY') IN ('DEGRADED', 'RATE_LIMITED')
+          (COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED'
            OR COALESCE(sh.consecutive_failures, 0) >= 2) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
@@ -2343,6 +2343,7 @@ export class LiteRepository {
           cw.id AS work_id,
           rw.next_run_at,
           rw.last_claimed_at,
+          ${adultWorkSqlPred} AS is_adult,
           iwm.source,
           row_number() OVER (
             PARTITION BY iwm.source, ${adultWorkSqlPred}
@@ -2362,11 +2363,20 @@ export class LiteRepository {
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
-      ), candidate_source_diverse_works AS (
-        SELECT pr.work_key, pr.work_id, pr.next_run_at, pr.last_claimed_at
+      ), eligible_source_diverse AS (
+        SELECT
+          pr.work_key,
+          pr.work_id,
+          pr.next_run_at,
+          pr.last_claimed_at,
+          row_number() OVER (PARTITION BY pr.source, pr.is_adult ORDER BY pr.rn ASC) AS rn2
         FROM pre_ranked_source_diverse pr
-        WHERE pr.rn <= 8
+        WHERE pr.rn <= 24
           AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
+      ), candidate_source_diverse_works AS (
+        SELECT esd.work_key, esd.work_id, esd.next_run_at, esd.last_claimed_at
+        FROM eligible_source_diverse esd
+        WHERE esd.rn2 <= 8
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
         UNION
@@ -2388,7 +2398,7 @@ export class LiteRepository {
             AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
           ) AS is_runnable,
-          (COALESCE(sh.health, 'HEALTHY') IN ('DEGRADED', 'RATE_LIMITED')
+          (COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED'
            OR COALESCE(sh.consecutive_failures, 0) >= 2) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
@@ -2887,13 +2897,14 @@ export class LiteRepository {
       }
       if (nextFocus.length < desiredSize) {
         const hasAnyP1ALeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.tier === 'P1_A');
-        const hasAnyNonSlowLeft = (category: PublicationCategory, sameCatP1ALeft: boolean) =>
+        const hasUnderCappedNonSlowLeft = (category: PublicationCategory, sameCatP1ALeft: boolean, passCap: number) =>
           remainingCandidates.some(
             (c) =>
               !selectedSet.has(c.workKey)
               && c.category === category
               && !isSlowCandidate(c)
-              && (!sameCatP1ALeft || c.tier === 'P1_A'),
+              && (!sameCatP1ALeft || c.tier === 'P1_A')
+              && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source))),
           );
         const strictFallbackCap = Math.max(3, maxPerSource);
         const relaxedFallbackCap = Math.min(4, Math.max(3, Math.ceil(desiredSize / 6)));
@@ -2925,7 +2936,7 @@ export class LiteRepository {
             if (chosen.isDegraded && (hasHealthyInCategory || (!isEmergencyPass && chosenSourceCount >= 1))) {
               continue;
             }
-            if (isSlow && (hasAnyNonSlowLeft(chosen.category, hasSameCatP1ALeft) || (!isEmergencyPass && chosenSourceCount >= Math.max(2, maxSlowPerSource)) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
+            if (isSlow && (hasUnderCappedNonSlowLeft(chosen.category, hasSameCatP1ALeft, maxSourceCap) || (!isEmergencyPass && chosenSourceCount >= Math.max(2, maxSlowPerSource)) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
               continue;
             }
             if (chosenSourceCount >= maxSourceCap) continue;
