@@ -2672,6 +2672,14 @@ export class LiteRepository {
       const prevMeta = this.p1FocusMeta.get(prevKey);
       const enteredAt = prevMeta?.enteredAt || now;
       if (
+        cand.isDegraded
+        && [...candidateByKey.values()].some(
+          (c) => !selectedSet.has(c.workKey) && c.category === cand.category && !c.isDegraded && c.tier === 'P1_A',
+        )
+      ) {
+        continue;
+      }
+      if (
         hasUnrepresentedHealthyCandidate
         && rotatedOutCount < 2
         && prevMeta?.enteredAt

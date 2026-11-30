@@ -5,6 +5,7 @@ import { HipertoonAdapter } from '../src/sources/hipertoon/hipertoon-adapter.js'
 import { DropeScanAdapter } from '../src/sources/dropescan/dropescan-adapter.js';
 import { NeoToonsAdapter } from '../src/sources/neotoons/neotoons-adapter.js';
 import { MangoToonsAdapter } from '../src/sources/mangotoons/mangotoons-adapter.js';
+import { ManhastroAdapter } from '../src/sources/manhastro/manhastro-adapter.js';
 import { LiteRepository } from '../src/lite/repository.js';
 import { SOURCE_CONCURRENCY_LIMITS } from '../src/core/concurrency.js';
 import { HostRateLimiter } from '../src/core/rate-limiter.js';
@@ -210,5 +211,70 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(snap.focusWorkCount).toBe(24);
     expect(snap.focusSources.manhastro || 0).toBeLessThanOrEqual(4);
     expect(snap.focusContentRatings.ADULT_18).toBeGreaterThanOrEqual(10);
+  });
+
+  it('evicts degraded retained focus works when healthy same-category P1-A alternatives exist and caps mangotoons/manhastro bursts', async () => {
+    const healthyCandidates = Array.from({ length: 5 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-00000000a00${idx + 2}`,
+      work_id: `00000000-0000-4000-8000-00000000a00${idx + 2}`,
+      remaining_chapters: 10,
+      oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+      content_rating: 'ADULT_18',
+      age_rating: 18,
+      pub_chapter_count: 5,
+      runnable_sources: [`hanamiheaven`, `cerisescans`, `hentaihome`, `hipercool`, `cafecomyaoi`].slice(idx, idx + 1),
+      healthy_runnable_sources: [`hanamiheaven`, `cerisescans`, `hentaihome`, `hipercool`, `cafecomyaoi`].slice(idx, idx + 1),
+      has_recorded_routes: true,
+    }));
+    const mockDb = {
+      query: async (sql: string) => {
+        if (sql.includes('pinned_focus_works')) {
+          return {
+            rows: [
+              { work_key: 'work:00000000-0000-4000-8000-00000000a001' },
+            ],
+          };
+        }
+        if (sql.includes('WITH current_focus_works AS')) {
+          return {
+            rows: [
+              {
+                work_key: 'work:00000000-0000-4000-8000-00000000a001',
+                work_id: '00000000-0000-4000-8000-00000000a001',
+                remaining_chapters: 10,
+                oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+                content_rating: 'ADULT_18',
+                age_rating: 18,
+                pub_chapter_count: 5,
+                runnable_sources: ['mrtenzus'],
+                healthy_runnable_sources: [],
+                has_recorded_routes: true,
+              },
+              ...healthyCandidates,
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 5,
+      maxPerSource: 2,
+    });
+    expect(snap.focusWorkKeys).not.toContain('work:00000000-0000-4000-8000-00000000a001');
+    expect(snap.focusWorkKeys.length).toBe(5);
+
+    const mangoLimiter = new HostRateLimiter(2.0);
+    new MangoToonsAdapter(mangoLimiter);
+    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(2.2);
+    for (let i = 0; i < 60; i++) mangoLimiter.recordSuccess('cdn.mangotoons.com');
+    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(2.8);
+
+    const manhastroLimiter = new HostRateLimiter(2.0);
+    new ManhastroAdapter(manhastroLimiter);
+    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(1.4);
+    for (let i = 0; i < 60; i++) manhastroLimiter.recordSuccess('api.manhastro.net');
+    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(1.8);
   });
 });
