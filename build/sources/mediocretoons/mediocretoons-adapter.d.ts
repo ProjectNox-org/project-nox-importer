@@ -26,13 +26,18 @@ export declare class MediocreToonsAdapter implements SourceAdapter {
     private readonly cdnUrl;
     private readonly apiHost;
     private readonly explicitToken?;
+    private dynamicToken;
+    private dynamicRefreshToken;
+    private loginInflight;
     private resolvedAuthMode;
     private readonly logger;
     lastRateLimitHeaders: Record<string, string>;
     lastAuthMethodUsed: MediocreAuthMode | null;
     constructor(rateLimiter?: HostRateLimiter, transport?: typeof fetch, options?: MediocreAdapterOptions);
     private getToken;
+    private hasCredentialsConfigured;
     hasTokenConfigured(): boolean;
+    private ensureToken;
     getActiveAuthMode(): MediocreAuthMode;
     private buildApiHeaders;
     readonly admissionProbe: SourceAdapter['admissionProbe'];
