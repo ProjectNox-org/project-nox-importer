@@ -3716,6 +3716,7 @@ export class ImporterLiteRuntime {
                 }
                 let task = null;
                 let admissionAcquired = false;
+                let trackedClaimTaskId = null;
                 try {
                     if (!this.chapterAdmissionGate.tryAcquire()) {
                         telemetryCollector.setSlotState(slotIndex, 'WAITING_BARRIER', 'operator-chapter-cap');
@@ -3725,8 +3726,19 @@ export class ImporterLiteRuntime {
                     admissionAcquired = true;
                     telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB');
                     task = await this.claimNext(workerId, true);
+                    if (task && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH')) {
+                        const rawSrc = String(task.payload?.source || task.checkpoint?.selectedSource || '').trim();
+                        if (rawSrc) {
+                            trackedClaimTaskId = task.id;
+                            this.inFlightClaimSourceByTaskId.set(task.id, rawSrc);
+                        }
+                    }
                 }
                 catch (error) {
+                    if (trackedClaimTaskId) {
+                        this.inFlightClaimSourceByTaskId.delete(trackedClaimTaskId);
+                        trackedClaimTaskId = null;
+                    }
                     // The admission permit protects a claimed chapter, never a failed
                     // claim attempt.  Preserve the old finally guarantee when YSQL
                     // rejects the short durable claim.
@@ -3740,7 +3752,6 @@ export class ImporterLiteRuntime {
                     this.claimGate.release();
                 }
                 let activeCategory = null;
-                let trackedClaimTaskId = null;
                 try {
                     if (!task) {
                         if (this.lastClaimFilteredByExclusions) {
@@ -3762,11 +3773,6 @@ export class ImporterLiteRuntime {
                         }
                         if (activeCategory)
                             this.getCategoryBalancer().acquireActive(activeCategory);
-                        const rawSrc = String(task.payload?.source || task.checkpoint?.selectedSource || '').trim();
-                        if (rawSrc) {
-                            trackedClaimTaskId = task.id;
-                            this.inFlightClaimSourceByTaskId.set(task.id, rawSrc);
-                        }
                     }
                     telemetryCollector.setSlotState(slotIndex, task.taskType === 'IMPORT_CHAPTER' ? 'ACTIVE_DOWNLOAD' : task.taskType === 'PUBLISH' ? 'ACTIVE_DB' : 'ACTIVE_SOURCE', task.taskType);
                     this.setWorkerLiveness(workerId, task.taskType === 'PUBLISH' ? 'PUBLISH' : task.taskType === 'IMPORT_CHAPTER' ? 'DOWNLOAD' : 'FETCH', task);

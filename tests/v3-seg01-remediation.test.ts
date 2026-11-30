@@ -482,4 +482,98 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(snap.focusContentRatings.ADULT_18).toBe(12);
     expect(snap.focusContentRatings.GENERAL).toBe(12);
   });
+
+  it('attaches checkpoint.selectedSource in claim() when payload.source is null and caps manhastro in Pass 4', async () => {
+    const mockClaimDb = {
+      query: async (sql: string) => {
+        if (sql.includes('importer_lite_claim_task_focused')) {
+          return {
+            rows: [
+              {
+                id: '11111111-1111-4111-8111-111111111111',
+                task_type: 'IMPORT_CHAPTER',
+                work_key: 'work:22222222-2222-4222-8222-222222222222',
+                work_id: '22222222-2222-4222-8222-222222222222',
+                chapter_key: 'pt-br|default|chapter|10|-',
+                priority: 2,
+                state: 'RUNNING',
+                payload: { source: null },
+                checkpoint: {},
+                attempts: 0,
+                max_attempts: 5,
+                next_run_at: new Date().toISOString(),
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM public.importer_lite_chapter_sources cs')) {
+          return { rows: [{ source: 'manhastro' }] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const claimRepo = new LiteRepository(mockClaimDb, mockClaimDb);
+    const claimed = await claimRepo.claim('worker-1', 120, { preferredCategory: 'ADULT_18', preferFocus: true });
+    expect(claimed?.checkpoint?.selectedSource).toBe('manhastro');
+
+    const manhastroAdult = Array.from({ length: 12 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-0000000040${idx.toString().padStart(2, '0')}`,
+      work_id: `00000000-0000-4000-8000-0000000040${idx.toString().padStart(2, '0')}`,
+      remaining_chapters: 50,
+      oldest_task_at: new Date(Date.now() - 900_000).toISOString(),
+      content_rating: 'ADULT_18',
+      age_rating: 18,
+      pub_chapter_count: 10,
+      runnable_sources: ['manhastro'],
+      healthy_runnable_sources: ['manhastro'],
+      has_recorded_routes: true,
+    }));
+    const diverseAdult = ['mangotoons', 'mangaflix', 'pizzariascan', 'imperiodabritannia'].flatMap((src, sIdx) =>
+      Array.from({ length: 3 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-000000005${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-000000005${sIdx}${idx}0`,
+        remaining_chapters: 20,
+        oldest_task_at: new Date(Date.now() - 300_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 10,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const normalWorks = ['covenscan', 'nexus', 'animy', 'taimumangas'].flatMap((src, sIdx) =>
+      Array.from({ length: 3 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-000000006${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-000000006${sIdx}${idx}0`,
+        remaining_chapters: 20,
+        oldest_task_at: new Date(Date.now() - 300_000).toISOString(),
+        content_rating: 'GENERAL',
+        age_rating: 12,
+        pub_chapter_count: 10,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const mockFocusDb = {
+      query: async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) {
+          return { rows: [...manhastroAdult, ...diverseAdult, ...normalWorks] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const focusRepo = new LiteRepository(mockFocusDb, mockFocusDb);
+    const snap = await focusRepo.refreshP1FocusGroup({
+      targetSize: 24,
+      maxPerSource: 2,
+      categoryCaps: { normal: 12, adult: 12 },
+    });
+    expect(snap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
+    expect(snap.focusContentRatings.ADULT_18).toBe(12);
+    expect(snap.focusContentRatings.GENERAL).toBe(12);
+  });
 });
