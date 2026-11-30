@@ -4092,8 +4092,7 @@ export class ImporterLiteRuntime {
             const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
             if (hardExcluded.length < excludedSources.length) {
               activeExcluded = hardExcluded;
-              claimed = await claimFocusPool(tierFocusKeys, hardExcluded, cat);
-              if (claimed) return claimed;
+              // Unfocused call with preferFocus=true already tries catFocusKeys first before v_pass=2.
               claimed = await claimUnfocusedCategory(cat, requireP1A, hardExcluded);
               if (claimed) return claimed;
             }

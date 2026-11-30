@@ -1787,8 +1787,8 @@ export class LiteExecutor {
         lastError = error;
         const errMessage = String((error as any)?.message || '');
         const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
-        const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN)/.test(errMessage)
-          || /Cada página deve ter no máximo|Formato não permitido/.test(errMessage);
+        const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA)/.test(errMessage)
+          || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
         const isFallbackableContentOrUploadError =
           !isLeaseLost &&
           hasAlternativeFallback &&
