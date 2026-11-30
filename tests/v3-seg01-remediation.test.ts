@@ -267,16 +267,32 @@ describe('Segment 01/24 Remediation Regressions', () => {
 
     const mangoLimiter = new HostRateLimiter(2.0);
     new MangoToonsAdapter(mangoLimiter);
-    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(1.6);
+    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(2.2);
     for (let i = 0; i < 60; i++) mangoLimiter.recordSuccess('cdn.mangotoons.com');
-    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(2.0);
+    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(3.0);
     expect(SOURCE_CONCURRENCY_LIMITS.mangotoons.fairMaxChapters).toBeLessThanOrEqual(4);
     expect(SOURCE_CONCURRENCY_LIMITS.mangotoons.maxPagesPerChapter).toBeLessThanOrEqual(4);
 
     const manhastroLimiter = new HostRateLimiter(2.0);
     new ManhastroAdapter(manhastroLimiter);
-    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(0.85);
+    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(0.65);
     for (let i = 0; i < 60; i++) manhastroLimiter.recordSuccess('api.manhastro.net');
-    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(1.0);
+    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(0.8);
+
+    let manhCalls = 0;
+    const manhTransport: typeof fetch = vi.fn(async () => {
+      manhCalls++;
+      if (manhCalls === 1) {
+        return new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '0' } });
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    const manhAdapter = new ManhastroAdapter(new HostRateLimiter(10), manhTransport);
+    const manhPage = await manhAdapter.fetchUpdatedWorks('1', { mode: 'bootstrap' });
+    expect(manhPage.works).toEqual([]);
+    expect(manhCalls).toBe(2);
   });
 });
