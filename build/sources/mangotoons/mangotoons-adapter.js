@@ -42,8 +42,8 @@ export class MangoToonsAdapter {
         this.rateLimiter = rateLimiter;
         this.transport = transport;
         this.rateLimiter.setHostRate('api.mangotoons.com', 2.0, 4, 4.0);
-        // Keep CDN safely below the ~2 req/s upstream 429 threshold with burst=2.
-        this.rateLimiter.setHostRate('cdn.mangotoons.com', 1.6, 2, 2.0, 1.0);
+        // Keep CDN below the ~3 req/s upstream 429 threshold with burst=2 and maxPagesPerChapter=4.
+        this.rateLimiter.setHostRate('cdn.mangotoons.com', 2.2, 2, 3.0, 1.2);
         if (process.env.MANGOTOONS_TOKEN) {
             this.token = process.env.MANGOTOONS_TOKEN;
         }

@@ -50,7 +50,7 @@ export class ManhastroAdapter {
     constructor(rateLimiter = new HostRateLimiter(2.0), transport = fetch) {
         this.rateLimiter = rateLimiter;
         this.transport = transport;
-        this.rateLimiter.setHostRate('api.manhastro.net', 0.85, 1, 1.0, 0.4);
+        this.rateLimiter.setHostRate('api.manhastro.net', 0.65, 1, 0.8, 0.35);
         this.rateLimiter.setHostRate('albums.manhastro.net', 12.0, 24, 24.0);
     }
     ensureCatalogLoaded() {
@@ -116,12 +116,12 @@ export class ManhastroAdapter {
                 });
                 if (response.status === 429) {
                     const retryAfter = response.headers.get('Retry-After');
-                    // A source-level 429 is already a durable Lite retry boundary. Do
-                    // not issue the remaining adapter retries immediately: doing so
-                    // ignores the limiter's just-recorded cooldown, burns provider
-                    // budget and holds a chapter slot while every peer waits. Propagate
-                    // the exact bounded cooldown to the executor instead.
                     const retryAfterSeconds = this.rateLimiter.handle429(parsedUrl.host, retryAfter, attempts);
+                    if (retryAfterSeconds <= 5 && attempts < maxAttempts) {
+                        await new Promise((r) => setTimeout(r, Math.max(250, Math.round(retryAfterSeconds * 1000) + 250)));
+                        await this.rateLimiter.acquire(parsedUrl.host);
+                        continue;
+                    }
                     const error = new Error(`Rate limit reached (HTTP 429) for ${parsedUrl.host}`);
                     error.status = 429;
                     error.retryAfter = retryAfterSeconds;
