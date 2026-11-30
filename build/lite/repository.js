@@ -1777,37 +1777,47 @@ export class LiteRepository {
             && !task.checkpoint?.selectedSource
             && task.workId
             && task.chapterKey) {
-            try {
-                const sourceHintRes = await this.db.query(`SELECT cs.source
-           FROM public.importer_lite_chapter_sources cs
-           JOIN public.importer_sources s ON s.id = cs.source
-           LEFT JOIN public.importer_lite_source_health sh ON sh.source = cs.source
-           WHERE cs.work_id = $1
-             AND cs.canonical_chapter_key = $2
-             AND cs.confirmed = true
-             AND COALESCE(cs.has_chapter, true) = true
-             AND s.enabled = true
-             AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
-             AND COALESCE(s.chapter_ingestion_enabled, true) = true
-           ORDER BY (
-             (s.cooldown_until IS NULL OR s.cooldown_until <= now())
-             AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED', 'RATE_LIMITED')
-             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
-             AND COALESCE(sh.consecutive_failures, 0) < 2
-           ) DESC,
-           cs.source_rank ASC,
-           cs.source ASC
-           LIMIT 1`, [task.workId, task.chapterKey]);
-                const resolvedSource = String(sourceHintRes.rows?.[0]?.source || '').trim();
-                if (resolvedSource) {
-                    task.checkpoint = {
-                        ...(task.checkpoint || {}),
-                        selectedSource: resolvedSource,
-                    };
-                }
+            const cachedFocusSource = this.p1FocusMeta.get(task.workKey)?.source;
+            if (cachedFocusSource
+                && !(options?.excludedSources && options.excludedSources.includes(cachedFocusSource))) {
+                task.checkpoint = {
+                    ...(task.checkpoint || {}),
+                    selectedSource: cachedFocusSource,
+                };
             }
-            catch {
-                // Non-fatal: executor resolves source dynamically if hint query fails.
+            else {
+                try {
+                    const sourceHintRes = await this.db.query(`SELECT cs.source
+             FROM public.importer_lite_chapter_sources cs
+             JOIN public.importer_sources s ON s.id = cs.source
+             LEFT JOIN public.importer_lite_source_health sh ON sh.source = cs.source
+             WHERE cs.work_id = $1
+               AND cs.canonical_chapter_key = $2
+               AND cs.confirmed = true
+               AND COALESCE(cs.has_chapter, true) = true
+               AND s.enabled = true
+               AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+               AND COALESCE(s.chapter_ingestion_enabled, true) = true
+             ORDER BY (
+               (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+               AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED', 'RATE_LIMITED')
+               AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+               AND COALESCE(sh.consecutive_failures, 0) < 2
+             ) DESC,
+             cs.source_rank ASC,
+             cs.source ASC
+             LIMIT 1`, [task.workId, task.chapterKey]);
+                    const resolvedSource = String(sourceHintRes.rows?.[0]?.source || '').trim();
+                    if (resolvedSource) {
+                        task.checkpoint = {
+                            ...(task.checkpoint || {}),
+                            selectedSource: resolvedSource,
+                        };
+                    }
+                }
+                catch {
+                    // Non-fatal: executor resolves source dynamically if hint query fails.
+                }
             }
         }
         if (task && task.priority === 'P1' && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH')) {
@@ -1969,7 +1979,7 @@ export class LiteRepository {
           AND p1_completed = false
           AND p1_blocked = false
         ORDER BY p1_cohort_pinned_at ASC
-        LIMIT 24
+        LIMIT 36
       `);
             for (const r of pinnedRes.rows || []) {
                 if (r.work_key)

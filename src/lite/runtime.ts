@@ -1985,15 +1985,15 @@ export class ImporterLiteRuntime {
     const measuredBottleneck = (this.sourceMetadataPool.waitingCount || 0) > 3
       || this.hasSustainedSourceMetadataPoolPressure();
     const effectiveCap = Math.max(8, this.chapterAdmissionGate.capacity || this.chapterWorkerCapacity || 10);
-    // Keep at least 16 focus works (8 NORMAL + 8 ADULT_18) even under metadata pressure
-    // so neither category starves below 10 chapters/minute.
-    const targetSize = measuredBottleneck ? 16 : Math.max(16, Math.min(24, effectiveCap + 2));
+    // Keep at least 20 focus works (10 NORMAL + 10 ADULT_18) and up to 36 at 24 workers
+    // so neither category exhausts focus slots or drops into slow unfocused scans.
+    const targetSize = measuredBottleneck ? 20 : Math.max(20, Math.min(36, effectiveCap + 12));
     const catSnap = this.getCategoryBalancer().getSnapshot();
     const categoryCaps = (() => {
       if (targetSize < 8) return { normal: 3, adult: 4 };
       const half = Math.floor(targetSize / 2);
-      const minCatFloor = targetSize >= 20 ? 10 : Math.max(3, half - 2);
-      const minor = Math.max(minCatFloor, half - 2);
+      const minCatFloor = targetSize >= 20 ? Math.max(10, Math.floor(targetSize * 0.42)) : Math.max(3, half - 2);
+      const minor = Math.max(minCatFloor, half - 3);
       const major = Math.max(4, targetSize - minor);
       const slightMinor = Math.max(minCatFloor, half - 1);
       const slightMajor = Math.max(4, targetSize - slightMinor);
@@ -3839,7 +3839,7 @@ export class ImporterLiteRuntime {
         }
         if (!this.claimGate.tryAcquire()) {
           telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB', 'claim-serialization');
-          await sleep(100 + Math.floor(Math.random() * 100));
+          await sleep(25 + Math.floor(Math.random() * 25));
           continue;
         }
         let task: LiteTask | null = null;
