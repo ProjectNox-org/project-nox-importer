@@ -2243,13 +2243,23 @@ export class ImporterLiteRuntime {
        FROM importer_sources s
        LEFT JOIN importer_lite_source_health health ON health.source=s.id
        WHERE s.enabled=true AND s.status IN ('ACTIVE','COOLDOWN','DEGRADED','PROBING')
-         AND ((s.status='ACTIVE' AND s.blocked_reason IS NOT NULL)
+         AND ((s.status='ACTIVE' AND (
+             s.blocked_reason IS NOT NULL
+             OR (
+               COALESCE(health.consecutive_failures,0) >= 4
+               AND COALESCE(health.consecutive_failures,0) < 25
+               AND (health.cooldown_until IS NULL OR health.cooldown_until<=now())
+             )
+           ))
            OR (s.status IN ('COOLDOWN','DEGRADED','PROBING')
              AND (s.cooldown_until IS NULL OR s.cooldown_until<=now())))
          AND COALESCE(health.health,'HEALTHY') NOT IN ('BROKEN','DISABLED')
          AND (health.cooldown_until IS NULL OR health.cooldown_until<=now())
          AND (s.last_health_check_at IS NULL OR s.last_health_check_at<=now()-interval '5 minutes')
-       ORDER BY s.last_health_check_at NULLS FIRST,s.id LIMIT 1`,
+       ORDER BY CASE WHEN COALESCE(health.consecutive_failures,0) < 20 THEN 0 ELSE 1 END,
+         health.cooldown_until NULLS FIRST,
+         s.last_health_check_at NULLS FIRST,
+         s.id LIMIT 1`,
     );
     const source = selected.rows[0];
     if (!source) return;

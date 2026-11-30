@@ -1009,4 +1009,146 @@ describe('Segment 01/24 Remediation Regressions', () => {
     // Healthy ADULT_18 P1_B works (hanamiheaven, nhentaibr, hentaihome) must be admitted despite remaining degraded littletyrant P1_A!
     expect((snap.focusSources.hanamiheaven || 0) + (snap.focusSources.nhentaibr || 0) + (snap.focusSources.hentaihome || 0)).toBeGreaterThanOrEqual(6);
   });
+
+  it('caps emergency focus ceiling and ignores unattributed P1_A so healthy ADULT_18 P1_B fills 36/36 focus without deficit', async () => {
+    const rows: any[] = [];
+    for (let i = 0; i < 18; i++) {
+      const id = `00000000-0000-4000-7000-${String(100 + i).padStart(12, '0')}`;
+      rows.push({
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: 30,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 5,
+        runnable_sources: ['mangaflix'],
+        healthy_runnable_sources: ['mangaflix'],
+        has_recorded_routes: true,
+        work_kind: 'MANHWA',
+        content_rating: 'GENERAL',
+        age_rating: 0,
+        genres: ['action'],
+        views_total: 100,
+      });
+    }
+    for (let i = 0; i < 2; i++) {
+      const id = `00000000-0000-4000-7100-${String(200 + i).padStart(12, '0')}`;
+      rows.push({
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: 10,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 1,
+        runnable_sources: [],
+        healthy_runnable_sources: [],
+        has_recorded_routes: false,
+        work_kind: 'MANGA',
+        content_rating: 'GENERAL',
+        age_rating: 0,
+        genres: ['drama'],
+        views_total: 50,
+      });
+    }
+    const normalSources = ['mangotoons', 'nexus', 'covenscan', 'animy', 'manhastro'];
+    for (let i = 0; i < 10; i++) {
+      const id = `00000000-0000-4000-7200-${String(300 + i).padStart(12, '0')}`;
+      const src = normalSources[i % normalSources.length];
+      rows.push({
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: 40,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 0,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+        work_kind: 'MANHWA',
+        content_rating: 'GENERAL',
+        age_rating: 0,
+        genres: ['fantasy'],
+        views_total: 80,
+      });
+    }
+    const adultSources = ['nhentaibr', 'hentaihome', 'hentaitokyo', 'mundohentai'];
+    for (let i = 0; i < 18; i++) {
+      const id = `00000000-0000-4000-7300-${String(400 + i).padStart(12, '0')}`;
+      const src = adultSources[i % adultSources.length];
+      rows.push({
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: 30,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 0,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+        work_kind: 'MANHWA',
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        genres: ['hentai', 'pornhwa'],
+        views_total: 60,
+      });
+    }
+
+    const dbMock = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) return { rows };
+        return { rows: [] };
+      }),
+    };
+    const repo = new LiteRepository(dbMock as any, dbMock as any);
+
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 36,
+      maxPerSource: 4,
+      categoryCaps: { normal: 18, adult: 18 },
+    });
+    expect(snap.focusWorkCount).toBe(36);
+    expect(snap.deficitSlots).toBe(0);
+    expect((snap.focusSources.mangaflix || 0)).toBeLessThanOrEqual(8);
+    expect(
+      (snap.focusSources.nhentaibr || 0)
+      + (snap.focusSources.hentaihome || 0)
+      + (snap.focusSources.hentaitokyo || 0)
+      + (snap.focusSources.mundohentai || 0),
+    ).toBeGreaterThanOrEqual(16);
+  });
+
+  it('probes and recovers ACTIVE sources with expired cooldown and consecutive_failures >= 4', async () => {
+    const queries: string[] = [];
+    const poolMock = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        queries.push(sql);
+        if (sql.includes('FROM importer_sources s') && sql.includes('LIMIT 1')) {
+          return {
+            rows: [{ id: 'hanamiheaven', name: 'Hanami Heaven', status: 'ACTIVE', base_url: 'https://hanamiheaven.org' }],
+          };
+        }
+        if (sql.includes("UPDATE importer_sources") && sql.includes("SET status='PROBING'")) {
+          return { rowCount: 1, rows: [{ id: 'hanamiheaven' }] };
+        }
+        return { rowCount: 1, rows: [] };
+      }),
+    };
+    const rt: any = Object.create(ImporterLiteRuntime.prototype);
+    rt.isRuntimeLeader = true;
+    rt.lastSourceRecoveryProbeAt = 0;
+    rt.pool = poolMock;
+    rt.registry = new Map([['hanamiheaven', { key: 'hanamiheaven' }]]);
+    rt.sourceAdmissionGate = {
+      executeProdProbe: vi.fn().mockResolvedValue({
+        overallStatus: 'PASS',
+        stages: [{ stage: 'CATALOG', status: 'PASS', httpStatus: 200, durationMs: 42 }],
+      }),
+    };
+    rt.queue = {
+      invalidateSourcePolicyCache: vi.fn(),
+      recordSourceSuccess: vi.fn().mockResolvedValue(undefined),
+    };
+    rt.logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    await rt.probeDueSourceRecovery();
+
+    expect(queries[0]).toContain('COALESCE(health.consecutive_failures,0) >= 4');
+    expect(rt.queue.recordSourceSuccess).toHaveBeenCalledWith('hanamiheaven');
+  });
 });

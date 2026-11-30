@@ -2796,16 +2796,18 @@ export class LiteRepository {
     const remainingCandidates = [...candidateByKey.values()].filter((c) => !selectedSet.has(c.workKey));
     const isSlowCandidate = (c: { source: string; isDegraded: boolean }): boolean =>
       Boolean(isSingleLaneOrSlowSource(c.source) || c.isDegraded);
+    const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
     const maxCohortSourceCeiling = (source: string): number => {
       if (desiredSize >= 20 && source === 'manhastro') return 3;
       if (desiredSize >= 20 && source === 'mrtenzus') return 1;
       if (source === 'mangotoons') return Math.max(4, maxPerSource);
       if (source === 'universohentai') return Math.max(2, maxPerSource);
-      return desiredSize;
+      return maxEmergencySourceCeiling;
     };
     const isCohortHealthySelectable = (c: { workKey: string; source: string; isDegraded: boolean }): boolean =>
       !selectedSet.has(c.workKey)
       && !c.isDegraded
+      && c.source !== 'unattributed'
       && (sourceCounts.get(c.source) || 0) < maxCohortSourceCeiling(c.source);
     const healthyP1AByCategory: Record<PublicationCategory, boolean> = {
       NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
