@@ -3,6 +3,8 @@ import { ImperioDaBritanniaAdapter } from '../src/sources/imperiodabritannia/imp
 import { EgoToonsAdapter } from '../src/sources/egotoons/egotoons-adapter.js';
 import { HipertoonAdapter } from '../src/sources/hipertoon/hipertoon-adapter.js';
 import { DropeScanAdapter } from '../src/sources/dropescan/dropescan-adapter.js';
+import { NeoToonsAdapter } from '../src/sources/neotoons/neotoons-adapter.js';
+import { MangoToonsAdapter } from '../src/sources/mangotoons/mangotoons-adapter.js';
 import { LiteRepository } from '../src/lite/repository.js';
 import { SOURCE_CONCURRENCY_LIMITS } from '../src/core/concurrency.js';
 import { HostRateLimiter } from '../src/core/rate-limiter.js';
@@ -132,6 +134,81 @@ describe('Segment 01/24 Remediation Regressions', () => {
       sourceTiers: tiers,
     });
     expect(snap.focusWorkCount).toBe(24);
+    expect(snap.focusContentRatings.ADULT_18).toBeGreaterThanOrEqual(10);
+  });
+
+  it('provides Origin/Referer/Sec-Fetch image headers on neotoons and bounds neotoons/mangotoons CDN rate limits', () => {
+    const rl = new HostRateLimiter(12);
+    const neo = new NeoToonsAdapter(rl);
+    expect(neo.getImageHeaders()).toMatchObject({
+      Origin: 'https://neotoons.com.br',
+      Referer: 'https://neotoons.com.br/',
+      'Sec-Fetch-Site': 'same-site',
+    });
+    expect(SOURCE_CONCURRENCY_LIMITS.neotoons.maxPagesPerChapter).toBeLessThanOrEqual(4);
+
+    const mangoRl = new HostRateLimiter(12);
+    new MangoToonsAdapter(mangoRl);
+    expect(mangoRl.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(4);
+    for (let i = 0; i < 60; i++) mangoRl.recordSuccess('cdn.mangotoons.com');
+    expect(mangoRl.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(5.5);
+  });
+
+  it('prevents a single non-slow or slow source from monopolizing a 24-work cohort while keeping >=10 Adult works', async () => {
+    const dominantManhastro = Array.from({ length: 14 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-0000000090${String(idx).padStart(2, '0')}`,
+      work_id: `00000000-0000-4000-8000-0000000090${String(idx).padStart(2, '0')}`,
+      remaining_chapters: 30,
+      oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+      content_rating: 'GENERAL',
+      age_rating: 12,
+      pub_chapter_count: 5,
+      runnable_sources: ['manhastro'],
+      has_recorded_routes: true,
+    }));
+    const otherNormal = ['nexus', 'covenscan', 'animy', 'fenixproject', 'gomangas', 'montetai'].flatMap((src, sIdx) =>
+      Array.from({ length: 2 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-0000000091${sIdx}${idx}`,
+        work_id: `00000000-0000-4000-8000-0000000091${sIdx}${idx}`,
+        remaining_chapters: 20,
+        oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+        content_rating: 'GENERAL',
+        age_rating: 12,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const adultPool = ['hanamiheaven', 'cerisescans', 'hipertoon', 'mundohentai', 'cafecomyaoi', 'mangotoons'].flatMap((src, sIdx) =>
+      Array.from({ length: 2 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-0000000092${sIdx}${idx}`,
+        work_id: `00000000-0000-4000-8000-0000000092${sIdx}${idx}`,
+        remaining_chapters: 20,
+        oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const mockDb = {
+      query: async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) {
+          return { rows: [...dominantManhastro, ...otherNormal, ...adultPool] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 24,
+      maxPerSource: 2,
+      categoryCaps: { normal: 17, adult: 7 },
+      sourceTiers: new Map([['mangotoons', 'SLOW'], ['hanamiheaven', 'FAST']]),
+    });
+    expect(snap.focusWorkCount).toBe(24);
+    expect(snap.focusSources.manhastro || 0).toBeLessThanOrEqual(4);
     expect(snap.focusContentRatings.ADULT_18).toBeGreaterThanOrEqual(10);
   });
 });

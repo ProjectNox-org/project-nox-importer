@@ -47,7 +47,8 @@ export class MangoToonsAdapter implements SourceAdapter {
     private transport: typeof fetch = fetch
   ) {
     this.rateLimiter.setHostRate('api.mangotoons.com', 2.0, 4, 4.0);
-    this.rateLimiter.setHostRate('cdn.mangotoons.com', 12.0, 24, 24.0);
+    // Keep CDN below the 6 req/s upstream 429 cliff to eliminate 3s backoff stalls.
+    this.rateLimiter.setHostRate('cdn.mangotoons.com', 3.5, 6, 5.5, 1.5);
 
     if (process.env.MANGOTOONS_TOKEN) {
       this.token = process.env.MANGOTOONS_TOKEN;

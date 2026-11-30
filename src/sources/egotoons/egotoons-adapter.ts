@@ -15,8 +15,8 @@ export class EgoToonsAdapter implements SourceAdapter {
     private readonly rateLimiter: HostRateLimiter = new HostRateLimiter(2.0),
     private readonly transport: typeof fetch = fetch,
   ) {
-    this.rateLimiter.setHostRate('egotoons.com', 2.0, 4, 4);
-    this.rateLimiter.setHostRate('api.egotoons.com', 1.8, 3, 3);
+    this.rateLimiter.setHostRate('egotoons.com', 1.5, 3, 3);
+    this.rateLimiter.setHostRate('api.egotoons.com', 1.2, 2, 2.5, 0.5);
   }
 
   get probeUrl(): string {

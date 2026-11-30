@@ -2626,8 +2626,9 @@ export class LiteRepository {
     const categoryCounts = new Map<PublicationCategory, number>([['NORMAL', 0], ['ADULT_18', 0]]);
     const histProfile = this.p1DiversityHistory.getDecayedProfile();
     let totalSlowCount = 0;
-    const normalCohortCap = Math.max(2, Math.min(desiredSize - 2, Math.trunc(options.categoryCaps?.normal ?? Math.floor(desiredSize / 2))));
-    const adultCohortCap = Math.max(2, Math.min(desiredSize - 2, Math.trunc(options.categoryCaps?.adult ?? Math.floor(desiredSize / 2))));
+    const minCategoryFloor = desiredSize >= 20 ? Math.min(10, Math.floor(desiredSize * 0.42)) : 2;
+    const normalCohortCap = Math.max(minCategoryFloor, Math.min(desiredSize - minCategoryFloor, Math.trunc(options.categoryCaps?.normal ?? Math.floor(desiredSize / 2))));
+    const adultCohortCap = Math.max(minCategoryFloor, Math.min(desiredSize - minCategoryFloor, Math.trunc(options.categoryCaps?.adult ?? Math.floor(desiredSize / 2))));
     const capForCategory = (category: PublicationCategory): number =>
       category === 'ADULT_18' ? adultCohortCap : normalCohortCap;
 
@@ -2862,32 +2863,40 @@ export class LiteRepository {
         const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
         const hasAnyNonSlowLeft = (category: PublicationCategory) =>
           remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === category && !isSlowCandidate(c));
-        const maxFallbackPerSource = Math.max(4, Math.ceil(desiredSize / 3));
+        const strictFallbackCap = Math.max(3, maxPerSource);
+        const relaxedFallbackCap = Math.max(4, Math.ceil(desiredSize / 4));
         remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + a.jitter) || a.oldestTaskMs - b.oldestTaskMs);
-        for (const chosen of remainingCandidates) {
+        // Pass 4a: keep strong source diversity even when filling category deficit (prevent single source hogging 7-10 slots).
+        // Pass 4b: relax non-slow cap slightly; Pass 4c: fill remaining slots only if total candidate supply is limited (e.g., few sources).
+        for (const maxSourceCap of [strictFallbackCap, relaxedFallbackCap, desiredSize]) {
           if (nextFocus.length >= desiredSize) break;
-          if (selectedSet.has(chosen.workKey)) continue;
-          const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
-          if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill) continue;
-          const isSlow = isSlowCandidate(chosen);
-          const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
-          if (isSlow && (hasAnyNonSlowLeft(chosen.category) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
-            continue;
+          const isEmergencyPass = maxSourceCap === desiredSize;
+          for (const chosen of remainingCandidates) {
+            if (nextFocus.length >= desiredSize) break;
+            if (selectedSet.has(chosen.workKey)) continue;
+            const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
+            if (!catNeedsFill && isEmergencyPass) continue;
+            if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill) continue;
+            const isSlow = isSlowCandidate(chosen);
+            const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
+            if (isSlow && (hasAnyNonSlowLeft(chosen.category) || (!isEmergencyPass && chosenSourceCount >= Math.max(2, maxSlowPerSource)) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
+              continue;
+            }
+            if (chosenSourceCount >= maxSourceCap) continue;
+            selectedSet.add(chosen.workKey);
+            recordSelectedTaxonomy(chosen);
+            nextFocus.push({
+              workKey: chosen.workKey,
+              workId: chosen.workId,
+              source: chosen.source,
+              remainingChapters: chosen.remainingChapters,
+              enteredAt: now,
+              kind: chosen.kind,
+              contentRating: chosen.contentRating,
+              genres: chosen.genres,
+              popularityTier: chosen.popularityTier,
+            });
           }
-          if (!catNeedsFill && chosenSourceCount >= maxFallbackPerSource) continue;
-          selectedSet.add(chosen.workKey);
-          recordSelectedTaxonomy(chosen);
-          nextFocus.push({
-            workKey: chosen.workKey,
-            workId: chosen.workId,
-            source: chosen.source,
-            remainingChapters: chosen.remainingChapters,
-            enteredAt: now,
-            kind: chosen.kind,
-            contentRating: chosen.contentRating,
-            genres: chosen.genres,
-            popularityTier: chosen.popularityTier,
-          });
         }
       }
     }
