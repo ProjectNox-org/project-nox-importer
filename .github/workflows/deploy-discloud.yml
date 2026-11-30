@@ -70,6 +70,8 @@ jobs:
           PG18_MTLS_CA_B64: ${{ secrets.PG18_MTLS_CA_B64 }}
           PG18_MTLS_CERT_B64: ${{ secrets.PG18_MTLS_CERT_B64 }}
           PG18_MTLS_KEY_B64: ${{ secrets.PG18_MTLS_KEY_B64 }}
+          MEDIOCRE_EMAIL: ${{ secrets.MEDIOCRE_EMAIL }}
+          MEDIOCRE_PASSWORD: ${{ secrets.MEDIOCRE_PASSWORD }}
           V3_DIRECT_DB_POOL_MAX: ${{ vars.V3_DIRECT_DB_POOL_MAX || '4' }}
           V3_LITE_CHAPTER_WORKERS: ${{ vars.V3_LITE_CHAPTER_WORKERS || '2' }}
           V3_MAX_CONCURRENT_CHAPTERS: ${{ vars.V3_MAX_CONCURRENT_CHAPTERS || vars.V3_LITE_CHAPTER_WORKERS || '5' }}
@@ -122,6 +124,8 @@ jobs:
             "MEMORY_PAGE_BYTE_BUDGET_MIB=${{ vars.V3_MEMORY_PAGE_BYTE_BUDGET_MIB || '' }}" \
             "MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB=${{ vars.V3_MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB || '' }}" \
             "MEDIOCRE_PREFERRED=${{ vars.V3_MEDIOCRE_PREFERRED || '' }}" \
+            "MEDIOCRE_EMAIL=${MEDIOCRE_EMAIL:-}" \
+            "MEDIOCRE_PASSWORD=${MEDIOCRE_PASSWORD:-}" \
             "V3_P2_PACED_SLOT_INTERVAL_MS=${{ vars.V3_P2_PACED_SLOT_INTERVAL_MS || '' }}"; do
             val="${pair#*=}"
             if [ -n "$val" ]; then

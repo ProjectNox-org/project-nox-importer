@@ -8,9 +8,15 @@ const ALL_FORMATS_PARAM = '1,4,5,8,9,10,13';
 const PAGE_SIZE = 24;
 export function redactMediocreToken(input, explicitToken) {
     let out = String(input || '');
-    const envTok = (explicitToken ?? process.env.TOKEN_MEDIOCRE ?? '').trim();
-    if (envTok.length >= 6) {
-        out = out.split(envTok).join('[REDACTED]');
+    for (const s of [
+        explicitToken ?? '',
+        process.env.TOKEN_MEDIOCRE ?? '',
+        process.env.MEDIOCRE_PASSWORD ?? '',
+        process.env.MEDIOCRE_EMAIL ?? '',
+    ]) {
+        const trimmed = s.trim();
+        if (trimmed.length >= 4)
+            out = out.split(trimmed).join('[REDACTED]');
     }
     out = out.replace(/(Authorization\s*:\s*Bearer\s+)[^\s"',;]+/gi, '$1[REDACTED]');
     out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-]{12,}/gi, '$1[REDACTED]');
@@ -146,6 +152,9 @@ export class MediocreToonsAdapter {
     cdnUrl;
     apiHost;
     explicitToken;
+    dynamicToken = '';
+    dynamicRefreshToken = '';
+    loginInflight = null;
     resolvedAuthMode;
     logger = new Logger('MediocreToonsAdapter');
     lastRateLimitHeaders = {};
@@ -174,10 +183,87 @@ export class MediocreToonsAdapter {
         }
     }
     getToken() {
-        return (this.explicitToken !== undefined ? this.explicitToken : (process.env.TOKEN_MEDIOCRE || '')).trim();
+        return (this.explicitToken !== undefined
+            ? this.explicitToken
+            : (this.dynamicToken || process.env.TOKEN_MEDIOCRE || '')).trim();
+    }
+    hasCredentialsConfigured() {
+        return Boolean((process.env.MEDIOCRE_EMAIL || '').trim()
+            && (process.env.MEDIOCRE_PASSWORD || '').trim());
     }
     hasTokenConfigured() {
-        return this.getToken().length > 0;
+        return this.getToken().length > 0 || this.hasCredentialsConfigured();
+    }
+    async ensureToken(forceRefresh = false) {
+        if (!forceRefresh) {
+            const existing = this.getToken();
+            if (existing)
+                return existing;
+        }
+        if (this.explicitToken !== undefined)
+            return this.explicitToken.trim();
+        if (!this.hasCredentialsConfigured()) {
+            return (process.env.TOKEN_MEDIOCRE || '').trim();
+        }
+        if (this.loginInflight)
+            return this.loginInflight;
+        this.loginInflight = (async () => {
+            const email = (process.env.MEDIOCRE_EMAIL || '').trim();
+            const senha = (process.env.MEDIOCRE_PASSWORD || '').trim();
+            const baseHeaders = {
+                'Content-Type': 'application/json',
+                Accept: 'application/json, text/plain, */*',
+                Origin: this.baseUrl,
+                Referer: `${this.baseUrl}/`,
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+            };
+            if (this.dynamicRefreshToken) {
+                try {
+                    await this.rateLimiter.acquire(this.apiHost);
+                    const refRes = await this.transport(`${this.apiUrl}/auth/refresh`, {
+                        method: 'POST',
+                        headers: baseHeaders,
+                        body: JSON.stringify({ refresh_token: this.dynamicRefreshToken }),
+                        signal: AbortSignal.timeout(15_000),
+                    });
+                    if (refRes.ok) {
+                        const refJson = await refRes.json().catch(() => null);
+                        const nextTok = String(refJson?.token || refJson?.access_token || refJson?.data?.token || '').trim();
+                        if (nextTok) {
+                            this.dynamicToken = nextTok;
+                            if (refJson?.refresh_token)
+                                this.dynamicRefreshToken = String(refJson.refresh_token).trim();
+                            this.resolvedAuthMode = 'bearer';
+                            return this.dynamicToken;
+                        }
+                    }
+                }
+                catch {
+                    // Fall through to full credential login
+                }
+            }
+            await this.rateLimiter.acquire(this.apiHost);
+            const res = await this.transport(`${this.apiUrl}/auth/login`, {
+                method: 'POST',
+                headers: baseHeaders,
+                body: JSON.stringify({ email, senha }),
+                signal: AbortSignal.timeout(15_000),
+            });
+            const json = await res.json().catch(() => null);
+            const tok = String(json?.token || json?.access_token || json?.data?.token || '').trim();
+            if (!res.ok || !tok) {
+                const msg = redactMediocreToken(String(json?.message || `HTTP ${res.status}`));
+                throw new Error(`Mediocre Toons auth failed (${res.status}): ${msg}`);
+            }
+            this.dynamicToken = tok;
+            this.dynamicRefreshToken = String(json?.refresh_token || json?.data?.refresh_token || '').trim();
+            this.resolvedAuthMode = 'bearer';
+            this.lastAuthMethodUsed = 'bearer';
+            return this.dynamicToken;
+        })().finally(() => {
+            this.loginInflight = null;
+        });
+        return this.loginInflight;
     }
     getActiveAuthMode() {
         return this.resolvedAuthMode;
@@ -201,9 +287,9 @@ export class MediocreToonsAdapter {
         url: `${MEDIOCRE_DEFAULT_API_URL}/obras/buscar?limite=1&pagina=1&temCapitulo=true`,
         expectedType: 'json',
         request: async () => {
-            const token = this.getToken();
+            let token = await this.ensureToken().catch(() => '');
             if (!token) {
-                return new Response(JSON.stringify({ message: 'TOKEN_MEDIOCRE missing' }), {
+                return new Response(JSON.stringify({ message: 'TOKEN_MEDIOCRE / MEDIOCRE_EMAIL+MEDIOCRE_PASSWORD missing' }), {
                     status: 401,
                     headers: { 'content-type': 'application/json' },
                 });
@@ -214,6 +300,18 @@ export class MediocreToonsAdapter {
                 signal: AbortSignal.timeout(15_000),
             });
             if (res.status === 401) {
+                if (this.hasCredentialsConfigured()) {
+                    token = await this.ensureToken(true).catch(() => token);
+                    const refreshedRes = await this.transport(this.probeUrl, {
+                        headers: this.buildApiHeaders('bearer', token),
+                        signal: AbortSignal.timeout(15_000),
+                    });
+                    if (refreshedRes.ok) {
+                        this.resolvedAuthMode = 'bearer';
+                        this.lastAuthMethodUsed = 'bearer';
+                        return refreshedRes;
+                    }
+                }
                 const altMode = this.resolvedAuthMode === 'bearer' ? 'x-app-key' : 'bearer';
                 const altRes = await this.transport(this.probeUrl, {
                     headers: this.buildApiHeaders(altMode, token),
@@ -269,15 +367,16 @@ export class MediocreToonsAdapter {
     }
     async requestJson(url, options = {}) {
         const authenticated = options.authenticated !== false;
-        const token = authenticated ? this.getToken() : '';
+        let token = authenticated ? await this.ensureToken() : '';
         if (authenticated && !token) {
-            const err = new Error('Mediocre Toons requires TOKEN_MEDIOCRE in environment');
+            const err = new Error('Mediocre Toons requires TOKEN_MEDIOCRE or MEDIOCRE_EMAIL/MEDIOCRE_PASSWORD in environment');
             err.status = 401;
             throw err;
         }
         const parsed = new URL(url);
         await this.rateLimiter.acquire(parsed.host);
         let authFallbackTried = false;
+        let reloginTried = false;
         const maxAttempts = 3;
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
@@ -293,12 +392,21 @@ export class MediocreToonsAdapter {
                 const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
                 const response = await this.transport(url, { headers, signal });
                 this.captureRateLimitHeaders(response);
-                if (authenticated && response.status === 401 && !authFallbackTried) {
-                    authFallbackTried = true;
-                    await response.body?.cancel().catch(() => { });
-                    this.resolvedAuthMode = this.resolvedAuthMode === 'bearer' ? 'x-app-key' : 'bearer';
-                    attempt--; // Try immediate alternate auth header cleanly without consuming retry budget
-                    continue;
+                if (authenticated && response.status === 401) {
+                    if (!reloginTried && this.hasCredentialsConfigured()) {
+                        reloginTried = true;
+                        await response.body?.cancel().catch(() => { });
+                        token = await this.ensureToken(true);
+                        attempt--;
+                        continue;
+                    }
+                    if (!authFallbackTried) {
+                        authFallbackTried = true;
+                        await response.body?.cancel().catch(() => { });
+                        this.resolvedAuthMode = this.resolvedAuthMode === 'bearer' ? 'x-app-key' : 'bearer';
+                        attempt--; // Try immediate alternate auth header cleanly without consuming retry budget
+                        continue;
+                    }
                 }
                 if (response.status === 429) {
                     const retryAfter = response.headers.get('Retry-After') || response.headers.get('x-ratelimit-reset');
