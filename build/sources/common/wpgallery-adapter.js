@@ -152,7 +152,7 @@ export class WpGalleryAdapter {
     }
     async fetchUpdatedWorks(cursor, options) {
         const page = cursor ? parseInt(cursor, 10) : 1;
-        const perPage = 20;
+        const perPage = 10;
         const urlObj = new URL(`${this.baseUrl}/wp-json/wp/v2/posts`);
         urlObj.searchParams.set('page', String(page));
         urlObj.searchParams.set('per_page', String(perPage));

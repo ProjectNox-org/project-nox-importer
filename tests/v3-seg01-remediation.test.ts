@@ -3,8 +3,10 @@ import { ImperioDaBritanniaAdapter } from '../src/sources/imperiodabritannia/imp
 import { EgoToonsAdapter } from '../src/sources/egotoons/egotoons-adapter.js';
 import { HipertoonAdapter } from '../src/sources/hipertoon/hipertoon-adapter.js';
 import { DropeScanAdapter } from '../src/sources/dropescan/dropescan-adapter.js';
+import { LiteRepository } from '../src/lite/repository.js';
 import { SOURCE_CONCURRENCY_LIMITS } from '../src/core/concurrency.js';
 import { HostRateLimiter } from '../src/core/rate-limiter.js';
+import type { Pool } from 'pg';
 
 describe('Segment 01/24 Remediation Regressions', () => {
   it('normalizes fixed-2-decimal chapter display numbers from imperiodabritannia while preserving API chapter ids', async () => {
@@ -66,5 +68,70 @@ describe('Segment 01/24 Remediation Regressions', () => {
     const transport: typeof fetch = vi.fn(async () => new Response('Forbidden', { status: 403 }));
     const adapter = new DropeScanAdapter(new HostRateLimiter(10), transport);
     await expect(adapter.fetchUpdatedWorks(null)).rejects.toThrow(/HTTP 403/);
+  });
+
+  it('fills adult cohort deficit from healthy SLOW adult sources instead of leaving adult starved', async () => {
+    const fastAdult = Array.from({ length: 2 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-0000000080${idx}1`,
+      work_id: `00000000-0000-4000-8000-0000000080${idx}1`,
+      remaining_chapters: 20,
+      oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+      content_rating: 'ADULT_18',
+      age_rating: 18,
+      pub_chapter_count: 5,
+      runnable_sources: ['hanamiheaven'],
+      has_recorded_routes: true,
+    }));
+    const slowAdult = ['mangaflix', 'mangotoons', 'hipercool', 'cerisescans', 'imperiodabritannia'].flatMap((src, sIdx) =>
+      Array.from({ length: 2 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-0000000081${sIdx}${idx}`,
+        work_id: `00000000-0000-4000-8000-0000000081${sIdx}${idx}`,
+        remaining_chapters: 40,
+        oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 10,
+        runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const fastNormal = ['manhastro', 'nexus', 'covenscan', 'animy', 'fenixproject', 'gomangas'].flatMap((src, sIdx) =>
+      Array.from({ length: 3 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-0000000082${sIdx}${idx}`,
+        work_id: `00000000-0000-4000-8000-0000000082${sIdx}${idx}`,
+        remaining_chapters: 20,
+        oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+        content_rating: 'GENERAL',
+        age_rating: 12,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const tiers = new Map<string, 'FAST' | 'NORMAL' | 'SLOW'>([
+      ['hanamiheaven', 'FAST'],
+      ['mangaflix', 'SLOW'],
+      ['mangotoons', 'SLOW'],
+      ['hipercool', 'SLOW'],
+      ['cerisescans', 'SLOW'],
+      ['imperiodabritannia', 'SLOW'],
+    ]);
+    const mockDb = {
+      query: async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) {
+          return { rows: [...fastAdult, ...slowAdult, ...fastNormal] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 24,
+      maxPerSource: 2,
+      categoryCaps: { normal: 12, adult: 12 },
+      sourceTiers: tiers,
+    });
+    expect(snap.focusWorkCount).toBe(24);
+    expect(snap.focusContentRatings.ADULT_18).toBeGreaterThanOrEqual(10);
   });
 });
