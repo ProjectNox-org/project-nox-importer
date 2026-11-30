@@ -576,4 +576,100 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(snap.focusContentRatings.ADULT_18).toBe(12);
     expect(snap.focusContentRatings.GENERAL).toBe(12);
   });
+
+  it('prevents bang-bang worker starvation in DualCategoryThroughputBalancer and skips recordSourceFailure on content defects', async () => {
+    const { DualCategoryThroughputBalancer } = await import('../src/lite/category-balancer.js');
+    const balancer = new DualCategoryThroughputBalancer({ targetPerCategoryPerMin: 10 });
+    const now = 5_000_000;
+    for (let i = 0; i < 16; i++) balancer.recordPublished('NORMAL', now - i * 3_500);
+    for (let i = 0; i < 12; i++) balancer.recordPublished('ADULT_18', now - i * 4_500);
+    // Suppose 16 workers are currently on ADULT_18 and only 8 on NORMAL (aShare=0.67, nShare=0.33):
+    // balancer must defend NORMAL floor instead of starving NORMAL below 36% active share.
+    for (let i = 0; i < 16; i++) balancer.acquireActive('ADULT_18');
+    for (let i = 0; i < 8; i++) balancer.acquireActive('NORMAL');
+    expect(balancer.choosePreferredCategory({ normal: true, adult: true }, now)).toBe('NORMAL');
+
+    // Also verify LiteExecutor does not call recordSourceFailure on single-chapter content defects
+    const { LiteExecutor } = await import('../src/lite/executor.js');
+    const recordSourceFailure = vi.fn().mockResolvedValue(undefined);
+    const finish = vi.fn().mockResolvedValue(undefined);
+    const fakeDb: any = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM importer_lite_chapter_sources s')) {
+          return {
+            rows: [
+              {
+                source: 'mangotoons',
+                source_work_id: 'w1',
+                source_chapter_id: '1',
+                canonical_chapter_key: 'pt-br|default|chapter|1|-',
+                work_id: 'w-404',
+                language: 'pt-br',
+                edition: 'default',
+                source_rank: 1,
+                confirmed: true,
+                has_chapter: true,
+                created_at: new Date(),
+                health: 'HEALTHY',
+                cooldown_until: null,
+                enabled: true,
+                status: 'ACTIVE',
+                source_cooldown: null,
+                chapter_ingestion_enabled: true,
+                legacy_chapter_id: null,
+                legacy_published_at: null,
+                has_upload_receipts: false,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+    };
+    const fakeQueue: any = {
+      recordSourceFailure,
+      finish,
+      uploadReceipts: vi.fn().mockResolvedValue(new Map()),
+      renewLease: vi.fn().mockResolvedValue(true),
+    };
+    const fakeRegistry: any = {
+      get: () => ({
+        getChapterPages: vi.fn().mockRejectedValue(new Error('PAGE_HTTP_404')),
+      }),
+    };
+    const fakeRateLimiter: any = {
+      acquire: vi.fn().mockResolvedValue(undefined),
+      recordSuccess: vi.fn(),
+      handle429: vi.fn(),
+    };
+    const exec = new LiteExecutor(
+      fakeDb,
+      fakeQueue,
+      fakeRegistry,
+      fakeRateLimiter,
+      'importer',
+      { acquire: async () => () => {} } as any,
+      undefined,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any,
+    );
+    await expect(
+      exec.importChapter(
+        {
+          id: 'task-404',
+          taskType: 'IMPORT_CHAPTER',
+          priority: 'P1',
+          workId: 'w-404',
+          workKey: 'work:w-404',
+          chapterKey: 'pt-br|default|chapter|1|-',
+          payload: { source: 'mangotoons', displayNumber: '1' },
+          checkpoint: {},
+          attempts: 0,
+          maxAttempts: 5,
+        } as any,
+        'worker-1',
+        false,
+      ),
+    ).resolves.toBeUndefined();
+    expect(recordSourceFailure).not.toHaveBeenCalled();
+  });
 });

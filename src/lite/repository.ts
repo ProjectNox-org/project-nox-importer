@@ -2253,7 +2253,7 @@ export class LiteRepository {
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
           (COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED'
-           OR COALESCE(sh.consecutive_failures, 0) >= 2) AS is_degraded
+           OR COALESCE(sh.consecutive_failures, 0) >= 4) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
         WHERE src.enabled = true
@@ -2295,7 +2295,7 @@ export class LiteRepository {
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 144
+        LIMIT 256
       ), candidate_normal_works AS (
         SELECT rnw.work_key, rnw.work_id, rnw.next_run_at, rnw.last_claimed_at
         FROM raw_normal_works rnw
@@ -2347,13 +2347,13 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 144
+        LIMIT 400
       ), candidate_adult_works AS (
         SELECT raw.work_key, raw.work_id, raw.next_run_at, raw.last_claimed_at
         FROM raw_adult_works raw
         CROSS JOIN runnable_source_arr rsa
         WHERE ${buildRunnableTaskFilterSql('raw.work_key', 'rcs.source = ANY(rsa.arr)')}
-        LIMIT 36
+        LIMIT 48
       ), raw_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2975,10 +2975,11 @@ export class LiteRepository {
         const baseFallbackCap = Math.max(2, maxPerSource);
         const strictFallbackCap = Math.max(3, maxPerSource);
         const relaxedFallbackCap = Math.min(4, Math.max(3, Math.ceil(desiredSize / 6)));
+        const boundedSpillCap = Math.min(6, Math.max(relaxedFallbackCap + 1, Math.ceil(desiredSize / 4)));
         remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + b.jitter) || a.oldestTaskMs - b.oldestTaskMs);
-        // Pass 4a..4c: fill evenly up to 2 -> 3 -> 4 per source (honoring tight SOURCE_CONCURRENCY_LIMITS);
-        // Pass 4d: emergency fill only when distinct supply is exhausted.
-        for (const maxSourceCap of [...new Set([baseFallbackCap, strictFallbackCap, relaxedFallbackCap, desiredSize])]) {
+        // Pass 4a..4d: fill evenly up to 2 -> 3 -> 4 -> 6 per source (honoring tight SOURCE_CONCURRENCY_LIMITS);
+        // Pass 4e: emergency fill only when total healthy supply < desiredSize.
+        for (const maxSourceCap of [...new Set([baseFallbackCap, strictFallbackCap, relaxedFallbackCap, boundedSpillCap, desiredSize])]) {
           if (nextFocus.length >= desiredSize) break;
           const isEmergencyPass = maxSourceCap === desiredSize;
           for (const chosen of remainingCandidates) {
@@ -5768,7 +5769,8 @@ export class LiteRepository {
       });
     }
     if (!(retryAfter > 0)) {
-      const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT)/.test(message);
+      const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED)/.test(message)
+        || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 for/.test(message);
       const healthDb = this.sourceMetadataDb || this.db;
       const hRes = await healthDb.query<Row>(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
         VALUES($1,$2,NULL,1,$3)
@@ -5780,7 +5782,8 @@ export class LiteRepository {
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 500 THEN now() + interval '3600 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 100 THEN now() + interval '1800 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 50 THEN now() + interval '900 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 10 THEN now() + interval '300 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 10 THEN now() + interval '600 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 5 THEN now() + interval '300 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 3 THEN now()+($4 || ' seconds')::interval
             ELSE importer_lite_source_health.cooldown_until
           END,

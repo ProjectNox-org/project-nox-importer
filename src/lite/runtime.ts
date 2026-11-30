@@ -4924,7 +4924,10 @@ export class ImporterLiteRuntime {
       await this.queue.finish(task, workerId, { state: 'RETRY_WAIT', priority: 'P2', nextRunAt: new Date(Date.now() + nextDelay),
         checkpoint: { cursor: effectiveNextCursor }, resetAttempts: true });
     } catch (error: any) {
-      await this.queue.recordSourceFailure(source, error);
+      const errMsg = String(error?.message || '');
+      if (/\b429\b|RATE_LIMIT|Too Many Requests/i.test(errMsg)) {
+        await this.queue.recordSourceFailure(source, error);
+      }
       // Discovery is one durable recurring observation per source. A long
       // upstream outage must not create an unbounded task set or make that
       // source permanently invisible; its retry cadence is capped instead.
@@ -6112,7 +6115,10 @@ export class ImporterLiteRuntime {
         tagsState: parserFailure ? 'PARSER_ERROR' : 'EXTERNAL_BLOCKED', error: message,
         nextRetryAt: parserFailure ? null : new Date(Date.now() + retryDelay), version: metadataVersion,
       })));
-      if (!parserFailure && !persistenceFailure && !isInternalDbError) await timePhase('sourceHealthPersistMs', () => this.queue.recordSourceFailure(source, error));
+      // Background metadata enrichment timeouts/404s on individual works must not degrade P1 chapter sources unless 429 rate-limited.
+      if (!parserFailure && !persistenceFailure && !isInternalDbError && /\b429\b|RATE_LIMIT|Too Many Requests/i.test(message)) {
+        await timePhase('sourceHealthPersistMs', () => this.queue.recordSourceFailure(source, error));
+      }
       const checkpointTiming = { ...timings, totalBeforeFinalizeMs: Math.round(performance.now() - totalStartedAt) };
       const finalizeStartedAt = performance.now();
       await this.queue.finish(task, workerId, parserFailure
