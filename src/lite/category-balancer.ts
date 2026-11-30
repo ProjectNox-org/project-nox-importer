@@ -432,45 +432,45 @@ export class DualCategoryThroughputBalancer {
     const aShare = totalActive > 0 ? this.activeAdult / totalActive : 0.5;
     const safe1mFloor = Math.max(15, Math.ceil(target * 1.5));
 
-    // Prevent active worker share of either category from collapsing before a 1m dip hits <10/min.
-    if (totalActive >= 4) {
-      if (aShare < 0.42 && a1m < safe1mFloor + 3 && nShare > 0.52 && n1m >= safe1mFloor) {
+    // Prevent bang-bang worker oscillation: keep >=36% active workers in each runnable category.
+    if (totalActive >= 6) {
+      if (aShare < 0.36 && a1m < safe1mFloor + 4 && nShare > 0.56) {
         return 'ADULT_18';
       }
-      if (nShare < 0.42 && n1m < safe1mFloor + 3 && aShare > 0.52 && a1m >= safe1mFloor) {
+      if (nShare < 0.36 && n1m < safe1mFloor + 4 && aShare > 0.56) {
         return 'NORMAL';
       }
     }
 
-    // Fast 1-minute reactivity: prevent single-minute <10/min dips before 5m rolling average sags.
+    // Fast 1-minute reactivity: prevent single-minute <10/min dips while capping catchup share <= 0.65.
     if (a1m < safe1mFloor && n1m >= safe1mFloor) {
-      const maxCatchupShare = n1m >= target * 1.3 ? 0.85 : 0.72;
+      const maxCatchupShare = n1m >= target * 1.3 ? 0.65 : 0.60;
       if (totalActive === 0 || aShare < maxCatchupShare) {
         return 'ADULT_18';
       }
       return 'NORMAL';
     }
     if (n1m < safe1mFloor && a1m >= safe1mFloor) {
-      const maxCatchupShare = a1m >= target * 1.3 ? 0.85 : 0.72;
+      const maxCatchupShare = a1m >= target * 1.3 ? 0.65 : 0.60;
       if (totalActive === 0 || nShare < maxCatchupShare) {
         return 'NORMAL';
       }
       return 'ADULT_18';
     }
     if ((a1m < target || n1m < target) && a1m !== n1m) {
-      if (a1m < n1m && (totalActive === 0 || aShare < 0.78)) return 'ADULT_18';
-      if (n1m < a1m && (totalActive === 0 || nShare < 0.78)) return 'NORMAL';
+      if (a1m < n1m && (totalActive === 0 || aShare < 0.64)) return 'ADULT_18';
+      if (n1m < a1m && (totalActive === 0 || nShare < 0.64)) return 'NORMAL';
     }
 
     if (aRate < target && nRate >= target) {
-      const maxCatchupShare = nRate >= target * 1.35 ? 0.85 : 0.67;
+      const maxCatchupShare = nRate >= target * 1.35 ? 0.65 : 0.60;
       if (totalActive === 0 || aShare < maxCatchupShare) {
         return 'ADULT_18';
       }
       return 'NORMAL';
     }
     if (nRate < target && aRate >= target) {
-      const maxCatchupShare = aRate >= target * 1.35 ? 0.85 : 0.67;
+      const maxCatchupShare = aRate >= target * 1.35 ? 0.65 : 0.60;
       if (totalActive === 0 || nShare < maxCatchupShare) {
         return 'NORMAL';
       }

@@ -1756,11 +1756,12 @@ export class LiteExecutor {
                 lastError = error;
                 const errMessage = String(error?.message || '');
                 const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
+                const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN)/.test(errMessage)
+                    || /Cada página deve ter no máximo|Formato não permitido/.test(errMessage);
                 const isFallbackableContentOrUploadError = !isLeaseLost &&
                     hasAlternativeFallback &&
                     /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED)/.test(errMessage);
                 if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
-                    const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN)/.test(errMessage);
                     if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
                         succeeded: false,
                         durationMs: performance.now() - taskStartedAt,
@@ -1770,7 +1771,10 @@ export class LiteExecutor {
                         this.recomputeSourceCapacities();
                         this.onTierChanged?.(route.source);
                     }
-                    await this.queue.recordSourceFailure(route.source, error);
+                    // Single-chapter 404/manifest/image-format defects must trigger fallback without poisoning source health for P1 focus.
+                    if (!isContentDefect) {
+                        await this.queue.recordSourceFailure(route.source, error);
+                    }
                     const shouldCheckReceipts = effectiveHasPersistedUpload
                         || persistedDuringAttempt
                         || (typeof this.queue.uploadReceipts === 'function' && 'mock' in this.queue.uploadReceipts);
