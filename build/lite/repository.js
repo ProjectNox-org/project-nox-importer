@@ -2147,7 +2147,7 @@ export class LiteRepository {
         FROM raw_adult_empty_works raew
         CROSS JOIN runnable_source_arr rsa
         WHERE ${buildRunnableTaskFilterSql('raew.work_key', 'rcs.source = ANY(rsa.arr)')}
-        LIMIT 8
+        LIMIT 24
       ), pre_ranked_source_diverse AS (
         SELECT
           rw.work_key,
@@ -2183,7 +2183,7 @@ export class LiteRepository {
           pr.last_claimed_at,
           row_number() OVER (PARTITION BY pr.source, pr.is_adult ORDER BY pr.rn ASC) AS rn2
         FROM pre_ranked_source_diverse pr
-        WHERE pr.rn <= 18
+        WHERE pr.rn <= 24
           AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
       ), candidate_source_diverse_works AS (
         SELECT esd.work_key, esd.work_id, esd.next_run_at, esd.last_claimed_at
@@ -2514,24 +2514,38 @@ export class LiteRepository {
         //    strictly preferring P1_A gaps ahead of P1_B empty works and healthy FAST/NORMAL sources.
         const remainingCandidates = [...candidateByKey.values()].filter((c) => !selectedSet.has(c.workKey));
         const isSlowCandidate = (c) => Boolean(isSingleLaneOrSlowSource(c.source) || c.isDegraded);
+        const maxCohortSourceCeiling = (source) => {
+            if (desiredSize >= 20 && source === 'manhastro')
+                return 3;
+            if (desiredSize >= 20 && source === 'mrtenzus')
+                return 1;
+            if (source === 'mangotoons')
+                return Math.max(4, maxPerSource);
+            if (source === 'universohentai')
+                return Math.max(2, maxPerSource);
+            return desiredSize;
+        };
+        const isCohortHealthySelectable = (c) => !selectedSet.has(c.workKey)
+            && !c.isDegraded
+            && (sourceCounts.get(c.source) || 0) < maxCohortSourceCeiling(c.source);
         const healthyP1AByCategory = {
             NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
             ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
         };
         while (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
-            const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
+            const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A' && isCohortHealthySelectable(c));
             const normalDeficit = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
             const adultDeficit = Math.max(0, adultCohortCap - (categoryCounts.get('ADULT_18') || 0));
-            const normalAvailable = remainingCandidates.some((c) => c.category === 'NORMAL' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
-            const adultAvailable = remainingCandidates.some((c) => c.category === 'ADULT_18' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
+            const normalAvailable = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === 'NORMAL' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
+            const adultAvailable = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === 'ADULT_18' && (!hasAnyP1ALeft || c.tier === 'P1_A'));
             const enforceCategoryBalance = (normalDeficit > 0 && normalAvailable) || (adultDeficit > 0 && adultAvailable);
             let bestIdx = -1;
             let bestScore = -Infinity;
             for (let i = 0; i < remainingCandidates.length; i++) {
                 const cand = remainingCandidates[i];
                 const catDeficitNeeded = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
-                const hasSameCategoryP1ALeft = remainingCandidates.some((c) => c.category === cand.category && c.tier === 'P1_A');
-                // Never admit P1_B in a category while ANY P1_A work (even SLOW) remains in that same category.
+                const hasSameCategoryP1ALeft = remainingCandidates.some((c) => c.category === cand.category && c.tier === 'P1_A' && isCohortHealthySelectable(c));
+                // Never admit P1_B in a category while any selectable healthy P1_A work remains in that category.
                 if (hasSameCategoryP1ALeft && cand.tier !== 'P1_A')
                     continue;
                 if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !(enforceCategoryBalance && catDeficitNeeded))
@@ -2547,7 +2561,7 @@ export class LiteRepository {
                     continue;
                 const srcCount = sourceCounts.get(cand.source) || 0;
                 if (cand.isDegraded) {
-                    const hasHealthySameCategoryLeft = remainingCandidates.some((c) => c.category === cand.category && !c.isDegraded && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
+                    const hasHealthySameCategoryLeft = remainingCandidates.some((c) => isCohortHealthySelectable(c) && c.category === cand.category && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
                     if (hasHealthySameCategoryLeft || srcCount >= 1)
                         continue;
                 }
@@ -2605,7 +2619,7 @@ export class LiteRepository {
         //    (still honoring P1_A strictly ahead of P1_B and FAST/NORMAL sources ahead of SLOW).
         if (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
             while (nextFocus.length < desiredSize) {
-                const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
+                const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A' && isCohortHealthySelectable(c));
                 const normalDeficit = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
                 const adultDeficit = Math.max(0, adultCohortCap - (categoryCounts.get('ADULT_18') || 0));
                 let bestIdx = -1;
@@ -2617,19 +2631,18 @@ export class LiteRepository {
                     const catNeedsFill = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
                     const oppCategory = cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
                     const oppDeficit = oppCategory === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
-                    const oppHasP1A = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === oppCategory && c.tier === 'P1_A');
-                    const oppHasHealthyWork = oppDeficit && remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === oppCategory && !c.isDegraded && (!oppHasP1A || c.tier === 'P1_A'));
+                    const oppHasP1A = remainingCandidates.some((c) => isCohortHealthySelectable(c) && c.category === oppCategory && c.tier === 'P1_A');
+                    const oppHasHealthyWork = oppDeficit && remainingCandidates.some((c) => isCohortHealthySelectable(c) && c.category === oppCategory && (!oppHasP1A || c.tier === 'P1_A'));
                     if (!catNeedsFill && oppHasHealthyWork)
                         continue;
-                    const hasSameCategoryP1ALeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === cand.category && c.tier === 'P1_A');
+                    const hasSameCategoryP1ALeft = remainingCandidates.some((c) => isCohortHealthySelectable(c) && c.category === cand.category && c.tier === 'P1_A');
                     if (hasSameCategoryP1ALeft && cand.tier !== 'P1_A')
                         continue;
                     if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !catNeedsFill)
                         continue;
                     const count = sourceCounts.get(cand.source) || 0;
-                    const hasHealthySameCategoryLeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey)
+                    const hasHealthySameCategoryLeft = remainingCandidates.some((c) => isCohortHealthySelectable(c)
                         && c.category === cand.category
-                        && !c.isDegraded
                         && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
                     if (cand.isDegraded && (hasHealthySameCategoryLeft || count >= 1))
                         continue;
@@ -2684,7 +2697,7 @@ export class LiteRepository {
                 const isHardCappedOut = (c) => (desiredSize >= 20 && c.source === 'manhastro' && (sourceCounts.get('manhastro') || 0) >= 3)
                     || (desiredSize >= 20 && c.source === 'mrtenzus' && (sourceCounts.get('mrtenzus') || 0) >= 1);
                 const pickableLeft = (c) => !selectedSet.has(c.workKey) && !isHardCappedOut(c);
-                const hasAnyP1ALeft = remainingCandidates.some((c) => pickableLeft(c) && c.tier === 'P1_A');
+                const hasAnyP1ALeft = remainingCandidates.some((c) => pickableLeft(c) && c.tier === 'P1_A' && isCohortHealthySelectable(c));
                 const hasUnderCappedNonSlowLeft = (category, sameCatP1ALeft, passCap) => remainingCandidates.some((c) => pickableLeft(c)
                     && c.category === category
                     && !isSlowCandidate(c)
@@ -2697,25 +2710,54 @@ export class LiteRepository {
                 remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + b.jitter) || a.oldestTaskMs - b.oldestTaskMs);
                 // Pass 4a..4d: fill evenly up to 2 -> 3 -> 4 -> 6 per source (honoring tight SOURCE_CONCURRENCY_LIMITS);
                 // Pass 4e: emergency fill only when total healthy supply < desiredSize.
+                const emergencySingleSourceCap = Math.max(8, Math.ceil(desiredSize * 0.25));
                 for (const maxSourceCap of [...new Set([baseFallbackCap, strictFallbackCap, relaxedFallbackCap, boundedSpillCap, desiredSize])]) {
                     if (nextFocus.length >= desiredSize)
                         break;
                     const isEmergencyPass = maxSourceCap === desiredSize;
+                    const isPass4StructurallyPickable = (chosen) => {
+                        if (!pickableLeft(chosen))
+                            return false;
+                        const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
+                        const sourceConcurrencyCap = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
+                        const softSourceCap = sourceConcurrencyCap
+                            ? Math.min(maxSourceCap, Math.max(2, sourceConcurrencyCap))
+                            : maxSourceCap;
+                        if (!isEmergencyPass && chosenSourceCount >= softSourceCap)
+                            return false;
+                        const isCappedSlowishFocus = (chosen.source === 'manhastro' && chosenSourceCount >= 3)
+                            || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
+                            || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
+                            || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1);
+                        if (!isEmergencyPass && isCappedSlowishFocus)
+                            return false;
+                        if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'manhastro' && chosenSourceCount >= 3) || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
+                            return false;
+                        }
+                        if (chosenSourceCount >= maxSourceCap)
+                            return false;
+                        if (isEmergencyPass && chosenSourceCount >= emergencySingleSourceCap) {
+                            const hasUnderEmergencyCap = remainingCandidates.some((c) => pickableLeft(c) && (sourceCounts.get(c.source) || 0) < emergencySingleSourceCap);
+                            if (hasUnderEmergencyCap)
+                                return false;
+                        }
+                        return true;
+                    };
                     for (const chosen of remainingCandidates) {
                         if (nextFocus.length >= desiredSize)
                             break;
-                        if (!pickableLeft(chosen))
+                        if (!isPass4StructurallyPickable(chosen))
                             continue;
                         const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
                         const oppCat = chosen.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
                         const oppDeficitNow = oppCat === 'ADULT_18'
                             ? (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
                             : (categoryCounts.get('NORMAL') || 0) < normalCohortCap;
-                        const oppHasP1ANow = remainingCandidates.some((c) => pickableLeft(c) && c.category === oppCat && c.tier === 'P1_A');
-                        const oppHasHealthyNow = oppDeficitNow && remainingCandidates.some((c) => pickableLeft(c) && c.category === oppCat && !c.isDegraded && (!oppHasP1ANow || c.tier === 'P1_A'));
+                        const oppHasP1ANow = remainingCandidates.some((c) => pickableLeft(c) && isCohortHealthySelectable(c) && c.category === oppCat && c.tier === 'P1_A');
+                        const oppHasHealthyNow = oppDeficitNow && remainingCandidates.some((c) => pickableLeft(c) && isCohortHealthySelectable(c) && c.category === oppCat && (!oppHasP1ANow || c.tier === 'P1_A'));
                         if (!catNeedsFill && oppHasHealthyNow)
                             continue;
-                        const hasSameCatP1ALeft = remainingCandidates.some((c) => pickableLeft(c) && c.category === chosen.category && c.tier === 'P1_A');
+                        const hasSameCatP1ALeft = remainingCandidates.some((c) => pickableLeft(c) && isCohortHealthySelectable(c) && c.category === chosen.category && c.tier === 'P1_A');
                         if (hasSameCatP1ALeft && chosen.tier !== 'P1_A')
                             continue;
                         if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill && oppHasHealthyNow)
@@ -2723,22 +2765,6 @@ export class LiteRepository {
                         const isSlow = isSlowCandidate(chosen);
                         const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
                         const sourceConcurrencyCap = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
-                        const softSourceCap = sourceConcurrencyCap
-                            ? Math.min(maxSourceCap, Math.max(2, sourceConcurrencyCap))
-                            : maxSourceCap;
-                        if (!isEmergencyPass && chosenSourceCount >= softSourceCap) {
-                            continue;
-                        }
-                        const isCappedSlowishFocus = (chosen.source === 'manhastro' && chosenSourceCount >= 3)
-                            || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
-                            || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
-                            || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1);
-                        if (!isEmergencyPass && isCappedSlowishFocus) {
-                            continue;
-                        }
-                        if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'manhastro' && chosenSourceCount >= 3) || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
-                            continue;
-                        }
                         if (isEmergencyPass && chosenSourceCount >= Math.min(relaxedFallbackCap, sourceConcurrencyCap ?? relaxedFallbackCap)) {
                             const otherHealthyUnderCapped = remainingCandidates.some((c) => {
                                 if (!pickableLeft(c) || c.isDegraded)
@@ -2754,8 +2780,8 @@ export class LiteRepository {
                                 continue;
                         }
                         const hasHealthyInCategory = remainingCandidates.some((c) => pickableLeft(c)
+                            && isCohortHealthySelectable(c)
                             && c.category === chosen.category
-                            && !c.isDegraded
                             && (!hasSameCatP1ALeft || c.tier === 'P1_A'));
                         if (chosen.isDegraded && (hasHealthyInCategory || (!isEmergencyPass && chosenSourceCount >= 1))) {
                             continue;
@@ -2766,8 +2792,6 @@ export class LiteRepository {
                         if (isSlow && (hasUnderCappedNonSlowLeft(chosen.category, hasSameCatP1ALeft, maxSourceCap) || (!isEmergencyPass && chosenSourceCount >= slowPassCap) || (!catNeedsFill && oppHasHealthyNow && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
                             continue;
                         }
-                        if (chosenSourceCount >= maxSourceCap)
-                            continue;
                         selectedSet.add(chosen.workKey);
                         recordSelectedTaxonomy(chosen);
                         nextFocus.push({

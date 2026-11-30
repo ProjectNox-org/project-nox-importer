@@ -429,6 +429,7 @@ export class ImporterLiteRuntime {
     siteRecoveryProbeScheduled = false;
     idleClaimUntil = 0;
     lastClaimFilteredByExclusions = false;
+    emptyTierClaimMemo;
     idleMonitorUntil = 0;
     // `readyImportSources` is sampled outside the durable claim SQL. When the
     // highest runnable import priority changes, retaining the prior P0-only
@@ -1931,6 +1932,7 @@ export class ImporterLiteRuntime {
                 void this.runCrossSourceMetadataDiscovery().catch(() => { });
             }
             if (snap) {
+                this.emptyTierClaimMemo?.clear();
                 const sig = `${snap.targetSize}:${snap.focusWorkKeys.join(',')}`;
                 const nowLog = Date.now();
                 if (sig !== this.lastP1FocusLogSignature || nowLog - this.lastP1FocusLogAt >= 300_000) {
@@ -3708,7 +3710,7 @@ export class ImporterLiteRuntime {
                 }
                 if (Date.now() < this.emptyClaimCooldownUntil) {
                     telemetryCollector.setSlotState(slotIndex, 'WAITING_BARRIER', 'empty-cooldown');
-                    await sleep(1000 + Math.floor(Math.random() * 500));
+                    await sleep(400 + Math.floor(Math.random() * 300));
                     continue;
                 }
                 if (!this.claimGate.tryAcquire()) {
@@ -3762,10 +3764,10 @@ export class ImporterLiteRuntime {
                             await sleep(300 + Math.floor(Math.random() * 200));
                             continue;
                         }
-                        this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 1_200 + Math.floor(Math.random() * 800));
+                        this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 600 + Math.floor(Math.random() * 300));
                         this.setWorkerLiveness(workerId, 'IDLE');
                         telemetryCollector.setSlotState(slotIndex, 'IDLE');
-                        await sleep(1_200 + Math.floor(Math.random() * 800));
+                        await sleep(600 + Math.floor(Math.random() * 300));
                         continue;
                     }
                     if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
@@ -3950,7 +3952,22 @@ export class ImporterLiteRuntime {
                         chaptersOnly: true,
                     });
                 };
+                const excludedKey = [...excludedSources].sort().join(',');
+                const hardExcludedForMemo = typeof this.executor.getHardSaturatedSources === 'function'
+                    ? this.executor.getHardSaturatedSources(liveCounts)
+                    : [];
+                const hardExcludedKey = hardExcludedForMemo.length < excludedSources.length
+                    ? [...hardExcludedForMemo].sort().join(',')
+                    : excludedKey;
+                const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
+                const memoMap = (this.emptyTierClaimMemo ??= new Map());
                 const tryClaimCategoryTier = async (cat, requireP1A) => {
+                    const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${excludedKey}:${hardExcludedKey}`;
+                    const memo = memoMap.get(memoKey);
+                    const nowMs = Date.now();
+                    if (memo && memo.focusSig === focusSig && nowMs - memo.at < 2_500) {
+                        return null;
+                    }
                     const tierFocusKeys = requireP1A
                         ? (cat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys)
                         : (cat === 'ADULT_18' ? p1BAdultKeys : p1BNormalKeys);
@@ -3961,15 +3978,18 @@ export class ImporterLiteRuntime {
                     claimed = await claimUnfocusedCategory(cat, requireP1A, excludedSources);
                     if (claimed)
                         return claimed;
-                    if (excludedSources.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
-                        const hardExcluded = this.executor.getHardSaturatedSources(liveCounts);
-                        if (hardExcluded.length < excludedSources.length) {
-                            activeExcluded = hardExcluded;
-                            // Unfocused call with preferFocus=true already tries catFocusKeys first before v_pass=2.
-                            claimed = await claimUnfocusedCategory(cat, requireP1A, hardExcluded);
-                            if (claimed)
-                                return claimed;
-                        }
+                    if (hardExcludedForMemo.length < excludedSources.length) {
+                        activeExcluded = hardExcludedForMemo;
+                        // Unfocused call with preferFocus=true already tries catFocusKeys first before v_pass=2.
+                        claimed = await claimUnfocusedCategory(cat, requireP1A, hardExcludedForMemo);
+                        if (claimed)
+                            return claimed;
+                    }
+                    memoMap.set(memoKey, { at: nowMs, focusSig });
+                    if (memoMap.size > 32) {
+                        const oldestKey = memoMap.keys().next().value;
+                        if (oldestKey)
+                            memoMap.delete(oldestKey);
                     }
                     return null;
                 };
