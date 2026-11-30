@@ -78,14 +78,17 @@ describe('PROJECT NOX — FASE 2: REGRESSÃO OBRIGATÓRIA (TESTES A a G)', () =>
     const nexusConfig = SOURCE_CONCURRENCY_LIMITS.nexus;
     const mangaflixConfig = SOURCE_CONCURRENCY_LIMITS.mangaflix;
     const manhastroConfig = SOURCE_CONCURRENCY_LIMITS.manhastro;
+    const taimumangasConfig = SOURCE_CONCURRENCY_LIMITS.taimumangas;
 
     expect(nexusConfig).toBeDefined();
     expect(nexusConfig.fairMaxChapters).toBeLessThan(nexusConfig.maxChapters);
     expect(nexusConfig.fairMaxChapters).toBe(18);
 
-    // Other sources have dedicated concurrency slots
+    // Other sources have dedicated concurrency slots while respecting anti-429 burst caps
     expect(mangaflixConfig.fairMaxChapters).toBeGreaterThanOrEqual(6);
-    expect(manhastroConfig.fairMaxChapters).toBeGreaterThanOrEqual(8);
+    expect(manhastroConfig.fairMaxChapters).toBeGreaterThanOrEqual(4);
+    expect(manhastroConfig.fairMaxChapters).toBeLessThan(manhastroConfig.maxChapters);
+    expect(taimumangasConfig.fairMaxChapters).toBeGreaterThanOrEqual(8);
   });
 
   // Teste F — Concorrência e idempotência

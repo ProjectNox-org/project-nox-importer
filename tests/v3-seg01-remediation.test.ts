@@ -295,4 +295,64 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(manhPage.works).toEqual([]);
     expect(manhCalls).toBe(2);
   });
+
+  it('never admits P1-B adult works into focus ahead of available P1-A slow adult works', async () => {
+    const p1aSlowAdult = ['mangotoons', 'mangaflix', 'hipercool'].flatMap((src, sIdx) =>
+      Array.from({ length: 4 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-00000000b${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-00000000b${sIdx}${idx}0`,
+        remaining_chapters: 30,
+        oldest_task_at: new Date(Date.now() - 600_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const p1bAdult = Array.from({ length: 6 }, (_, idx) => ({
+      work_key: `work:00000000-0000-4000-8000-00000000c00${idx}`,
+      work_id: `00000000-0000-4000-8000-00000000c00${idx}`,
+      remaining_chapters: 1,
+      oldest_task_at: new Date(Date.now() - 86_400_000).toISOString(),
+      content_rating: 'ADULT_18',
+      age_rating: 18,
+      pub_chapter_count: 0,
+      runnable_sources: ['nhentaibr'],
+      healthy_runnable_sources: ['nhentaibr'],
+      has_recorded_routes: true,
+    }));
+    const p1aNormal = ['covenscan', 'nexus', 'imperiodabritannia', 'manhastro'].flatMap((src, sIdx) =>
+      Array.from({ length: 3 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-00000000d${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-00000000d${sIdx}${idx}0`,
+        remaining_chapters: 20,
+        oldest_task_at: new Date(Date.now() - 600_000).toISOString(),
+        content_rating: 'GENERAL',
+        age_rating: 12,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const mockDb = {
+      query: async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) {
+          return { rows: [...p1aSlowAdult, ...p1bAdult, ...p1aNormal] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 24,
+      maxPerSource: 2,
+      categoryCaps: { normal: 12, adult: 12 },
+      sourceTiers: new Map([['mangotoons', 'SLOW'], ['mangaflix', 'SLOW'], ['hipercool', 'SLOW']]),
+    });
+    expect(snap.focusSources.nhentaibr || 0).toBe(0);
+    expect(snap.focusContentRatings.ADULT_18).toBe(12);
+  });
 });

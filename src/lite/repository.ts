@@ -2747,8 +2747,11 @@ export class LiteRepository {
       for (let i = 0; i < remainingCandidates.length; i++) {
         const cand = remainingCandidates[i];
         const catDeficitNeeded = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
-        // Let a deficit category satisfy its cap with P1_B/SLOW works rather than letting another category
-        // with excess P1_A works lock the cohort at 10-vs-0.
+        const hasSameCategoryP1ALeft = remainingCandidates.some(
+          (c) => c.category === cand.category && c.tier === 'P1_A',
+        );
+        // Never admit P1_B in a category while ANY P1_A work (even SLOW) remains in that same category.
+        if (hasSameCategoryP1ALeft && cand.tier !== 'P1_A') continue;
         if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !(enforceCategoryBalance && catDeficitNeeded)) continue;
         if (enforceCategoryBalance) {
           const catCount = categoryCounts.get(cand.category) || 0;
@@ -2756,7 +2759,7 @@ export class LiteRepository {
         }
         const isSlow = isSlowCandidate(cand);
         const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
-        if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A'))) continue;
+        if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded))) continue;
         const srcCount = sourceCounts.get(cand.source) || 0;
         if (srcCount >= maxForSource(cand.source)) continue;
         const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
@@ -2825,6 +2828,10 @@ export class LiteRepository {
           const cand = remainingCandidates[i];
           if (selectedSet.has(cand.workKey)) continue;
           const catNeedsFill = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
+          const hasSameCategoryP1ALeft = remainingCandidates.some(
+            (c) => !selectedSet.has(c.workKey) && c.category === cand.category && c.tier === 'P1_A',
+          );
+          if (hasSameCategoryP1ALeft && cand.tier !== 'P1_A') continue;
           if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !catNeedsFill) continue;
           const count = sourceCounts.get(cand.source) || 0;
           const isSlow = isSlowCandidate(cand);
@@ -2879,15 +2886,21 @@ export class LiteRepository {
         });
       }
       if (nextFocus.length < desiredSize) {
-        const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
-        const hasAnyNonSlowLeft = (category: PublicationCategory) =>
-          remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === category && !isSlowCandidate(c));
+        const hasAnyP1ALeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.tier === 'P1_A');
+        const hasAnyNonSlowLeft = (category: PublicationCategory, sameCatP1ALeft: boolean) =>
+          remainingCandidates.some(
+            (c) =>
+              !selectedSet.has(c.workKey)
+              && c.category === category
+              && !isSlowCandidate(c)
+              && (!sameCatP1ALeft || c.tier === 'P1_A'),
+          );
         const strictFallbackCap = Math.max(3, maxPerSource);
         const relaxedFallbackCap = Math.min(4, Math.max(3, Math.ceil(desiredSize / 6)));
-        remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + a.jitter) || a.oldestTaskMs - b.oldestTaskMs);
+        remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + b.jitter) || a.oldestTaskMs - b.oldestTaskMs);
         // Pass 4a: keep strong source diversity even when filling category deficit (prevent single source hogging 7-10 slots).
         // Pass 4b: relax non-slow cap slightly; Pass 4c: fill remaining slots only if total candidate supply is limited (e.g., few sources).
-        for (const maxSourceCap of [strictFallbackCap, relaxedFallbackCap, desiredSize]) {
+        for (const maxSourceCap of [strictFallbackCap, relaxedFallbackCap, Math.max(5, relaxedFallbackCap + 1), desiredSize]) {
           if (nextFocus.length >= desiredSize) break;
           const isEmergencyPass = maxSourceCap === desiredSize;
           for (const chosen of remainingCandidates) {
@@ -2895,16 +2908,24 @@ export class LiteRepository {
             if (selectedSet.has(chosen.workKey)) continue;
             const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
             if (!catNeedsFill && isEmergencyPass) continue;
+            const hasSameCatP1ALeft = remainingCandidates.some(
+              (c) => !selectedSet.has(c.workKey) && c.category === chosen.category && c.tier === 'P1_A',
+            );
+            if (hasSameCatP1ALeft && chosen.tier !== 'P1_A') continue;
             if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill) continue;
             const isSlow = isSlowCandidate(chosen);
             const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
             const hasHealthyInCategory = remainingCandidates.some(
-              (c) => !selectedSet.has(c.workKey) && c.category === chosen.category && !c.isDegraded,
+              (c) =>
+                !selectedSet.has(c.workKey)
+                && c.category === chosen.category
+                && !c.isDegraded
+                && (!hasSameCatP1ALeft || c.tier === 'P1_A'),
             );
             if (chosen.isDegraded && (hasHealthyInCategory || (!isEmergencyPass && chosenSourceCount >= 1))) {
               continue;
             }
-            if (isSlow && (hasAnyNonSlowLeft(chosen.category) || (!isEmergencyPass && chosenSourceCount >= Math.max(2, maxSlowPerSource)) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
+            if (isSlow && (hasAnyNonSlowLeft(chosen.category, hasSameCatP1ALeft) || (!isEmergencyPass && chosenSourceCount >= Math.max(2, maxSlowPerSource)) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
               continue;
             }
             if (chosenSourceCount >= maxSourceCap) continue;
