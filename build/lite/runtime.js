@@ -3978,7 +3978,7 @@ export class ImporterLiteRuntime {
                     const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
-                    const memoTtlMs = requireP1A ? 1_000 : 500;
+                    const memoTtlMs = requireP1A ? 4_000 : 2_000;
                     if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
                         return null;
                     }
@@ -4001,7 +4001,7 @@ export class ImporterLiteRuntime {
                 // Keep P1-A strictly ahead of P1-B within each category, and exhaust fair-unsaturated sources across
                 // preferred/opposite categories before relaxing to hardExcluded caps. When preferredCat is <12/min
                 // in the last 60s, relax fairMaxChapters->maxChapters for P1-A before spilling workers to otherCat.
-                const prefUrgentLag = balancer.countInWindow(preferredCat, 60_000) < 12;
+                const prefUrgentLag = balancer.countInWindow(preferredCat, 60_000) < 15;
                 task = await tryClaimCategoryTier(preferredCat, true, false);
                 if (!task && prefUrgentLag && hardExcludedForMemo.length < excludedSources.length) {
                     task = await tryClaimCategoryTier(preferredCat, true, true);
