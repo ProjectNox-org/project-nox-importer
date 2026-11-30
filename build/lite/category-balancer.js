@@ -386,21 +386,22 @@ export class DualCategoryThroughputBalancer {
                 return 'NORMAL';
             }
         }
-        // Fast 1-minute reactivity: prevent single-minute <10/min dips while keeping both categories active.
+        // Fast 1-minute reactivity: prevent single-minute <10/min dips proactively (<13/min) while keeping both categories active.
+        const proactiveBuffer = target + 3;
         const safeLeadFloor = Math.max(target + 2, 12);
-        if (a1m < safe1mFloor && n1m >= safeLeadFloor && a1m < n1m) {
-            const maxCatchupShare = a1m < target && n1m >= target * 1.5
-                ? 0.72
-                : (n1m >= safe1mFloor ? 0.68 : 0.62);
+        if (a1m < Math.max(safe1mFloor, proactiveBuffer) && n1m >= target && a1m < n1m) {
+            const maxCatchupShare = a1m < target && n1m >= Math.ceil(target * 1.3)
+                ? 0.75
+                : (n1m >= safeLeadFloor ? 0.68 : 0.64);
             if (totalActive === 0 || aShare < maxCatchupShare) {
                 return 'ADULT_18';
             }
             return 'NORMAL';
         }
-        if (n1m < safe1mFloor && a1m >= safeLeadFloor && n1m < a1m) {
-            const maxCatchupShare = n1m < target && a1m >= target * 1.5
-                ? 0.72
-                : (a1m >= safe1mFloor ? 0.68 : 0.62);
+        if (n1m < Math.max(safe1mFloor, proactiveBuffer) && a1m >= target && n1m < a1m) {
+            const maxCatchupShare = n1m < target && a1m >= Math.ceil(target * 1.3)
+                ? 0.75
+                : (a1m >= safeLeadFloor ? 0.68 : 0.64);
             if (totalActive === 0 || nShare < maxCatchupShare) {
                 return 'NORMAL';
             }
