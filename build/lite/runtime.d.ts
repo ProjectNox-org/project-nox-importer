@@ -155,6 +155,7 @@ export declare class ImporterLiteRuntime {
     private p2SubordinationState;
     private lastP2PacedSlotAt;
     private activeP2PacedTurn;
+    private newWorkTurnCounter;
     private lastSiteProbe;
     private p0CycleCoordinator;
     private p0CycleCoordinatorPromise;
