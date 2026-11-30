@@ -1771,6 +1771,45 @@ export class LiteRepository {
             ])
             : await this.db.query('SELECT * FROM public.importer_lite_claim_task($1,$2::interval)', [workerId, lease]);
         const task = result.rows[0] ? asTask(result.rows[0]) : null;
+        if (task
+            && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH')
+            && !task.payload?.source
+            && !task.checkpoint?.selectedSource
+            && task.workId
+            && task.chapterKey) {
+            try {
+                const sourceHintRes = await this.db.query(`SELECT cs.source
+           FROM public.importer_lite_chapter_sources cs
+           JOIN public.importer_sources s ON s.id = cs.source
+           LEFT JOIN public.importer_lite_source_health sh ON sh.source = cs.source
+           WHERE cs.work_id = $1
+             AND cs.canonical_chapter_key = $2
+             AND cs.confirmed = true
+             AND COALESCE(cs.has_chapter, true) = true
+             AND s.enabled = true
+             AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+             AND COALESCE(s.chapter_ingestion_enabled, true) = true
+           ORDER BY (
+             (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+             AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED', 'RATE_LIMITED')
+             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+             AND COALESCE(sh.consecutive_failures, 0) < 2
+           ) DESC,
+           cs.source_rank ASC,
+           cs.source ASC
+           LIMIT 1`, [task.workId, task.chapterKey]);
+                const resolvedSource = String(sourceHintRes.rows?.[0]?.source || '').trim();
+                if (resolvedSource) {
+                    task.checkpoint = {
+                        ...(task.checkpoint || {}),
+                        selectedSource: resolvedSource,
+                    };
+                }
+            }
+            catch {
+                // Non-fatal: executor resolves source dynamically if hint query fails.
+            }
+        }
         if (task && task.priority === 'P1' && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH')) {
             const inFocusedPool = this.p1FocusWorkKeys.includes(task.workKey)
                 || this.p1NormalGapFocusWorkKeys.includes(task.workKey)
@@ -2637,12 +2676,13 @@ export class LiteRepository {
                     && !isSlowCandidate(c)
                     && (!sameCatP1ALeft || c.tier === 'P1_A')
                     && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source))));
+                const baseFallbackCap = Math.max(2, maxPerSource);
                 const strictFallbackCap = Math.max(3, maxPerSource);
                 const relaxedFallbackCap = Math.min(4, Math.max(3, Math.ceil(desiredSize / 6)));
                 remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + b.jitter) || a.oldestTaskMs - b.oldestTaskMs);
-                // Pass 4a: keep strong source diversity even when filling category deficit (prevent single source hogging 7-10 slots).
-                // Pass 4b: relax non-slow cap slightly; Pass 4c: fill remaining slots only if total candidate supply is limited (e.g., few sources).
-                for (const maxSourceCap of [strictFallbackCap, relaxedFallbackCap, Math.max(5, relaxedFallbackCap + 1), desiredSize]) {
+                // Pass 4a..4c: fill evenly up to 2 -> 3 -> 4 per source (honoring tight SOURCE_CONCURRENCY_LIMITS);
+                // Pass 4d: emergency fill only when distinct supply is exhausted.
+                for (const maxSourceCap of [...new Set([baseFallbackCap, strictFallbackCap, relaxedFallbackCap, desiredSize])]) {
                     if (nextFocus.length >= desiredSize)
                         break;
                     const isEmergencyPass = maxSourceCap === desiredSize;
@@ -2669,6 +2709,27 @@ export class LiteRepository {
                             continue;
                         const isSlow = isSlowCandidate(chosen);
                         const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
+                        const sourceConcurrencyCap = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
+                        const softSourceCap = sourceConcurrencyCap
+                            ? Math.min(maxSourceCap, Math.max(2, sourceConcurrencyCap))
+                            : maxSourceCap;
+                        if (!isEmergencyPass && chosenSourceCount >= softSourceCap) {
+                            continue;
+                        }
+                        if (isEmergencyPass && chosenSourceCount >= Math.min(relaxedFallbackCap, sourceConcurrencyCap ?? relaxedFallbackCap)) {
+                            const otherHealthyUnderCapped = remainingCandidates.some((c) => {
+                                if (selectedSet.has(c.workKey) || c.isDegraded)
+                                    return false;
+                                if (catNeedsFill && c.category !== chosen.category)
+                                    return false;
+                                if (hasSameCatP1ALeft && c.tier !== 'P1_A')
+                                    return false;
+                                const cap = Math.min(relaxedFallbackCap, SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? relaxedFallbackCap);
+                                return (sourceCounts.get(c.source) || 0) < cap;
+                            });
+                            if (otherHealthyUnderCapped)
+                                continue;
+                        }
                         const hasHealthyInCategory = remainingCandidates.some((c) => !selectedSet.has(c.workKey)
                             && c.category === chosen.category
                             && !c.isDegraded

@@ -198,7 +198,7 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   // Eight pages lets three admitted chapters occupy that existing hard fence;
   // it never widens the global download, buffer, byte, Telegram, or YSQL cap.
   mangaflix: { maxChapters: 8, fairMaxChapters: 6, maxPagesPerChapter: 10 },
-  manhastro: { maxChapters: 5, fairMaxChapters: 4, maxPagesPerChapter: 8 },
+  manhastro: { maxChapters: 3, fairMaxChapters: 2, maxPagesPerChapter: 8 },
   mediocretoons: { maxChapters: 6, fairMaxChapters: 4, maxPagesPerChapter: 10 },
   mangotoons: { maxChapters: 8, fairMaxChapters: 4, maxPagesPerChapter: 4 },
   taimumangas: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
