@@ -648,7 +648,8 @@ export class LiteExecutor {
       for (const s of extraActiveBySource.keys()) candidateSources.add(s);
     }
     for (const source of candidateSources) {
-      const slotActive = this.sourceSlots.get(source)?.active ?? 0;
+      const slot = this.sourceSlots.get(source);
+      const slotActive = slot ? slot.active + slot.queued : 0;
       const active = Math.max(slotActive, extraActiveBySource?.get(source) ?? 0);
       const isSlow = this.performanceTracker?.getTier(source) === 'SLOW';
       const hardCap = isSlow
@@ -814,7 +815,8 @@ export class LiteExecutor {
       const slot = this.sourceSlots.get(source);
       const capacity = this.sourceCapacity(source);
       if (slot) slot.setCapacity(capacity);
-      const active = Math.max(slot ? slot.active : 0, extraActiveBySource?.get(source) ?? 0);
+      const slotOccupied = slot ? slot.active + slot.queued : 0;
+      const active = Math.max(slotOccupied, extraActiveBySource?.get(source) ?? 0);
       if (active >= capacity) saturatedSet.add(source);
     }
     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);

@@ -237,7 +237,7 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   ler999: { maxChapters: 4, maxPagesPerChapter: 6 },
   maidscan: { maxChapters: 4, maxPagesPerChapter: 8 },
   hentaihome: { maxChapters: 4, maxPagesPerChapter: 6 },
-  mundohentai: { maxChapters: 4, maxPagesPerChapter: 6 },
+  mundohentai: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 4 },
   hentaiseason: { maxChapters: 4, maxPagesPerChapter: 6 },
   // New source validated through the shared Madara adapter. Start
   // conservatively: it is an opportunistic P2 provider, not a throughput lane.
