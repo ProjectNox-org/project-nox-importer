@@ -267,9 +267,9 @@ describe('Segment 01/24 Remediation Regressions', () => {
 
     const mangoLimiter = new HostRateLimiter(2.0);
     new MangoToonsAdapter(mangoLimiter);
-    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(2.2);
+    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(1.8);
     for (let i = 0; i < 60; i++) mangoLimiter.recordSuccess('cdn.mangotoons.com');
-    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(3.0);
+    expect(mangoLimiter.getHostRate('cdn.mangotoons.com')).toBeLessThanOrEqual(2.0);
     expect(SOURCE_CONCURRENCY_LIMITS.mangotoons.fairMaxChapters).toBeLessThanOrEqual(4);
     expect(SOURCE_CONCURRENCY_LIMITS.mangotoons.maxPagesPerChapter).toBeLessThanOrEqual(4);
 
