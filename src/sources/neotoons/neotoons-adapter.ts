@@ -17,7 +17,7 @@ export class NeoToonsAdapter implements SourceAdapter {
     private readonly transport: typeof fetch = fetch,
   ) {
     this.rateLimiter.setHostRate('api.neotoons.com.br', 3.0, 6, 6);
-    this.rateLimiter.setHostRate('cdn.neotoons.com.br', 8.0, 16, 16);
+    this.rateLimiter.setHostRate('cdn.neotoons.com.br', 4.0, 8, 6.0, 1.5);
   }
 
   get probeUrl(): string {
@@ -164,6 +164,15 @@ export class NeoToonsAdapter implements SourceAdapter {
   }
 
   getImageHeaders(): Record<string, string> {
-    return { Referer: `${this.baseUrl}/`, 'User-Agent': DEFAULT_UA, Accept: 'image/avif,image/webp,image/*,*/*;q=0.8' };
+    return {
+      Origin: this.baseUrl,
+      Referer: `${this.baseUrl}/`,
+      'User-Agent': DEFAULT_UA,
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+      'Sec-Fetch-Site': 'same-site',
+      'Sec-Fetch-Mode': 'no-cors',
+      'Sec-Fetch-Dest': 'image',
+    };
   }
 }

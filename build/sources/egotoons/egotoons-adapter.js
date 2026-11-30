@@ -11,8 +11,8 @@ export class EgoToonsAdapter {
     constructor(rateLimiter = new HostRateLimiter(2.0), transport = fetch) {
         this.rateLimiter = rateLimiter;
         this.transport = transport;
-        this.rateLimiter.setHostRate('egotoons.com', 2.0, 4, 4);
-        this.rateLimiter.setHostRate('api.egotoons.com', 1.8, 3, 3);
+        this.rateLimiter.setHostRate('egotoons.com', 1.5, 3, 3);
+        this.rateLimiter.setHostRate('api.egotoons.com', 1.2, 2, 2.5, 0.5);
     }
     get probeUrl() {
         return `${this.baseUrl}/api/obras.js?pagina=1&limite=1&ordenarPor=recentes`;
