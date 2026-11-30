@@ -877,7 +877,7 @@ export class LiteExecutor {
      * bounded priority waiter merely receives the next released slot and never
      * preempts an in-flight chapter or expands source/global concurrency.
      */
-    async acquireSourcePermit(task, workerId, source) {
+    async acquireSourcePermit(task, workerId, source, allowFallbackOnSaturation = false) {
         const sourceSlot = this.sourceSlot(source);
         await this.refreshStaleSingletonDemand(source, sourceSlot);
         const urgent = task.priority === 'STAFF' || task.priority === 'P0';
@@ -885,6 +885,11 @@ export class LiteExecutor {
             && Boolean(this.performanceTracker)
             && this.performanceTracker.getTier(source) === 'SLOW'
             && this.hasPrimaryAlternative();
+        if (allowFallbackOnSaturation && !urgent) {
+            if (sourceSlot.available <= 0 || (useSlowBackgroundPool && this.slowBackgroundGate.available <= 0)) {
+                return null;
+            }
+        }
         const sourcePermitStartedAt = performance.now();
         let slowPermitHeld = false;
         if (useSlowBackgroundPool) {
@@ -893,14 +898,16 @@ export class LiteExecutor {
             }
             else {
                 try {
-                    await this.slowBackgroundGate.acquire(AbortSignal.timeout(1_500));
+                    await this.slowBackgroundGate.acquire(AbortSignal.timeout(allowFallbackOnSaturation ? 250 : 1_500));
                     slowPermitHeld = true;
                 }
                 catch {
                     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
                     const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
                     if (this.hasPrimaryAlternative() && !hasAmpleIdleGlobalCapacity) {
-                        await this.queue.yieldForSourceFairness(task, workerId, 4_000);
+                        if (!allowFallbackOnSaturation) {
+                            await this.queue.yieldForSourceFairness(task, workerId, 4_000);
+                        }
                         return null;
                     }
                 }
@@ -928,15 +935,17 @@ export class LiteExecutor {
         }
         let priorityReservation = urgent && this.prioritySourceWaitGate.tryAcquire();
         try {
-            // Bounded wait up to 2.5s for an in-flight page wave to release a permit,
-            // avoiding claim/yield thrashing and keeping workers productive.
-            await sourceSlot.acquire(AbortSignal.timeout(2_500));
+            const waitTimeoutMs = allowFallbackOnSaturation ? 250 : (this.hasFairAlternative(source) ? 800 : 2_500);
+            await sourceSlot.acquire(AbortSignal.timeout(waitTimeoutMs));
             return buildPermit(performance.now() - sourcePermitStartedAt);
         }
         catch (error) {
             if (slowPermitHeld) {
                 slowPermitHeld = false;
                 this.slowBackgroundGate.release();
+            }
+            if (allowFallbackOnSaturation) {
+                return null;
             }
             if (!priorityReservation && this.hasFairAlternative(source)) {
                 await this.queue.yieldForSourceFairness(task, workerId, 3_000);
@@ -1368,9 +1377,14 @@ export class LiteExecutor {
             // A hot source must not keep a worker parked when the bounded runtime
             // sample has a healthy alternative ready. Normal work remains a durable
             // yield; one STAFF/P0 task instead reserves the next source slot.
-            const sourcePermit = await this.acquireSourcePermit(task, workerId, route.source);
-            if (!sourcePermit)
+            const sourcePermit = await this.acquireSourcePermit(task, workerId, route.source, hasAlternativeFallback);
+            if (!sourcePermit) {
+                if (hasAlternativeFallback) {
+                    lastError = new Error(`SOURCE_CAPACITY_SATURATED:${route.source}`);
+                    continue;
+                }
                 return;
+            }
             const { release: releaseSourcePermit } = sourcePermit;
             sourcePermitWaitMs = sourcePermit.waitMs;
             try {

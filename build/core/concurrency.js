@@ -231,7 +231,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     nhentaibr: { maxChapters: 4, maxPagesPerChapter: 6 },
     brasilhentai: { maxChapters: 3, maxPagesPerChapter: 6 },
     // New PT-BR sources (discovery batch 2026-11-29)
-    animy: { maxChapters: 4, maxPagesPerChapter: 8 },
+    animy: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 6 },
     neotoons: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 3 },
     hipertoon: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 3 },
     egotoons: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 2 },
