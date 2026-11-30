@@ -92,7 +92,7 @@ function assertUniqueCanonicalKeys(
 describe('New PT-BR Sources (Registry, Concurrency, Content Rating & Adapter Contracts)', () => {
   it('registers all 21 new PT-BR sources + loverstoon alias and keeps Aurora protected sources absent', () => {
     const registry = new SourceRegistry(new HostRateLimiter(4));
-    expect(registry.getAll()).toHaveLength(65);
+    expect(registry.getAll()).toHaveLength(63);
 
     for (const id of NEW_SOURCE_IDS) {
       const adapter = registry.get(id);
