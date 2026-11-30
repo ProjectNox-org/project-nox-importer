@@ -3962,8 +3962,10 @@ export class ImporterLiteRuntime {
                     : excludedKey;
                 const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
                 const memoMap = (this.emptyTierClaimMemo ??= new Map());
-                const tryClaimCategoryTier = async (cat, requireP1A) => {
-                    const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${excludedKey}:${hardExcludedKey}`;
+                const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
+                    const excl = useHardExcluded ? hardExcludedForMemo : excludedSources;
+                    const exclKey = useHardExcluded ? hardExcludedKey : excludedKey;
+                    const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
                     const memoTtlMs = requireP1A ? 5_000 : 2_500;
@@ -3973,17 +3975,11 @@ export class ImporterLiteRuntime {
                     const tierFocusKeys = requireP1A
                         ? (cat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys)
                         : (cat === 'ADULT_18' ? p1BAdultKeys : p1BNormalKeys);
-                    activeExcluded = excludedSources;
+                    activeExcluded = excl;
                     // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
-                    let claimed = await claimUnfocusedCategory(cat, requireP1A, excludedSources, tierFocusKeys);
+                    const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);
                     if (claimed)
                         return claimed;
-                    if (hardExcludedForMemo.length < excludedSources.length) {
-                        activeExcluded = hardExcludedForMemo;
-                        claimed = await claimUnfocusedCategory(cat, requireP1A, hardExcludedForMemo, tierFocusKeys);
-                        if (claimed)
-                            return claimed;
-                    }
                     memoMap.set(memoKey, { at: nowMs, focusSig });
                     if (memoMap.size > 32) {
                         const oldestKey = memoMap.keys().next().value;
@@ -3992,15 +3988,24 @@ export class ImporterLiteRuntime {
                     }
                     return null;
                 };
-                // Keep P1-A strictly ahead of P1-B within each category, and exhaust the trailing/preferred
-                // category (P1-A then P1-B) before spilling a worker across to the opposite category.
-                task = await tryClaimCategoryTier(preferredCat, true);
+                // Keep P1-A strictly ahead of P1-B within each category, and exhaust fair-unsaturated sources across
+                // preferred/opposite categories before relaxing to hardExcluded caps (preventing claim->yield thrashing).
+                task = await tryClaimCategoryTier(preferredCat, true, false);
                 if (!task)
-                    task = await tryClaimCategoryTier(preferredCat, false);
+                    task = await tryClaimCategoryTier(preferredCat, false, false);
                 if (!task)
-                    task = await tryClaimCategoryTier(otherCat, true);
+                    task = await tryClaimCategoryTier(otherCat, true, false);
                 if (!task)
-                    task = await tryClaimCategoryTier(otherCat, false);
+                    task = await tryClaimCategoryTier(otherCat, false, false);
+                if (!task && hardExcludedForMemo.length < excludedSources.length) {
+                    task = await tryClaimCategoryTier(preferredCat, true, true);
+                    if (!task)
+                        task = await tryClaimCategoryTier(preferredCat, false, true);
+                    if (!task)
+                        task = await tryClaimCategoryTier(otherCat, true, true);
+                    if (!task)
+                        task = await tryClaimCategoryTier(otherCat, false, true);
+                }
                 if (!task && hasP1APools) {
                     // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).
                     void this.refreshP1FocusGroupNow(true);

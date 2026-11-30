@@ -3010,7 +3010,7 @@ export class LiteRepository {
         remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + b.jitter) || a.oldestTaskMs - b.oldestTaskMs);
         // Pass 4a..4d: fill evenly up to 2 -> 3 -> 4 -> 6 per source (honoring tight SOURCE_CONCURRENCY_LIMITS);
         // Pass 4e: emergency fill only when total healthy supply < desiredSize.
-        const emergencySingleSourceCap = Math.max(8, Math.ceil(desiredSize * 0.25));
+        const emergencySingleSourceCap = Math.max(6, Math.ceil(desiredSize * 0.22));
         for (const maxSourceCap of [...new Set([baseFallbackCap, strictFallbackCap, relaxedFallbackCap, boundedSpillCap, desiredSize])]) {
           if (nextFocus.length >= desiredSize) break;
           const isEmergencyPass = maxSourceCap === desiredSize;
