@@ -1871,22 +1871,25 @@ export class ImporterLiteRuntime {
             if (targetSize < 8)
                 return { normal: 3, adult: 4 };
             const half = Math.floor(targetSize / 2);
-            const minor = Math.max(3, half - 2);
+            const minCatFloor = targetSize >= 20 ? 10 : Math.max(3, half - 2);
+            const minor = Math.max(minCatFloor, half - 2);
             const major = Math.max(4, targetSize - minor);
-            const slightMinor = Math.max(3, half - 1);
+            const slightMinor = Math.max(minCatFloor, half - 1);
             const slightMajor = Math.max(4, targetSize - slightMinor);
             const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
             if (sampleCount >= 15) {
-                if (catSnap.adultRate5mPerMin < 7.5 && catSnap.normalRate5mPerMin >= 13.5) {
+                if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 13)
+                    || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 13.0)) {
                     return { normal: minor, adult: major };
                 }
-                if (catSnap.adultRate5mPerMin < 10 && catSnap.normalRate5mPerMin >= 12.0) {
+                if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 12.0) {
                     return { normal: slightMinor, adult: slightMajor };
                 }
-                if (catSnap.normalRate5mPerMin < 7.5 && catSnap.adultRate5mPerMin >= 13.5) {
+                if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 13)
+                    || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 13.0)) {
                     return { normal: major, adult: minor };
                 }
-                if (catSnap.normalRate5mPerMin < 10 && catSnap.adultRate5mPerMin >= 12.0) {
+                if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 12.0) {
                     return { normal: slightMajor, adult: slightMinor };
                 }
             }
