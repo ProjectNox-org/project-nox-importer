@@ -2167,7 +2167,7 @@ export class LiteRepository {
       : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
     const maxSlowPerSource = Math.min(maxPerSource, 1);
     const maxTotalSlowInFocus = Math.max(4, Math.floor(desiredSize * 0.4));
-    const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool', 'mrtenzus']);
+    const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['manhastro', 'mrtenzus']);
     const degradedSources = new Set<string>();
     const maxForSource = (source: string): number => {
       if (degradedSources.has(source)) return 1;
@@ -3021,6 +3021,12 @@ export class LiteRepository {
               ? Math.min(maxSourceCap, Math.max(2, sourceConcurrencyCap))
               : maxSourceCap;
             if (!isEmergencyPass && chosenSourceCount >= softSourceCap) {
+              continue;
+            }
+            if (!isEmergencyPass && ((chosen.source === 'manhastro' && chosenSourceCount >= 3) || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
+              continue;
+            }
+            if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'manhastro' && chosenSourceCount >= 3) || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
               continue;
             }
             if (isEmergencyPass && chosenSourceCount >= Math.min(relaxedFallbackCap, sourceConcurrencyCap ?? relaxedFallbackCap)) {
