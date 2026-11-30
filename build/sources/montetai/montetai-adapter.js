@@ -6,6 +6,7 @@ export class MonteTaiAdapter extends MadaraAdapter {
             name: 'Monte Tai',
             baseUrl: 'https://montetaiscanlator.xyz',
             mangaSubString: 'manga',
+            rateLimitRps: 1.5,
         }, rateLimiter, transport);
     }
 }
