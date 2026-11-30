@@ -386,16 +386,20 @@ export class DualCategoryThroughputBalancer {
                 return 'NORMAL';
             }
         }
-        // Fast 1-minute reactivity: prevent single-minute <10/min dips while capping catchup share <= 0.65.
+        // Fast 1-minute reactivity: prevent single-minute <10/min dips while keeping both categories active.
         if (a1m < safe1mFloor && n1m >= safe1mFloor) {
-            const maxCatchupShare = n1m >= target * 1.3 ? 0.65 : 0.60;
+            const maxCatchupShare = a1m < target && n1m >= target * 1.5
+                ? 0.72
+                : (n1m >= target * 1.3 ? 0.65 : 0.60);
             if (totalActive === 0 || aShare < maxCatchupShare) {
                 return 'ADULT_18';
             }
             return 'NORMAL';
         }
         if (n1m < safe1mFloor && a1m >= safe1mFloor) {
-            const maxCatchupShare = a1m >= target * 1.3 ? 0.65 : 0.60;
+            const maxCatchupShare = n1m < target && a1m >= target * 1.5
+                ? 0.72
+                : (a1m >= target * 1.3 ? 0.65 : 0.60);
             if (totalActive === 0 || nShare < maxCatchupShare) {
                 return 'NORMAL';
             }

@@ -1836,7 +1836,7 @@ export class LiteExecutor {
         }
         const message = String(lastError?.message || 'IMPORT_FAILED');
         const permanent = /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas/.test(message)
-            || (/INVALID_PAGE_MANIFEST/.test(message) && task.attempts >= 3);
+            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404)/.test(message) && task.attempts >= 3);
         const retryAfter = Number(lastError?.retryAfter || lastError?.parameters?.retry_after || 0);
         await this.queue.finish(task, workerId, {
             state: permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT', reason: message.slice(0, 500),
