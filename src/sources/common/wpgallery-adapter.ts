@@ -2,13 +2,19 @@ import { SourceAdapter, SourceWorkSummary, SourceWorkDetails, SourceChapterSumma
 import { HostRateLimiter } from '../../core/rate-limiter.js';
 import { Logger } from '../../core/logger.js';
 import { ADULT_ONLY_SOURCES } from '../../core/content-rating.js';
-import { slugify, decodeHtmlEntities, stripHtml } from './html-utils.js';
+import { slugify, decodeHtmlEntities, stripHtml, extractLargestSrcsetUrl } from './html-utils.js';
 
 export interface WpGalleryOptions {
   id: string;
   name: string;
   baseUrl: string;
   rateLimitRps?: number;
+  excludeCategories?: number[];
+  excludeSticky?: boolean;
+  preferLargestSrcset?: boolean;
+  filterOffsiteAnchorImages?: boolean;
+  titleCleaner?: (title: string) => string;
+  ignoreImageUrlRegex?: RegExp;
 }
 
 type WpTerm = { name?: unknown; taxonomy?: unknown };
@@ -78,6 +84,12 @@ export class WpGalleryAdapter implements SourceAdapter {
   readonly id: string;
   readonly name: string;
   readonly baseUrl: string;
+  protected readonly excludeCategories?: number[];
+  protected readonly excludeSticky?: boolean;
+  protected readonly preferLargestSrcset?: boolean;
+  protected readonly filterOffsiteAnchorImages?: boolean;
+  protected readonly titleCleaner?: (title: string) => string;
+  protected readonly ignoreImageUrlRegex?: RegExp;
 
   protected logger: Logger;
 
@@ -89,6 +101,12 @@ export class WpGalleryAdapter implements SourceAdapter {
     this.id = options.id;
     this.name = options.name;
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
+    this.excludeCategories = options.excludeCategories;
+    this.excludeSticky = options.excludeSticky;
+    this.preferLargestSrcset = options.preferLargestSrcset;
+    this.filterOffsiteAnchorImages = options.filterOffsiteAnchorImages;
+    this.titleCleaner = options.titleCleaner;
+    this.ignoreImageUrlRegex = options.ignoreImageUrlRegex;
     this.logger = new Logger(`WpGalleryAdapter:${this.id}`);
 
     const host = new URL(this.baseUrl).host;
@@ -167,18 +185,35 @@ export class WpGalleryAdapter implements SourceAdapter {
     const page = cursor ? parseInt(cursor, 10) : 1;
     const perPage = 20;
 
-    const url = `${this.baseUrl}/wp-json/wp/v2/posts?page=${page}&per_page=${perPage}&_embed=wp:featuredmedia`;
+    const urlObj = new URL(`${this.baseUrl}/wp-json/wp/v2/posts`);
+    urlObj.searchParams.set('page', String(page));
+    urlObj.searchParams.set('per_page', String(perPage));
+    urlObj.searchParams.set('_embed', 'wp:featuredmedia');
+    if (this.excludeCategories?.length) {
+      urlObj.searchParams.set('categories_exclude', this.excludeCategories.join(','));
+    }
+    if (this.excludeSticky) {
+      urlObj.searchParams.set('sticky', 'false');
+    }
+    const url = urlObj.toString();
 
     try {
       const posts = await this.fetchJson<any[]>(url);
       const works: SourceWorkSummary[] = [];
+      const baseHost = new URL(this.baseUrl).host.replace(/^www\./, '');
 
       for (const p of posts) {
         const rawSlug = String(p.slug || '');
         if (/^https?-/i.test(rawSlug)) continue;
-        const title = decodeHtmlEntities(stripHtml(p.title?.rendered || '')).trim();
+        const link = String(p.link || '');
+        if (link.startsWith('http')) {
+          try {
+            if (new URL(link).host.replace(/^www\./, '') !== baseHost) continue;
+          } catch {}
+        }
+        const rawTitle = decodeHtmlEntities(stripHtml(p.title?.rendered || '')).trim();
+        const title = this.titleCleaner ? this.titleCleaner(rawTitle) : rawTitle;
         const id = String(p.id);
-        const link = p.link || '';
         const coverUrl =
           p._embedded?.['wp:featuredmedia']?.[0]?.source_url ||
           extractFirstWpContentImage(p.content?.rendered) ||
@@ -214,7 +249,8 @@ export class WpGalleryAdapter implements SourceAdapter {
       if (/^https?-/i.test(String(p.slug || ''))) {
         throw new Error(`PROMO_LINK_POST_NOT_A_WORK:${sourceWorkId}`);
       }
-      const title = decodeHtmlEntities(stripHtml(p.title?.rendered || '')).trim();
+      const rawTitle = decodeHtmlEntities(stripHtml(p.title?.rendered || '')).trim();
+      const title = this.titleCleaner ? this.titleCleaner(rawTitle) : rawTitle;
       const synopsis = p.excerpt?.rendered ? decodeHtmlEntities(stripHtml(p.excerpt.rendered)).trim() : undefined;
       const featuredCoverUrl = p._embedded?.['wp:featuredmedia']?.[0]?.source_url || null;
       const contentCoverUrl = extractFirstWpContentImage(p.content?.rendered);
@@ -283,11 +319,35 @@ export class WpGalleryAdapter implements SourceAdapter {
       const contentHtml = p.content?.rendered || '';
 
       const pages: string[] = [];
+      const baseHost = new URL(this.baseUrl).host.replace(/^www\./, '');
+      let filteredHtml = contentHtml;
+      if (this.filterOffsiteAnchorImages) {
+        filteredHtml = contentHtml.replace(/<a\b[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*>[\s\S]*?<\/a>/gi, (whole: string, href: string) => {
+          try {
+            return new URL(href).host.replace(/^www\./, '') !== baseHost ? '' : whole;
+          } catch {
+            return whole;
+          }
+        });
+      }
 
       // Extract images from rendered content
-      const imgRegex = /<img[^>]+(?:src|data-src)=["']([^"']+)["'][^>]*>/gi;
-      for (const m of contentHtml.matchAll(imgRegex)) {
-        const src = m[1];
+      const imgTagRegex = /<img\b[^>]*>/gi;
+      for (const m of filteredHtml.matchAll(imgTagRegex)) {
+        const tag = m[0];
+        let src = '';
+        if (this.preferLargestSrcset) {
+          const srcsetMatch = tag.match(/\b(?:data-srcset|srcset)=["']([^"']+)["']/i);
+          if (srcsetMatch) {
+            src = extractLargestSrcsetUrl(srcsetMatch[1], this.baseUrl) || '';
+          }
+        }
+        if (!src) {
+          const srcMatch = tag.match(/\b(?:data-lazy-src|data-src|src)=["']([^"']+)["']/i);
+          src = srcMatch?.[1] ? decodeHtmlEntities(srcMatch[1]).trim() : '';
+        }
+        if (!src) continue;
+        if (this.ignoreImageUrlRegex && this.ignoreImageUrlRegex.test(src)) continue;
         if (
           !src.includes('avatar') &&
           !src.includes('logo') &&

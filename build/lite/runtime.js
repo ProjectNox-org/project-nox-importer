@@ -1281,13 +1281,18 @@ export class ImporterLiteRuntime {
         const attemptedAt = new Date().toISOString();
         let sources;
         try {
-            sources = await this.pool.query(`SELECT id,sync_interval_minutes FROM importer_sources
+            sources = await this.pool.query(`SELECT id, sync_interval_minutes,
+        NOT EXISTS (
+          SELECT 1 FROM importer_work_mappings iwm
+          WHERE iwm.source = importer_sources.id AND iwm.work_id IS NOT NULL
+        ) AS unseeded
+        FROM importer_sources
         WHERE enabled=true AND (
           COALESCE(status,'ACTIVE') IN ('ACTIVE','DEGRADED','RECOVERING') OR
           (status='COOLDOWN' AND cooldown_until IS NOT NULL AND cooldown_until<=now())
         )
           AND COALESCE(catalog_discovery_enabled,true)
-        ORDER BY id`);
+        ORDER BY unseeded DESC, id`);
         }
         catch (error) {
             const message = String(error?.message || 'DISCOVERY_SEED_SOURCE_READ_FAILED').slice(0, 240);
@@ -1300,11 +1305,17 @@ export class ImporterLiteRuntime {
         let inserted = 0;
         let failed = 0;
         let lastError = null;
-        for (const [index, { id, sync_interval_minutes }] of sources.rows.entries()) {
+        let unseededIndex = 0;
+        let seededIndex = 0;
+        for (const row of sources.rows) {
+            const { id, sync_interval_minutes } = row;
+            // Newly added / zero-mapping sources stagger every 5s right after boot so all 21 new providers
+            // can begin discovering flagship works immediately instead of waiting behind 64-minute offsets.
+            const offsetMs = row.unseeded ? (unseededIndex++) * 5_000 : ((seededIndex++) * 60_000);
             try {
                 const result = await this.queue.enqueue({ taskType: 'DISCOVER', workKey: `source:${id}`, priority: 'P2',
                     idempotencyKey: `lite:discover:${id}`, payload: { source: id, syncIntervalMinutes: sync_interval_minutes },
-                    checkpoint: { cursor: null }, nextRunAt: new Date(firstRun + index * 60_000), skipReadyWorkRefresh: true });
+                    checkpoint: { cursor: null }, nextRunAt: new Date(firstRun + offsetMs), skipReadyWorkRefresh: true });
                 if (result.inserted)
                     inserted++;
             }
@@ -1402,8 +1413,8 @@ export class ImporterLiteRuntime {
         }
         // Coverage enrollment runs dynamically: while works are being enrolled or sources
         // are being checked during an active pass, progress rapidly in bounded batches.
-        // In steady-state with all 43 sources verified covered, it relaxes to a two-minute cadence.
-        const minInterval = (this.p0CoverageZeroStreak >= 43) ? 120_000 : 500;
+        // In steady-state with all 64 sources verified covered, it relaxes to a two-minute cadence.
+        const minInterval = (this.p0CoverageZeroStreak >= 64) ? 120_000 : 500;
         if (Date.now() - this.lastP0CoverageRefillAt < minInterval)
             return;
         if (!this.p0MonitorCoverageRefillGate.tryAcquire())
@@ -1429,7 +1440,7 @@ export class ImporterLiteRuntime {
             }
             else if (refill.source) {
                 this.p0CoverageZeroStreak += 1;
-                if (this.p0CoverageZeroStreak < 43 && !this.stopped && this.isRuntimeLeader && !(process.env.NODE_ENV === 'test' || process.env.VITEST)) {
+                if (this.p0CoverageZeroStreak < 64 && !this.stopped && this.isRuntimeLeader && !(process.env.NODE_ENV === 'test' || process.env.VITEST)) {
                     const nextRefill = setTimeout(() => void this.refillP0MonitorCoverage().catch(() => { }), 500);
                     nextRefill.unref();
                 }
@@ -2001,7 +2012,7 @@ export class ImporterLiteRuntime {
         this.lastMediocrePreferredRefreshAt = now;
         const enabled = await resolveMediocrePreferred(this.pool);
         this.mediocrePreferred = enabled;
-        this.executor.setMediocrePreferred(enabled);
+        this.executor?.setMediocrePreferred?.(enabled);
     }
     async runRecoveryTurnSingleFlight() {
         await this.refreshMetadataReplayV4ExclusiveMode();
@@ -3874,8 +3885,8 @@ export class ImporterLiteRuntime {
             const effectiveFocusKeys = focusWorkKeys.length > 0
                 ? focusWorkKeys
                 : [...new Set([...normalFocusKeys, ...adultFocusKeys])];
-            const activeSourceByTaskId = new Map(this.inFlightClaimSourceByTaskId);
-            for (const lv of this.workerLiveness.values()) {
+            const activeSourceByTaskId = new Map(this.inFlightClaimSourceByTaskId || []);
+            for (const lv of (this.workerLiveness?.values?.() || [])) {
                 if (lv.taskId && lv.source && (lv.stage === 'DOWNLOAD' || lv.stage === 'FINALIZE' || lv.stage === 'PUBLISH')) {
                     activeSourceByTaskId.set(lv.taskId, lv.source);
                 }
@@ -3906,22 +3917,21 @@ export class ImporterLiteRuntime {
                         chaptersOnly: true,
                     });
                 };
-                // Always probe all P1-A pools ahead of any P1-B pool except the preferred category's own P1-B when it has no P1-A.
-                const orderedPools = prefCategory === 'ADULT_18'
-                    ? (p1AAdultKeys.length > 0
-                        ? [p1AAdultKeys, p1ANormalKeys, p1BAdultKeys, p1BNormalKeys]
-                        : [p1BAdultKeys, p1ANormalKeys, p1BNormalKeys])
-                    : (p1ANormalKeys.length > 0
-                        ? [p1ANormalKeys, p1AAdultKeys, p1BNormalKeys, p1BAdultKeys]
-                        : [p1BNormalKeys, p1AAdultKeys, p1BAdultKeys]);
-                for (const keys of orderedPools) {
+                // Always probe ALL P1-A pools (focus + unfocused requireP1A, even under hard-cap relaxation)
+                // ahead of any P1-B pool to strictly enforce P1-A > P1-B priority.
+                const orderedP1APools = prefCategory === 'ADULT_18'
+                    ? [p1AAdultKeys, p1ANormalKeys]
+                    : [p1ANormalKeys, p1AAdultKeys];
+                const orderedP1BPools = prefCategory === 'ADULT_18'
+                    ? [p1BAdultKeys, p1BNormalKeys]
+                    : [p1BNormalKeys, p1BAdultKeys];
+                for (const keys of orderedP1APools) {
                     task = await claimFocusPool(keys, activeExcluded);
                     if (task)
                         break;
                 }
-                // Bounded unfocused fallback BEFORE relaxing soft source caps: keeps source diversity healthy
-                // while strictly holding P1-A works ahead of P1-B whenever any P1-A pool is active.
-                if (!task && effectiveFocusKeys.length > 0) {
+                // Bounded unfocused P1-A fallback BEFORE admitting any P1-B work or relaxing soft source caps.
+                if (!task && hasP1APools && effectiveFocusKeys.length > 0) {
                     const prefFocusKeys = prefCategory === 'ADULT_18'
                         ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
                         : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
@@ -3929,7 +3939,7 @@ export class ImporterLiteRuntime {
                         focusWorkKeys: prefFocusKeys,
                         preferFocus: true,
                         strictFocus: false,
-                        requireP1A: hasP1APools,
+                        requireP1A: true,
                         preferredCategory: prefCategory,
                         excludedSources: activeExcluded,
                         chaptersOnly: true,
@@ -3939,12 +3949,12 @@ export class ImporterLiteRuntime {
                     const hardExcluded = this.executor.getHardSaturatedSources(liveCounts);
                     if (hardExcluded.length < activeExcluded.length) {
                         activeExcluded = hardExcluded;
-                        for (const keys of orderedPools) {
+                        for (const keys of orderedP1APools) {
                             task = await claimFocusPool(keys, activeExcluded);
                             if (task)
                                 break;
                         }
-                        if (!task && effectiveFocusKeys.length > 0) {
+                        if (!task && hasP1APools && effectiveFocusKeys.length > 0) {
                             const prefFocusKeys = prefCategory === 'ADULT_18'
                                 ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
                                 : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
@@ -3952,13 +3962,35 @@ export class ImporterLiteRuntime {
                                 focusWorkKeys: prefFocusKeys,
                                 preferFocus: true,
                                 strictFocus: false,
-                                requireP1A: hasP1APools,
+                                requireP1A: true,
                                 preferredCategory: prefCategory,
                                 excludedSources: activeExcluded,
                                 chaptersOnly: true,
                             });
                         }
                     }
+                }
+                // Only admit P1-B works when no runnable P1-A work could be claimed.
+                if (!task) {
+                    for (const keys of orderedP1BPools) {
+                        task = await claimFocusPool(keys, activeExcluded);
+                        if (task)
+                            break;
+                    }
+                }
+                if (!task && !hasP1APools && effectiveFocusKeys.length > 0) {
+                    const prefFocusKeys = prefCategory === 'ADULT_18'
+                        ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
+                        : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
+                    task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                        focusWorkKeys: prefFocusKeys,
+                        preferFocus: true,
+                        strictFocus: false,
+                        requireP1A: false,
+                        preferredCategory: prefCategory,
+                        excludedSources: activeExcluded,
+                        chaptersOnly: true,
+                    });
                 }
                 if (!task && hasP1APools) {
                     // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).

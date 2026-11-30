@@ -871,7 +871,7 @@ export class P2MetadataConsolidator {
     const nowIso = new Date().toISOString();
     const report: P2WorkQualityReport = {
       candidateKey: input.candidateKey,
-      totalMainSourcesExpected: this.options.expectedMainSourceCount ?? 43,
+      totalMainSourcesExpected: this.options.expectedMainSourceCount ?? 64,
       mainSourcesChecked,
       mainSourcesRespondedValid,
       mainSourcesFailedOrBlocked,

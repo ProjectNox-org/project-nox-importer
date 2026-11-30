@@ -12,10 +12,10 @@ import {
 } from '../src/alias-sources/index.js';
 
 describe('Gate G1 — Source Repairs and ALIAS_ONLY Boundary', () => {
-  it('registers all 44 main sources and keeps all 3 ALIAS_ONLY sources isolated', () => {
+  it('registers all 65 main sources and keeps all 3 ALIAS_ONLY sources isolated', () => {
     const registry = new SourceRegistry(new HostRateLimiter(10));
     const allMain = registry.getAll();
-    expect(allMain).toHaveLength(44);
+    expect(allMain).toHaveLength(65);
     expect(registry.get('mediocretoons')).toBeDefined();
 
     for (const aliasId of ALIAS_ONLY_SOURCE_IDS) {

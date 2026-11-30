@@ -6,6 +6,12 @@ export interface WpGalleryOptions {
     name: string;
     baseUrl: string;
     rateLimitRps?: number;
+    excludeCategories?: number[];
+    excludeSticky?: boolean;
+    preferLargestSrcset?: boolean;
+    filterOffsiteAnchorImages?: boolean;
+    titleCleaner?: (title: string) => string;
+    ignoreImageUrlRegex?: RegExp;
 }
 /**
  * WordPress exposes post categories/tags through the embedded `wp:term`
@@ -26,6 +32,12 @@ export declare class WpGalleryAdapter implements SourceAdapter {
     readonly id: string;
     readonly name: string;
     readonly baseUrl: string;
+    protected readonly excludeCategories?: number[];
+    protected readonly excludeSticky?: boolean;
+    protected readonly preferLargestSrcset?: boolean;
+    protected readonly filterOffsiteAnchorImages?: boolean;
+    protected readonly titleCleaner?: (title: string) => string;
+    protected readonly ignoreImageUrlRegex?: RegExp;
     protected logger: Logger;
     constructor(options: WpGalleryOptions, rateLimiter?: HostRateLimiter, transport?: typeof fetch);
     protected get headers(): Record<string, string>;

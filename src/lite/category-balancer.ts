@@ -430,7 +430,17 @@ export class DualCategoryThroughputBalancer {
     const totalActive = this.activeNormal + this.activeAdult;
     const nShare = totalActive > 0 ? this.activeNormal / totalActive : 0.5;
     const aShare = totalActive > 0 ? this.activeAdult / totalActive : 0.5;
-    const safe1mFloor = Math.max(13, Math.ceil(target * 1.3));
+    const safe1mFloor = Math.max(15, Math.ceil(target * 1.5));
+
+    // Prevent active worker share of either category from collapsing before a 1m dip hits <10/min.
+    if (totalActive >= 4) {
+      if (aShare < 0.42 && a1m < safe1mFloor + 3 && nShare > 0.52 && n1m >= safe1mFloor) {
+        return 'ADULT_18';
+      }
+      if (nShare < 0.42 && n1m < safe1mFloor + 3 && aShare > 0.52 && a1m >= safe1mFloor) {
+        return 'NORMAL';
+      }
+    }
 
     // Fast 1-minute reactivity: prevent single-minute <10/min dips before 5m rolling average sags.
     if (a1m < safe1mFloor && n1m >= safe1mFloor) {

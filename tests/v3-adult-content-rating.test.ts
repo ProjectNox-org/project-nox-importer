@@ -25,9 +25,9 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe('V3 +18 Content Rating Guard (P0/P1/P2 & 44 Sources)', () => {
-  it('1. flags all 15 strictly adult-only sources as CONFIRMED_ADULT_18 (age 18)', () => {
-    expect(ADULT_ONLY_SOURCES.size).toBe(15);
+describe('V3 +18 Content Rating Guard (P0/P1/P2 & 65 Sources)', () => {
+  it('1. flags all 20 strictly adult-only sources as CONFIRMED_ADULT_18 (age 18)', () => {
+    expect(ADULT_ONLY_SOURCES.size).toBe(20);
     for (const source of ADULT_ONLY_SOURCES) {
       const cls = classifyWorkContentRating({ source });
       expect(cls.decision).toBe('CONFIRMED_ADULT_18');
@@ -194,7 +194,7 @@ describe('V3 +18 Content Rating Guard (P0/P1/P2 & 44 Sources)', () => {
     const nexus = new NexusAdapter(limiter, async () =>
       jsonResponse([
         {
-          id: 'nx-18',
+          id: '00000000-0000-4000-8000-000000000018',
           title: 'Obra Adulta Nexus',
           slug: 'obra-adulta-nexus',
           content_rating: 'PORNOGRAPHIC',
@@ -202,7 +202,7 @@ describe('V3 +18 Content Rating Guard (P0/P1/P2 & 44 Sources)', () => {
         },
       ]),
     );
-    const nxDetails = await nexus.fetchWorkDetails('nx-18');
+    const nxDetails = await nexus.fetchWorkDetails('00000000-0000-4000-8000-000000000018');
     expect(nxDetails.contentRating).toBe('ADULT_18');
     expect(nxDetails.ageRating).toBe(18);
 
