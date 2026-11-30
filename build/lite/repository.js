@@ -1864,7 +1864,9 @@ export class LiteRepository {
         const maxPerSource = Math.max(2, Math.min(16, Math.floor(options.maxPerSource || 6)));
         const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 36)));
         const sourceTiers = options.sourceTiers;
-        const maxFastPerSource = Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
+        const maxFastPerSource = (options.maxPerSource !== undefined && options.maxPerSource <= 3)
+            ? Math.min(3, Math.max(maxPerSource, 3))
+            : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
         const maxSlowPerSource = Math.min(maxPerSource, 1);
         const maxTotalSlowInFocus = Math.max(1, Math.min(2, Math.floor(desiredSize * 0.12)));
         const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool']);
@@ -1999,7 +2001,7 @@ export class LiteRepository {
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 24
+        LIMIT 12
       ), candidate_normal_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2069,7 +2071,7 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 24
+        LIMIT 12
       ), candidate_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2104,9 +2106,10 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 16
+        LIMIT 8
       ), runnable_diverse_sources AS MATERIALIZED (
-        SELECT src.id AS source
+        SELECT src.id AS source,
+          (COALESCE(sh.consecutive_failures, 0) >= 3) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
         WHERE src.enabled = true
@@ -2123,7 +2126,7 @@ export class LiteRepository {
           rw.last_claimed_at,
           row_number() OVER (
             PARTITION BY iwm.source, ${adultWorkSqlPred}
-            ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+            ORDER BY rds.is_degraded ASC, rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
           ) AS rn
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
@@ -2139,25 +2142,19 @@ export class LiteRepository {
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
-      ), candidate_source_diverse_works AS (
-        SELECT rsd.work_key, rsd.work_id, rsd.next_run_at, rsd.last_claimed_at
-        FROM ranked_source_diverse rsd
-        WHERE rsd.rn <= 2
           AND EXISTS (
             SELECT 1 FROM importer_lite_tasks rt
             JOIN importer_lite_chapter_sources rcs
               ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
              AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            JOIN importer_sources rsrc ON rsrc.id = rcs.source
-            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
-            WHERE rt.work_key = rsd.work_key AND rt.state = 'READY' AND rt.priority = 2
+            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
               AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
-              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
-              AND ${sourceExecutionEligibilitySql('rsrc')}
-              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
+              AND rcs.source = iwm.source
           )
+      ), candidate_source_diverse_works AS (
+        SELECT rsd.work_key, rsd.work_id, rsd.next_run_at, rsd.last_claimed_at
+        FROM ranked_source_diverse rsd
+        WHERE rsd.rn <= 2
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
         UNION
@@ -2186,18 +2183,35 @@ export class LiteRepository {
         SELECT
           rpw.work_key,
           rpw.work_id,
-          count(t.id)::int AS remaining_chapters,
-          min(t.created_at) AS oldest_task_at,
-          (array_agg(t.chapter_key ORDER BY COALESCE(NULLIF(t.payload->>'orderKey', ''), t.chapter_key) ASC, t.next_run_at ASC, t.created_at ASC))[1] AS frontier_chapter_key,
-          min(NULLIF(t.payload->>'orderKey', '')) AS min_ready_order_key
+          agg.remaining_chapters,
+          agg.oldest_task_at,
+          ft.frontier_chapter_key,
+          agg.min_ready_order_key
         FROM ready_p1_works rpw
-        JOIN importer_lite_tasks t
-          ON t.work_key = rpw.work_key
-         AND t.state = 'READY'
-         AND t.priority = 2
-         AND t.monitoring = false
-         AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-        GROUP BY rpw.work_key, rpw.work_id
+        CROSS JOIN LATERAL (
+          SELECT
+            count(t.id)::int AS remaining_chapters,
+            min(t.created_at) AS oldest_task_at,
+            min(NULLIF(t.payload->>'orderKey', '')) AS min_ready_order_key
+          FROM importer_lite_tasks t
+          WHERE t.work_key = rpw.work_key
+            AND t.state = 'READY'
+            AND t.priority = 2
+            AND t.monitoring = false
+            AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+        ) agg
+        CROSS JOIN LATERAL (
+          SELECT t2.chapter_key AS frontier_chapter_key
+          FROM importer_lite_tasks t2
+          WHERE t2.work_key = rpw.work_key
+            AND t2.state = 'READY'
+            AND t2.priority = 2
+            AND t2.monitoring = false
+            AND t2.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+          ORDER BY COALESCE(NULLIF(t2.payload->>'orderKey', ''), t2.chapter_key) ASC, t2.next_run_at ASC, t2.created_at ASC
+          LIMIT 1
+        ) ft
+        WHERE agg.remaining_chapters > 0
       ), pub_stats AS MATERIALIZED (
         SELECT
           ws.work_id,
@@ -2410,6 +2424,9 @@ export class LiteRepository {
         //    within their category cap whenever the opposite category has candidates waiting,
         //    preventing one category (e.g. 10 GENERAL works) from locking the other out at 0/10.
         const retentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
+        const retentionSourceSet = new Set(retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s) => Boolean(s)));
+        const hasUnrepresentedHealthyCandidate = [...candidateByKey.values()].some((c) => !retentionSourceSet.has(c.source) && !c.isDegraded && !isSingleLaneOrSlowSource(c.source));
+        let rotatedOutCount = 0;
         const oppositeHasCandidates = (cat) => [...candidateByKey.values()].some((c) => c.category !== cat && !selectedSet.has(c.workKey));
         for (const prevKey of retentionOrder) {
             if (nextFocus.length >= desiredSize)
@@ -2417,6 +2434,15 @@ export class LiteRepository {
             const cand = candidateByKey.get(prevKey);
             if (!cand)
                 continue;
+            const prevMeta = this.p1FocusMeta.get(prevKey);
+            const enteredAt = prevMeta?.enteredAt || now;
+            if (hasUnrepresentedHealthyCandidate
+                && rotatedOutCount < 2
+                && prevMeta?.enteredAt
+                && (now - prevMeta.enteredAt >= 180_000)) {
+                rotatedOutCount++;
+                continue;
+            }
             const currentCatCount = categoryCounts.get(cand.category) || 0;
             if (currentCatCount >= capForCategory(cand.category) && oppositeHasCandidates(cand.category)) {
                 continue;
@@ -2429,8 +2455,6 @@ export class LiteRepository {
             if (prevSrcCount >= Math.max(maxForSource(cand.source), prevIsSlow ? maxSlowPerSource : 2)) {
                 continue;
             }
-            const prevMeta = this.p1FocusMeta.get(prevKey);
-            const enteredAt = prevMeta?.enteredAt || now;
             selectedSet.add(prevKey);
             recordSelectedTaxonomy(cand);
             nextFocus.push({

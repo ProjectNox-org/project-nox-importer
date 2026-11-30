@@ -2009,7 +2009,7 @@ export class ImporterLiteRuntime {
     ]);
     this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({
       targetSize,
-      maxPerSource: 4,
+      maxPerSource: 2,
       sourceTiers,
       categoryCaps,
     })
