@@ -1877,9 +1877,11 @@ export class ImporterLiteRuntime {
         const measuredBottleneck = (this.sourceMetadataPool.waitingCount || 0) > 3
             || this.hasSustainedSourceMetadataPoolPressure();
         const effectiveCap = Math.max(8, this.chapterAdmissionGate.capacity || this.chapterWorkerCapacity || 10);
-        // Keep at least 20 focus works (10 NORMAL + 10 ADULT_18) and up to 36 at 24 workers
-        // so neither category exhausts focus slots or drops into slow unfocused scans.
-        const targetSize = measuredBottleneck ? 28 : Math.max(24, Math.min(36, effectiveCap + 12));
+        // Keep at least 32 focus works (24+..36 at 24 workers) even during transient metadata pool waits
+        // so neither category drops slots mid-segment.
+        const targetSize = measuredBottleneck
+            ? Math.max(28, Math.min(32, effectiveCap + 8))
+            : Math.max(24, Math.min(36, effectiveCap + 12));
         const catSnap = this.getCategoryBalancer().getSnapshot();
         const categoryCaps = (() => {
             if (targetSize < 8)
@@ -5464,7 +5466,9 @@ export class ImporterLiteRuntime {
             const monitorRetry = task.monitoring;
             // Keep a slow health write from occupying every P0 slot after an HTTP
             // timeout. Successful observations still own their durable finish.
-            if (!fetchedSnapshot) {
+            const errMsg = String(error?.message || '');
+            const shouldDegradeFromCatalog = /\b429\b|RATE_LIMIT|Too Many Requests|\b403\b|API_BLOCK|CLOUDFLARE/i.test(errMsg);
+            if (!fetchedSnapshot && shouldDegradeFromCatalog) {
                 if (monitorRetry)
                     void this.queue.recordSourceFailure(source, error).catch((failure) => this.logger.warn('Monitor source health update deferred', { source, error: failure?.message }));
                 else

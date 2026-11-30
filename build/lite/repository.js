@@ -2729,7 +2729,11 @@ export class LiteRepository {
                         if (!isEmergencyPass && chosenSourceCount >= softSourceCap) {
                             continue;
                         }
-                        if (!isEmergencyPass && ((chosen.source === 'manhastro' && chosenSourceCount >= 3) || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
+                        const isCappedSlowishFocus = (chosen.source === 'manhastro' && chosenSourceCount >= 3)
+                            || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
+                            || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
+                            || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1);
+                        if (!isEmergencyPass && isCappedSlowishFocus) {
                             continue;
                         }
                         if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'manhastro' && chosenSourceCount >= 3) || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
