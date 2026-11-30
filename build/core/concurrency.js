@@ -181,7 +181,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     mangaflix: { maxChapters: 6, fairMaxChapters: 6, maxPagesPerChapter: 8 },
     manhastro: { maxChapters: 3, fairMaxChapters: 2, maxPagesPerChapter: 8 },
     mediocretoons: { maxChapters: 6, fairMaxChapters: 4, maxPagesPerChapter: 10 },
-    mangotoons: { maxChapters: 8, fairMaxChapters: 4, maxPagesPerChapter: 4 },
+    mangotoons: { maxChapters: 6, fairMaxChapters: 2, maxPagesPerChapter: 4 },
     taimumangas: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
     hipercool: { maxChapters: 6, fairMaxChapters: 5, maxPagesPerChapter: 10 },
     // Nexus is the primary fast backlog provider with 6,000+ ready chapters.
@@ -225,7 +225,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     hentaiteca: { maxChapters: 1, maxPagesPerChapter: 2 },
     imperiodabritannia: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 6 },
     hentaitokyo: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 4 },
-    universohentai: { maxChapters: 2, maxPagesPerChapter: 6 },
+    universohentai: { maxChapters: 2, fairMaxChapters: 1, maxPagesPerChapter: 4 },
     hentaifusion: { maxChapters: 4, maxPagesPerChapter: 6 },
     zettahq: { maxChapters: 4, maxPagesPerChapter: 6 },
     nhentaibr: { maxChapters: 4, maxPagesPerChapter: 6 },

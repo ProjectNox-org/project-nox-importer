@@ -145,7 +145,7 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
       ['hipercool', 6],
     ]));
     expect((executor as any).sourceSlot('mangaflix').capacity).toBe(6);
-    expect((executor as any).sourceSlot('mangotoons').capacity).toBe(4);
+    expect((executor as any).sourceSlot('mangotoons').capacity).toBe(2);
     expect((executor as any).sourceSlot('hipercool').capacity).toBe(5);
     expect(executor.getPageConcurrencyForSource('mangaflix', 20)).toBe(8);
   });
