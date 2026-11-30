@@ -2158,7 +2158,9 @@ export class LiteRepository {
           iwm.source,
           row_number() OVER (
             PARTITION BY iwm.source, ${adultWorkSqlPred}
-            ORDER BY rds.is_degraded ASC, rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+            ORDER BY
+              (CASE WHEN EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL) THEN 0 ELSE 1 END) ASC,
+              rds.is_degraded ASC, rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
           ) AS rn
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
@@ -2169,7 +2171,6 @@ export class LiteRepository {
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
           AND rw.next_run_at <= $1::timestamptz
-          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
           AND NOT EXISTS (
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
@@ -2182,12 +2183,12 @@ export class LiteRepository {
           pr.last_claimed_at,
           row_number() OVER (PARTITION BY pr.source, pr.is_adult ORDER BY pr.rn ASC) AS rn2
         FROM pre_ranked_source_diverse pr
-        WHERE pr.rn <= 24
+        WHERE pr.rn <= 18
           AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
       ), candidate_source_diverse_works AS (
         SELECT esd.work_key, esd.work_id, esd.next_run_at, esd.last_claimed_at
         FROM eligible_source_diverse esd
-        WHERE esd.rn2 <= 8
+        WHERE esd.rn2 <= 6
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
         UNION
