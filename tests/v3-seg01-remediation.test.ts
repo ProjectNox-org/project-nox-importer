@@ -908,5 +908,106 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(claimCalls[0]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1a-1'] });
     expect(claimCalls[1]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: false, requireP1A: true });
     expect(claimCalls[2]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1b-hanami'] });
+
+    // Second worker immediately afterward must skip the memoized empty ADULT_18 P1-A tier without re-querying PG.
+    claimCalls.length = 0;
+    const claimed2 = await rt.claimNext('worker-adult-pref-2', false);
+    expect(claimed2?.id).toBe('t-adult-p1b');
+    expect(claimCalls).toHaveLength(1);
+    expect(claimCalls[0]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1b-hanami'] });
+  });
+
+  it('refreshP1FocusGroup does not deadlock ADULT_18 P1_B behind unpickable slow/degraded ADULT_18 P1_A works', async () => {
+    const rows: any[] = [];
+    // 10 healthy NORMAL P1_A works (mangaflix/covenscan)
+    for (let i = 0; i < 6; i++) {
+      rows.push({
+        work_key: `work:00000000-0000-4000-8000-0000000000${10 + i}`,
+        work_id: `00000000-0000-4000-8000-0000000000${10 + i}`,
+        remaining_chapters: 10,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 5,
+        runnable_sources: ['mangaflix'],
+        healthy_runnable_sources: ['mangaflix'],
+        has_recorded_routes: true,
+        work_kind: 'MANHWA',
+        content_rating: 'GENERAL',
+        age_rating: 0,
+        genres: ['acao'],
+        views_total: 50,
+      });
+    }
+    for (let i = 0; i < 4; i++) {
+      rows.push({
+        work_key: `work:00000000-0000-4000-8000-0000000000${20 + i}`,
+        work_id: `00000000-0000-4000-8000-0000000000${20 + i}`,
+        remaining_chapters: 10,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 5,
+        runnable_sources: ['covenscan'],
+        healthy_runnable_sources: ['covenscan'],
+        has_recorded_routes: true,
+        work_kind: 'MANGA',
+        content_rating: 'GENERAL',
+        age_rating: 0,
+        genres: ['drama'],
+        views_total: 50,
+      });
+    }
+    // 2 ADULT_18 P1_A works that are SLOW/degraded/capped + 8 healthy ADULT_18 P1_B works (hanamiheaven, nhentaibr, hentaihome)
+    for (let i = 0; i < 3; i++) {
+      rows.push({
+        work_key: `work:00000000-0000-4000-9000-0000000000${30 + i}`,
+        work_id: `00000000-0000-4000-9000-0000000000${30 + i}`,
+        remaining_chapters: 10,
+        oldest_task_at: '2026-11-30T10:00:00Z',
+        pub_chapter_count: 2,
+        runnable_sources: ['littletyrant'],
+        healthy_runnable_sources: [],
+        has_recorded_routes: true,
+        work_kind: 'MANHWA',
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        genres: ['hentai'],
+        views_total: 50,
+      });
+    }
+    for (const [src, idxBase] of [['hanamiheaven', 40], ['nhentaibr', 50], ['hentaihome', 60]] as const) {
+      for (let i = 0; i < 3; i++) {
+        rows.push({
+          work_key: `work:00000000-0000-4000-9000-0000000000${idxBase + i}`,
+          work_id: `00000000-0000-4000-9000-0000000000${idxBase + i}`,
+          remaining_chapters: 15,
+          oldest_task_at: '2026-11-30T10:00:00Z',
+          pub_chapter_count: 0,
+          runnable_sources: [src],
+          healthy_runnable_sources: [src],
+          has_recorded_routes: true,
+          work_kind: 'MANHWA',
+          content_rating: 'ADULT_18',
+          age_rating: 18,
+          genres: ['hentai', 'pornhwa'],
+          views_total: 50,
+        });
+      }
+    }
+
+    const dbMock = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) return { rows };
+        return { rows: [] };
+      }),
+    };
+    const repo = new LiteRepository(dbMock as any, dbMock as any);
+
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 16,
+      maxPerSource: 2,
+      categoryCaps: { normal: 8, adult: 8 },
+    });
+    expect(snap.focusWorkCount).toBe(16);
+    expect(snap.deficitSlots).toBe(0);
+    // Healthy ADULT_18 P1_B works (hanamiheaven, nhentaibr, hentaihome) must be admitted despite remaining degraded littletyrant P1_A!
+    expect((snap.focusSources.hanamiheaven || 0) + (snap.focusSources.nhentaibr || 0) + (snap.focusSources.hentaihome || 0)).toBeGreaterThanOrEqual(6);
   });
 });
