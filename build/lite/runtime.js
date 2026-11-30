@@ -3914,13 +3914,14 @@ export class ImporterLiteRuntime {
                     normal: p1ANormalKeys.length > 0 || p1BNormalKeys.length > 0,
                     adult: p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0,
                 });
-                const claimFocusPool = async (keys, excluded) => {
+                const claimFocusPool = async (keys, excluded, preferredCat) => {
                     if (keys.length === 0)
                         return null;
                     return this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: keys,
                         preferFocus: true,
                         strictFocus: true,
+                        ...(preferredCat ? { preferredCategory: preferredCat } : {}),
                         excludedSources: excluded,
                         chaptersOnly: true,
                     });
@@ -3946,7 +3947,7 @@ export class ImporterLiteRuntime {
                         chaptersOnly: true,
                     });
                 };
-                task = await claimFocusPool(prefP1AFocusKeys, activeExcluded);
+                task = await claimFocusPool(prefP1AFocusKeys, activeExcluded, prefCategory ?? undefined);
                 if (!task && prefCategory) {
                     task = await claimUnfocusedP1A(prefCategory, activeExcluded);
                 }
@@ -3961,7 +3962,7 @@ export class ImporterLiteRuntime {
                 }
                 const otherCategory = prefCategory === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
                 if (!task) {
-                    task = await claimFocusPool(otherP1AFocusKeys, activeExcluded);
+                    task = await claimFocusPool(otherP1AFocusKeys, activeExcluded, otherCategory);
                 }
                 if (!task) {
                     if (excludedSources.length > 0 && activeExcluded.length === excludedSources.length && typeof this.executor.getHardSaturatedSources === 'function') {
@@ -3974,11 +3975,11 @@ export class ImporterLiteRuntime {
                 }
                 // Only admit P1-B works when no runnable P1-A work could be claimed.
                 const orderedP1BPools = prefCategory === 'ADULT_18'
-                    ? [p1BAdultKeys, p1BNormalKeys]
-                    : [p1BNormalKeys, p1BAdultKeys];
+                    ? [{ keys: p1BAdultKeys, cat: 'ADULT_18' }, { keys: p1BNormalKeys, cat: 'NORMAL' }]
+                    : [{ keys: p1BNormalKeys, cat: 'NORMAL' }, { keys: p1BAdultKeys, cat: 'ADULT_18' }];
                 if (!task) {
-                    for (const keys of orderedP1BPools) {
-                        task = await claimFocusPool(keys, activeExcluded);
+                    for (const entry of orderedP1BPools) {
+                        task = await claimFocusPool(entry.keys, activeExcluded, entry.cat);
                         if (task)
                             break;
                     }
