@@ -2493,7 +2493,8 @@ export class LiteRepository {
             const prevMeta = this.p1FocusMeta.get(prevKey);
             const enteredAt = prevMeta?.enteredAt || now;
             if (cand.isDegraded
-                && [...candidateByKey.values()].some((c) => !selectedSet.has(c.workKey) && c.category === cand.category && !c.isDegraded && c.tier === 'P1_A')) {
+                && ((sourceCounts.get(cand.source) || 0) >= 1
+                    || [...candidateByKey.values()].some((c) => !selectedSet.has(c.workKey) && !c.isDegraded))) {
                 continue;
             }
             if (hasUnrepresentedHealthyCandidate
