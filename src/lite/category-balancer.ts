@@ -264,6 +264,36 @@ export const ADULT_ONLY_SOURCES_SQL = [...ADULT_ONLY_SOURCES].sort().map((s) => 
  * Canonical PostgreSQL predicate matching `classifyWorkAudience(w) === 'ADULT'`
  * (synchronized with `project-nox-manga/src/lib/server/adult-classification.ts`).
  */
+export function buildAdultTagPredicateSql(tagAlias = 'tg'): string {
+  if (!SAFE_SQL_ALIAS_RE.test(tagAlias)) throw new Error(`Unsafe SQL alias: ${tagAlias}`);
+  return `(
+    lower(${tagAlias}.slug) IN (${EXPLICIT_ADULT_TAG_SLUGS_SQL})
+    OR lower(${tagAlias}.slug) LIKE '%-hentai'
+    OR ${tagAlias}.name ILIKE '%+18%'
+    OR ${tagAlias}.name ILIKE '%18+%'
+    OR ${tagAlias}.name ILIKE '%hentai%'
+    OR ${tagAlias}.name ILIKE '%nsfw%'
+    OR lower(btrim(${tagAlias}.name)) IN (${EXPLICIT_ADULT_TAG_NAMES_SQL})
+  )`;
+}
+
+export function buildWorkIsAdultWithTagSetSql(alias = 'w', adultTaggedAlias = 'atw'): string {
+  if (!SAFE_SQL_ALIAS_RE.test(alias) || !SAFE_SQL_ALIAS_RE.test(adultTaggedAlias)) {
+    throw new Error(`Unsafe SQL alias: ${alias}/${adultTaggedAlias}`);
+  }
+  return `(
+    UPPER(BTRIM(COALESCE(${alias}.content_rating, ''))) IN (${ADULT_CONTENT_RATINGS_SQL})
+    OR COALESCE(${alias}.age_rating, 0) >= 18
+    OR ${adultTaggedAlias}.work_id IS NOT NULL
+    OR EXISTS (
+      SELECT 1
+      FROM importer_work_mappings iwm
+      WHERE iwm.work_id = ${alias}.id
+        AND lower(iwm.source) IN (${ADULT_ONLY_SOURCES_SQL})
+    )
+  )`;
+}
+
 export function buildWorkIsAdultSql(alias = 'w'): string {
   if (!SAFE_SQL_ALIAS_RE.test(alias)) throw new Error(`Unsafe SQL alias: ${alias}`);
   return `(
@@ -274,15 +304,7 @@ export function buildWorkIsAdultSql(alias = 'w'): string {
       FROM work_tags wt
       JOIN tags tg ON tg.id = wt.tag_id
       WHERE wt.work_id = ${alias}.id
-        AND (
-          lower(tg.slug) IN (${EXPLICIT_ADULT_TAG_SLUGS_SQL})
-          OR lower(tg.slug) LIKE '%-hentai'
-          OR tg.name ILIKE '%+18%'
-          OR tg.name ILIKE '%18+%'
-          OR tg.name ILIKE '%hentai%'
-          OR tg.name ILIKE '%nsfw%'
-          OR lower(btrim(tg.name)) IN (${EXPLICIT_ADULT_TAG_NAMES_SQL})
-        )
+        AND ${buildAdultTagPredicateSql('tg')}
     )
     OR EXISTS (
       SELECT 1

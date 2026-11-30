@@ -1312,6 +1312,7 @@ export class LiteExecutor {
     for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
       const route = routes[routeIdx];
       const hasAlternativeFallback = routeIdx + 1 < routes.length;
+      const routeAttemptStartedAt = performance.now();
       let sourcePermitWaitMs = 0;
       let sourceFetchMs = 0;
       let dbPreparationMs = 0;
@@ -1679,20 +1680,19 @@ export class LiteExecutor {
           this.onChapterPublished?.(task, 'INLINE_PUBLISHED');
         }
         const dbPublishMs = performance.now() - dbPublishStartedAt;
-        const totalDurationMs = performance.now() - taskStartedAt;
-        // This stays entirely in the existing bounded in-memory telemetry
-        // collector. It writes neither page data nor a new operational row,
-        // but makes an importer-only chapter wave explainable by stage.
+        const routeDurationMs = performance.now() - routeAttemptStartedAt;
+        const priorAttemptMs = Math.max(0, (performance.now() - taskStartedAt) - routeDurationMs - routeLookupMs);
+        const accountedMs = routeLookupMs + sourceFetchMs + mediaPipelineWallMs + dbPreparationMs + dbPublishMs + sourcePermitWaitMs;
         telemetryCollector.recordChapterMetric({
           jobId: task.id,
           source: route.source,
           chapterNumber: Number.isFinite(Number(task.payload.displayNumber)) ? Number(task.payload.displayNumber) : 0,
           pageCount: urls.length,
           totalBytes,
-          totalDurationMs: Math.round(totalDurationMs),
-          totalSlotOccupancyMs: Math.round(totalDurationMs),
+          totalDurationMs: Math.round(routeDurationMs + routeLookupMs),
+          totalSlotOccupancyMs: Math.round(performance.now() - taskStartedAt),
           claim_acquire_ms: 0,
-          mutex_wait_ms: 0,
+          mutex_wait_ms: Math.round(priorAttemptMs),
           claim_db_ms: 0,
           metadata_load_ms: 0,
           source_fetch_ms: Math.round(sourceFetchMs),
@@ -1705,7 +1705,7 @@ export class LiteExecutor {
           db_publish_ms: Math.round(dbPreparationMs + dbPublishMs),
           rate_limit_wait_ms: Math.round(rateLimitWaitMs),
           semaphore_wait_ms: Math.round(sourcePermitWaitMs),
-          other_wait_ms: Math.max(0, Math.round(totalDurationMs - routeLookupMs - sourceFetchMs - mediaPipelineWallMs - dbPreparationMs - dbPublishMs)),
+          other_wait_ms: Math.max(0, Math.round(routeDurationMs + routeLookupMs - accountedMs)),
           timestamp: new Date().toISOString(),
         });
         const effectiveWaveConcurrency = this.getPageConcurrencyForSource(route.source, urls.length);

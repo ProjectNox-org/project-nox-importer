@@ -46,6 +46,8 @@ export declare const ADULT_ONLY_SOURCES_SQL: string;
  * Canonical PostgreSQL predicate matching `classifyWorkAudience(w) === 'ADULT'`
  * (synchronized with `project-nox-manga/src/lib/server/adult-classification.ts`).
  */
+export declare function buildAdultTagPredicateSql(tagAlias?: string): string;
+export declare function buildWorkIsAdultWithTagSetSql(alias?: string, adultTaggedAlias?: string): string;
 export declare function buildWorkIsAdultSql(alias?: string): string;
 export interface DualCategoryBalancerOptions {
     targetPerCategoryPerMin?: number;

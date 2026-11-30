@@ -13,7 +13,9 @@ import { STORED_MAPPING_ALIAS_FIELDS, STORED_MAPPING_TAG_FIELDS } from './mappin
 import { ADULT_ONLY_SOURCES } from '../core/content-rating.js';
 import {
   ADULT_ONLY_SOURCES_SQL,
+  buildAdultTagPredicateSql,
   buildWorkIsAdultSql,
+  buildWorkIsAdultWithTagSetSql,
   classifyPublicationCategory,
   type PublicationCategory,
 } from './category-balancer.js';
@@ -2108,19 +2110,28 @@ export class LiteRepository {
     const sourceTiers = options.sourceTiers;
     const maxFastPerSource = Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
     const maxSlowPerSource = Math.min(maxPerSource, 1);
-    const maxTotalSlowInFocus = Math.max(2, Math.floor(desiredSize * 0.2));
+    const maxTotalSlowInFocus = Math.max(1, Math.min(2, Math.floor(desiredSize * 0.12)));
     const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool']);
     const degradedSources = new Set<string>();
     const maxForSource = (source: string): number => {
       if (degradedSources.has(source)) return 1;
+      const configuredMax = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters;
+      if (configuredMax !== undefined && configuredMax <= 1) return 1;
       const tier = sourceTiers?.get(source)
         || (COLD_BOOT_CONSERVATIVE_SLOW.has(source) ? 'SLOW' : 'NORMAL');
       if (tier === 'FAST') {
-        const sourceMaxChapters = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 6;
+        const sourceMaxChapters = configuredMax ?? 6;
         return Math.max(maxPerSource, Math.min(maxFastPerSource, sourceMaxChapters + 2));
       }
       if (tier === 'SLOW') return maxSlowPerSource;
+      if (configuredMax !== undefined && configuredMax <= 2) return Math.min(maxPerSource, 2);
       return maxPerSource;
+    };
+    const isSingleLaneOrSlowSource = (source: string): boolean => {
+      if (degradedSources.has(source)) return true;
+      const configuredMax = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters;
+      if (configuredMax !== undefined && configuredMax <= 1) return true;
+      return speedRankFor(source) === 2;
     };
     const speedRankFor = (source: string): number => {
       if (degradedSources.has(source)) return 2;
@@ -2165,7 +2176,8 @@ export class LiteRepository {
       // Non-fatal on unit-test mock DBs without importer_work_lifecycle
     }
     const currentFocusKeys = [...new Set([...dbPinnedWorkKeys, ...(this.p1FocusWorkKeys || [])])];
-    const adultWorkSqlPred = buildWorkIsAdultSql('cw');
+    const adultTagSqlPred = buildAdultTagPredicateSql('tg');
+    const adultWorkSqlPred = buildWorkIsAdultWithTagSetSql('cw', 'atw');
 
     const candidatesRes = await metaDb.query<Row>(`
       WITH current_focus_works AS (
@@ -2183,6 +2195,14 @@ export class LiteRepository {
             WHERE lc.work_id = NULLIF(substring(rw.work_key from 6), '')::uuid
               AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
+      ), adult_tag_ids AS MATERIALIZED (
+        SELECT tg.id
+        FROM tags tg
+        WHERE ${adultTagSqlPred}
+      ), adult_tagged_works AS MATERIALIZED (
+        SELECT DISTINCT wt.work_id
+        FROM work_tags wt
+        WHERE wt.tag_id IN (SELECT id FROM adult_tag_ids)
       ), candidate_normal_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2190,6 +2210,7 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2216,7 +2237,7 @@ export class LiteRepository {
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 64
+        LIMIT 24
       ), candidate_normal_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2224,6 +2245,7 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2250,7 +2272,7 @@ export class LiteRepository {
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 32
+        LIMIT 16
       ), candidate_adult_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2258,6 +2280,7 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2284,7 +2307,7 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 64
+        LIMIT 24
       ), candidate_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2292,6 +2315,7 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2318,7 +2342,7 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 32
+        LIMIT 16
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source
         FROM importer_sources src
@@ -2343,6 +2367,7 @@ export class LiteRepository {
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
         JOIN importer_work_mappings iwm ON iwm.work_id = cw.id
         JOIN runnable_diverse_sources rds ON rds.source = iwm.source
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2355,7 +2380,7 @@ export class LiteRepository {
       ), candidate_source_diverse_works AS (
         SELECT rsd.work_key, rsd.work_id, rsd.next_run_at, rsd.last_claimed_at
         FROM ranked_source_diverse rsd
-        WHERE rsd.rn <= 3
+        WHERE rsd.rn <= 2
           AND EXISTS (
             SELECT 1 FROM importer_lite_tasks rt
             JOIN importer_lite_chapter_sources rcs
@@ -2658,7 +2683,7 @@ export class LiteRepository {
         continue;
       }
       const prevSrcCount = sourceCounts.get(cand.source) || 0;
-      const prevIsSlow = (sourceTiers && speedRankFor(cand.source) === 2) || cand.isDegraded;
+      const prevIsSlow = isSingleLaneOrSlowSource(cand.source) || cand.isDegraded;
       if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
         continue;
       }
@@ -2686,7 +2711,7 @@ export class LiteRepository {
     //    strictly preferring P1_A gaps ahead of P1_B empty works and healthy FAST/NORMAL sources.
     const remainingCandidates = [...candidateByKey.values()].filter((c) => !selectedSet.has(c.workKey));
     const isSlowCandidate = (c: { source: string; isDegraded: boolean }): boolean =>
-      Boolean((sourceTiers && speedRankFor(c.source) === 2) || c.isDegraded);
+      Boolean(isSingleLaneOrSlowSource(c.source) || c.isDegraded);
     const healthyP1AByCategory: Record<PublicationCategory, boolean> = {
       NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
       ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
