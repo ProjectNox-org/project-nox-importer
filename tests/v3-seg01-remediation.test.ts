@@ -804,5 +804,48 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(coldSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
     expect(coldSnap.focusSources.mangaflix || 0).toBeGreaterThanOrEqual(4);
     expect(coldSnap.focusSources.mangotoons || 0).toBeGreaterThanOrEqual(4);
+
+    // Reproduce exact production bug: 20 manhastro ADULT + 30 NORMAL works when ADULT supply < 18 after manhastro<=3 cap.
+    // Pass 4 must NOT freeze focusWorkCount at 21 due to phantom capped manhastro in oppHasHealthyNow!
+    const phantomRows = [
+      ...Array.from({ length: 20 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-c000-${String(idx).padStart(12, '0')}`,
+        work_id: `00000000-0000-4000-c000-${String(idx).padStart(12, '0')}`,
+        remaining_chapters: 30,
+        oldest_task_at: new Date(Date.now() - 800_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 10,
+        runnable_sources: ['manhastro'],
+        healthy_runnable_sources: ['manhastro'],
+        has_recorded_routes: true,
+      })),
+      ...['covenscan', 'mangotoons', 'mangaflix', 'imperiodabritannia', 'nexus'].flatMap((src, sIdx) =>
+        Array.from({ length: 7 }, (_, idx) => ({
+          work_key: `work:00000000-0000-4000-d000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
+          work_id: `00000000-0000-4000-d000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
+          remaining_chapters: 15,
+          oldest_task_at: new Date(Date.now() - 300_000).toISOString(),
+          content_rating: 'GENERAL',
+          age_rating: 12,
+          pub_chapter_count: 5,
+          runnable_sources: [src],
+          healthy_runnable_sources: [src],
+          has_recorded_routes: true,
+        })),
+      ),
+    ];
+    const phantomDb = {
+      query: async (sql: string) =>
+        sql.includes('WITH current_focus_works AS') ? { rows: phantomRows } : { rows: [] },
+    } as unknown as Pool;
+    const phantomRepo = new LiteRepository(phantomDb, phantomDb);
+    const phantomSnap = await phantomRepo.refreshP1FocusGroup({
+      targetSize: 36,
+      maxPerSource: 2,
+      categoryCaps: { normal: 18, adult: 18 },
+    });
+    expect(phantomSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
+    expect(phantomSnap.focusWorkCount).toBe(36);
   });
 });
