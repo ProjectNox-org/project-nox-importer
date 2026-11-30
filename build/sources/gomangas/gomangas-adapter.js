@@ -143,7 +143,8 @@ export class GoMangasAdapter extends HtmlSourceBase {
                     continue;
                 seen.add(href);
                 const tnum = stripHtml(m[2].match(/class=["'][^"']*tnum[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1] || '');
-                const { displayNumber, number } = parseChapterDisplayAndNumber(tnum.replace(/^Cap\.?\s*/i, ''), href.split('/').pop() || text);
+                const cleanText = text.replace(/^Cap\.?\s*/i, '').trim();
+                const { displayNumber, number } = parseChapterDisplayAndNumber(tnum.replace(/^Cap\.?\s*/i, ''), cleanText || text || undefined);
                 chapters.push({
                     sourceChapterId: `${slug}|${href}`,
                     displayNumber,

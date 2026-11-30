@@ -160,9 +160,10 @@ export class GoMangasAdapter extends HtmlSourceBase {
         if (/Iniciar leitura|Último cap\./i.test(text)) continue;
         seen.add(href);
         const tnum = stripHtml(m[2].match(/class=["'][^"']*tnum[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1] || '');
+        const cleanText = text.replace(/^Cap\.?\s*/i, '').trim();
         const { displayNumber, number } = parseChapterDisplayAndNumber(
           tnum.replace(/^Cap\.?\s*/i, ''),
-          href.split('/').pop() || text,
+          cleanText || text || undefined,
         );
         chapters.push({
           sourceChapterId: `${slug}|${href}`,
