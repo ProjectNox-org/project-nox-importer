@@ -3872,16 +3872,16 @@ export class ImporterLiteRuntime {
             if (this.lastClaimFilteredByExclusions) {
               this.setWorkerLiveness(workerId, 'IDLE');
               telemetryCollector.setSlotState(slotIndex, 'IDLE');
-              await sleep(900 + Math.floor(Math.random() * 500));
+              await sleep(300 + Math.floor(Math.random() * 200));
               continue;
             }
             this.emptyClaimCooldownUntil = Math.max(
               this.emptyClaimCooldownUntil,
-              Date.now() + 6_000 + Math.floor(Math.random() * 4_000)
+              Date.now() + 1_200 + Math.floor(Math.random() * 800)
             );
             this.setWorkerLiveness(workerId, 'IDLE');
             telemetryCollector.setSlotState(slotIndex, 'IDLE');
-            await sleep(6_000 + Math.floor(Math.random() * 4_000));
+            await sleep(1_200 + Math.floor(Math.random() * 800));
             continue;
           }
           if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
@@ -4078,10 +4078,9 @@ export class ImporterLiteRuntime {
           const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
           if (hardExcluded.length < activeExcluded.length) {
             activeExcluded = hardExcluded;
-            task = await claimFocusPool(prefP1AFocusKeys, activeExcluded);
-            if (!task && prefCategory) {
-              task = await claimUnfocusedP1A(prefCategory, activeExcluded);
-            }
+            task = prefCategory
+              ? await claimUnfocusedP1A(prefCategory, activeExcluded)
+              : await claimFocusPool(prefP1AFocusKeys, activeExcluded);
           }
         }
         const otherCategory: 'NORMAL' | 'ADULT_18' = prefCategory === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
@@ -4089,17 +4088,13 @@ export class ImporterLiteRuntime {
           task = await claimFocusPool(otherP1AFocusKeys, activeExcluded);
         }
         if (!task) {
-          task = await claimUnfocusedP1A(otherCategory, activeExcluded);
-        }
-        if (!task && excludedSources.length > 0 && activeExcluded.length === excludedSources.length && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
-          if (hardExcluded.length < activeExcluded.length) {
-            activeExcluded = hardExcluded;
-            task = await claimFocusPool(otherP1AFocusKeys, activeExcluded);
-            if (!task) {
-              task = await claimUnfocusedP1A(otherCategory, activeExcluded);
+          if (excludedSources.length > 0 && activeExcluded.length === excludedSources.length && typeof (this.executor as any).getHardSaturatedSources === 'function') {
+            const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
+            if (hardExcluded.length < activeExcluded.length) {
+              activeExcluded = hardExcluded;
             }
           }
+          task = await claimUnfocusedP1A(otherCategory, activeExcluded);
         }
         // Only admit P1-B works when no runnable P1-A work could be claimed.
         const orderedP1BPools: string[][] = prefCategory === 'ADULT_18'

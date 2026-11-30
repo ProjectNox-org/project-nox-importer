@@ -71,7 +71,7 @@ export class ManhastroAdapter implements SourceAdapter {
     private rateLimiter: HostRateLimiter = new HostRateLimiter(2.0),
     private transport: typeof fetch = fetch
   ) {
-    this.rateLimiter.setHostRate('api.manhastro.net', 1.1, 2, 1.4, 0.5);
+    this.rateLimiter.setHostRate('api.manhastro.net', 0.85, 1, 1.0, 0.4);
     this.rateLimiter.setHostRate('albums.manhastro.net', 12.0, 24, 24.0);
   }
 
