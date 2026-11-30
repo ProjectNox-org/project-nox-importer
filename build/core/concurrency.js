@@ -178,7 +178,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     // while MangaFlix's long chapters spend their wall time in page waves.
     // Eight pages lets three admitted chapters occupy that existing hard fence;
     // it never widens the global download, buffer, byte, Telegram, or YSQL cap.
-    mangaflix: { maxChapters: 8, fairMaxChapters: 6, maxPagesPerChapter: 10 },
+    mangaflix: { maxChapters: 6, fairMaxChapters: 6, maxPagesPerChapter: 8 },
     manhastro: { maxChapters: 3, fairMaxChapters: 2, maxPagesPerChapter: 8 },
     mediocretoons: { maxChapters: 6, fairMaxChapters: 4, maxPagesPerChapter: 10 },
     mangotoons: { maxChapters: 8, fairMaxChapters: 4, maxPagesPerChapter: 4 },

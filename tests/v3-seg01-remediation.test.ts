@@ -7,6 +7,7 @@ import { NeoToonsAdapter } from '../src/sources/neotoons/neotoons-adapter.js';
 import { MangoToonsAdapter } from '../src/sources/mangotoons/mangotoons-adapter.js';
 import { ManhastroAdapter } from '../src/sources/manhastro/manhastro-adapter.js';
 import { LiteRepository } from '../src/lite/repository.js';
+import { ImporterLiteRuntime } from '../src/lite/runtime.js';
 import { SOURCE_CONCURRENCY_LIMITS } from '../src/core/concurrency.js';
 import { HostRateLimiter } from '../src/core/rate-limiter.js';
 import type { Pool } from 'pg';
@@ -847,5 +848,65 @@ describe('Segment 01/24 Remediation Regressions', () => {
     });
     expect(phantomSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
     expect(phantomSnap.focusWorkCount).toBe(36);
+  });
+
+  it('claims ADULT_18 P1-B ahead of cross-category NORMAL P1-A when ADULT_18 P1-A is exhausted/saturated', async () => {
+    const rt: any = Object.create(ImporterLiteRuntime.prototype);
+    rt.isRuntimeLeader = true;
+    rt.manualProtectiveStop = { active: false };
+    rt.idleClaimUntil = 0;
+    rt.lastP1FocusRefreshAt = Date.now();
+    rt.p1ClaimCounter = 0;
+    rt.fairDemandImportPriority = 2;
+    rt.refreshP1FocusGroupNow = vi.fn().mockResolvedValue(undefined);
+    rt.refreshSourceFairness = vi.fn().mockResolvedValue(false);
+    rt.isDualCategoryBalancingEnabled = () => true;
+    rt.claimGate = { runExclusive: async (fn: any) => fn() };
+    rt.config = { QUEUE_LEASE_DURATION_SECONDS: 300 };
+    rt.executor = {
+      getSaturatedFairSources: () => ['manhastro'],
+      getHardSaturatedSources: () => ['manhastro'],
+    };
+    rt.getCategoryBalancer = () => ({
+      choosePreferredCategory: () => 'ADULT_18',
+    });
+
+    const claimCalls: any[] = [];
+    rt.queue = {
+      claim: vi.fn().mockImplementation(async (_w: string, _l: number, opts: any) => {
+        claimCalls.push(opts);
+        // Simulate ADULT_18 P1-A saturated (returns null), ADULT_18 P1-B healthy (hanamiheaven)
+        if (opts.preferredCategory === 'ADULT_18' && opts.requireP1A !== true
+          && opts.focusWorkKeys?.includes('work:adult-p1b-hanami')) {
+          return {
+            id: 't-adult-p1b',
+            taskType: 'IMPORT_CHAPTER',
+            priority: 2,
+            workId: '00000000-0000-4000-e000-000000000001',
+            workKey: 'work:adult-p1b-hanami',
+            payload: { displayNumber: '1', source: 'hanamiheaven' },
+          };
+        }
+        return null;
+      }),
+      getP1FocusWorkKeys: () => ['work:adult-p1a-1', 'work:adult-p1b-hanami', 'work:normal-p1a-1'],
+      getP1CategoryFocusWorkKeys: (cat: string) =>
+        cat === 'ADULT_18' ? ['work:adult-p1a-1', 'work:adult-p1b-hanami'] : ['work:normal-p1a-1'],
+      getP1TieredCategoryFocusWorkKeys: (tier: string, cat: string) => {
+        if (tier === 'P1_A' && cat === 'ADULT_18') return ['work:adult-p1a-1'];
+        if (tier === 'P1_B' && cat === 'ADULT_18') return ['work:adult-p1b-hanami'];
+        if (tier === 'P1_A' && cat === 'NORMAL') return ['work:normal-p1a-1'];
+        return [];
+      },
+      recordP1TierClaim: vi.fn(),
+    };
+
+    const claimed = await rt.claimNext('worker-adult-pref', false);
+    expect(claimed?.id).toBe('t-adult-p1b');
+    // Must try ADULT_18 P1-A (focus + unfocused) first, then ADULT_18 P1-B, NEVER spilling into NORMAL first!
+    expect(claimCalls.every((c) => c.preferredCategory === 'ADULT_18')).toBe(true);
+    expect(claimCalls[0]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1a-1'] });
+    expect(claimCalls[1]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: false, requireP1A: true });
+    expect(claimCalls[2]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1b-hanami'] });
   });
 });

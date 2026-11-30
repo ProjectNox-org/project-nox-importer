@@ -1987,7 +1987,7 @@ export class ImporterLiteRuntime {
     const effectiveCap = Math.max(8, this.chapterAdmissionGate.capacity || this.chapterWorkerCapacity || 10);
     // Keep at least 20 focus works (10 NORMAL + 10 ADULT_18) and up to 36 at 24 workers
     // so neither category exhausts focus slots or drops into slow unfocused scans.
-    const targetSize = measuredBottleneck ? 20 : Math.max(20, Math.min(36, effectiveCap + 12));
+    const targetSize = measuredBottleneck ? 28 : Math.max(24, Math.min(36, effectiveCap + 12));
     const catSnap = this.getCategoryBalancer().getSnapshot();
     const categoryCaps = (() => {
       if (targetSize < 8) return { normal: 3, adult: 4 };
@@ -4059,97 +4059,57 @@ export class ImporterLiteRuntime {
           });
         };
 
-        // Exhaust preferred category P1-A (focus -> unfocused preferred P1-A -> hard-cap relaxed preferred P1-A)
-        // BEFORE spilling into the opposite category's P1-A pool, so saturated focus sources on one category
-        // never starve that category's workers while thousands of runnable works sit outside the focus cohort.
-        const prefP1AFocusKeys = prefCategory === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys;
-        const otherP1AFocusKeys = prefCategory === 'ADULT_18' ? p1ANormalKeys : p1AAdultKeys;
-        const prefAllFocusKeys = prefCategory === 'ADULT_18'
-          ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
-          : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
-        const claimUnfocusedP1A = async (preferredCat: 'NORMAL' | 'ADULT_18', excluded: string[]) => {
-          if (!hasP1APools || effectiveFocusKeys.length === 0) return null;
+        const preferredCat: 'NORMAL' | 'ADULT_18' = prefCategory ?? 'NORMAL';
+        const otherCat: 'NORMAL' | 'ADULT_18' = preferredCat === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
+        const claimUnfocusedCategory = async (
+          cat: 'NORMAL' | 'ADULT_18',
+          requireP1A: boolean,
+          excluded: string[],
+        ) => {
+          const catFocusKeys = cat === 'ADULT_18'
+            ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
+            : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
           return this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-            focusWorkKeys: preferredCat === prefCategory ? prefAllFocusKeys : effectiveFocusKeys,
-            preferFocus: true,
+            focusWorkKeys: catFocusKeys,
+            preferFocus: catFocusKeys.length > 0,
             strictFocus: false,
-            requireP1A: true,
-            preferredCategory: preferredCat,
+            requireP1A,
+            preferredCategory: cat,
             excludedSources: excluded,
             chaptersOnly: true,
           });
         };
-
-        task = await claimFocusPool(prefP1AFocusKeys, activeExcluded, prefCategory ?? undefined);
-        if (!task && prefCategory) {
-          task = await claimUnfocusedP1A(prefCategory, activeExcluded);
-        }
-        if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
-          if (hardExcluded.length < activeExcluded.length) {
-            activeExcluded = hardExcluded;
-            task = prefCategory
-              ? await claimUnfocusedP1A(prefCategory, activeExcluded)
-              : await claimFocusPool(prefP1AFocusKeys, activeExcluded);
-          }
-        }
-        const otherCategory: 'NORMAL' | 'ADULT_18' = prefCategory === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
-        if (!task) {
-          task = await claimFocusPool(otherP1AFocusKeys, activeExcluded, otherCategory);
-        }
-        if (!task) {
-          if (excludedSources.length > 0 && activeExcluded.length === excludedSources.length && typeof (this.executor as any).getHardSaturatedSources === 'function') {
+        const tryClaimCategoryTier = async (cat: 'NORMAL' | 'ADULT_18', requireP1A: boolean): Promise<LiteTask | null> => {
+          const tierFocusKeys = requireP1A
+            ? (cat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys)
+            : (cat === 'ADULT_18' ? p1BAdultKeys : p1BNormalKeys);
+          activeExcluded = excludedSources;
+          let claimed = await claimFocusPool(tierFocusKeys, excludedSources, cat);
+          if (claimed) return claimed;
+          claimed = await claimUnfocusedCategory(cat, requireP1A, excludedSources);
+          if (claimed) return claimed;
+          if (excludedSources.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
             const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
-            if (hardExcluded.length < activeExcluded.length) {
+            if (hardExcluded.length < excludedSources.length) {
               activeExcluded = hardExcluded;
+              claimed = await claimFocusPool(tierFocusKeys, hardExcluded, cat);
+              if (claimed) return claimed;
+              claimed = await claimUnfocusedCategory(cat, requireP1A, hardExcluded);
+              if (claimed) return claimed;
             }
           }
-          task = await claimUnfocusedP1A(otherCategory, activeExcluded);
-        }
-        // Only admit P1-B works when no runnable P1-A work could be claimed.
-        const orderedP1BPools: Array<{ keys: string[]; cat: 'NORMAL' | 'ADULT_18' }> = prefCategory === 'ADULT_18'
-          ? [{ keys: p1BAdultKeys, cat: 'ADULT_18' }, { keys: p1BNormalKeys, cat: 'NORMAL' }]
-          : [{ keys: p1BNormalKeys, cat: 'NORMAL' }, { keys: p1BAdultKeys, cat: 'ADULT_18' }];
-        if (!task) {
-          for (const entry of orderedP1BPools) {
-            task = await claimFocusPool(entry.keys, activeExcluded, entry.cat);
-            if (task) break;
-          }
-        }
-        if (!task && !hasP1APools && effectiveFocusKeys.length > 0) {
-          task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-            focusWorkKeys: prefAllFocusKeys,
-            preferFocus: true,
-            strictFocus: false,
-            requireP1A: false,
-            preferredCategory: prefCategory,
-            excludedSources: activeExcluded,
-            chaptersOnly: true,
-          });
-        }
+          return null;
+        };
+
+        // Keep P1-A strictly ahead of P1-B within each category, and exhaust the trailing/preferred
+        // category (P1-A then P1-B) before spilling a worker across to the opposite category.
+        task = await tryClaimCategoryTier(preferredCat, true);
+        if (!task) task = await tryClaimCategoryTier(preferredCat, false);
+        if (!task) task = await tryClaimCategoryTier(otherCat, true);
+        if (!task) task = await tryClaimCategoryTier(otherCat, false);
         if (!task && hasP1APools) {
           // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).
           void this.refreshP1FocusGroupNow(true);
-        }
-        if (!task && !hasP1APools && !hasP1BPools && effectiveFocusKeys.length > 0) {
-          task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-            focusWorkKeys: effectiveFocusKeys,
-            preferFocus: false,
-            excludedSources: activeExcluded,
-            chaptersOnly: true,
-          });
-        }
-        if (!task && !hasP1APools && !hasP1BPools && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
-          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
-          if (hardExcluded.length < activeExcluded.length) {
-            activeExcluded = hardExcluded;
-            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-              focusWorkKeys: effectiveFocusKeys,
-              preferFocus: false,
-              excludedSources: activeExcluded,
-              chaptersOnly: true,
-            });
-          }
         }
       } else {
         const availability = hasCategoryPools
