@@ -2122,7 +2122,7 @@ export class LiteRepository {
       ), candidate_source_diverse_works AS (
         SELECT pr.work_key, pr.work_id, pr.next_run_at, pr.last_claimed_at
         FROM pre_ranked_source_diverse pr
-        WHERE pr.rn <= 4
+        WHERE pr.rn <= 8
           AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
@@ -2426,7 +2426,8 @@ export class LiteRepository {
             if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
                 continue;
             }
-            if (prevSrcCount >= Math.max(maxForSource(cand.source), prevIsSlow ? maxSlowPerSource : 2)) {
+            const retainedSourceCap = Math.min(4, Math.max(maxForSource(cand.source), prevIsSlow ? maxSlowPerSource : 2), SOURCE_CONCURRENCY_LIMITS[cand.source]?.maxChapters ?? 4);
+            if (prevSrcCount >= retainedSourceCap) {
                 continue;
             }
             selectedSet.add(prevKey);
@@ -2595,7 +2596,7 @@ export class LiteRepository {
                 const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A');
                 const hasAnyNonSlowLeft = (category) => remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === category && !isSlowCandidate(c));
                 const strictFallbackCap = Math.max(3, maxPerSource);
-                const relaxedFallbackCap = Math.max(4, Math.ceil(desiredSize / 4));
+                const relaxedFallbackCap = Math.min(4, Math.max(3, Math.ceil(desiredSize / 6)));
                 remainingCandidates.sort((a, b) => (b.score + b.jitter) - (a.score + a.jitter) || a.oldestTaskMs - b.oldestTaskMs);
                 // Pass 4a: keep strong source diversity even when filling category deficit (prevent single source hogging 7-10 slots).
                 // Pass 4b: relax non-slow cap slightly; Pass 4c: fill remaining slots only if total candidate supply is limited (e.g., few sources).

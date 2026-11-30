@@ -275,8 +275,8 @@ describe('Segment 01/24 Remediation Regressions', () => {
 
     const manhastroLimiter = new HostRateLimiter(2.0);
     new ManhastroAdapter(manhastroLimiter);
-    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(1.1);
+    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(0.85);
     for (let i = 0; i < 60; i++) manhastroLimiter.recordSuccess('api.manhastro.net');
-    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(1.4);
+    expect(manhastroLimiter.getHostRate('api.manhastro.net')).toBeLessThanOrEqual(1.0);
   });
 });
