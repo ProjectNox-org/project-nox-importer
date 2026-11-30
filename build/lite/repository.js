@@ -1908,8 +1908,8 @@ export class LiteRepository {
      * fairness + multi-source diversity, while detecting completed P1 works.
      */
     async refreshP1FocusGroup(options = {}) {
-        // V3.0 Contract E: standard cohort defaults to 10 works, scaling up to 24 when chapter worker cap > 10.
-        const desiredSize = Math.max(5, Math.min(24, Math.floor(options.targetSize || 10)));
+        // V3.0 Contract E: standard cohort defaults to 10 works, scaling up to 36 when 24+ chapter workers run.
+        const desiredSize = Math.max(5, Math.min(36, Math.floor(options.targetSize || 10)));
         const maxPerSource = Math.max(2, Math.min(16, Math.floor(options.maxPerSource || 6)));
         const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 36)));
         const sourceTiers = options.sourceTiers;
@@ -1918,7 +1918,7 @@ export class LiteRepository {
             : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
         const maxSlowPerSource = Math.min(maxPerSource, 1);
         const maxTotalSlowInFocus = Math.max(4, Math.floor(desiredSize * 0.4));
-        const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool']);
+        const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool', 'mrtenzus']);
         const degradedSources = new Set();
         const maxForSource = (source) => {
             if (degradedSources.has(source))

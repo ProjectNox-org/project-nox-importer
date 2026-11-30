@@ -727,5 +727,38 @@ describe('Segment 01/24 Remediation Regressions', () => {
     const fastTask = await fastRepo.claim('worker-fast', 120, { preferredCategory: 'ADULT_18', preferFocus: true });
     expect(fastTask?.checkpoint?.selectedSource).toBe('hipercool');
     expect((hintlessDb.query as any)).toHaveBeenCalledTimes(1);
+
+    // Verify refreshP1FocusGroup accepts targetSize=36 without clamping down to 24
+    const wideSources = [
+      'covenscan', 'nexus', 'taimumangas', 'montetai', 'maidscan', 'cerisescans',
+      'hipercool', 'hanamiheaven', 'pizzariascan', 'imperiodabritannia', 'mangotoons', 'mangaflix',
+    ];
+    const wideRows = wideSources.flatMap((src, sIdx) =>
+      Array.from({ length: 4 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-9000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
+        work_id: `00000000-0000-4000-9000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
+        remaining_chapters: 15,
+        oldest_task_at: new Date(Date.now() - 300_000).toISOString(),
+        content_rating: sIdx >= 6 ? 'ADULT_18' : 'GENERAL',
+        age_rating: sIdx >= 6 ? 18 : 12,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const wideDb = {
+      query: async (sql: string) =>
+        sql.includes('WITH current_focus_works AS') ? { rows: wideRows } : { rows: [] },
+    } as unknown as Pool;
+    const wideRepo = new LiteRepository(wideDb, wideDb);
+    const wideSnap = await wideRepo.refreshP1FocusGroup({
+      targetSize: 36,
+      maxPerSource: 2,
+      categoryCaps: { normal: 18, adult: 18 },
+    });
+    expect(wideSnap.focusWorkCount).toBe(36);
+    expect(wideSnap.focusContentRatings.GENERAL).toBe(18);
+    expect(wideSnap.focusContentRatings.ADULT_18).toBe(18);
   });
 });
