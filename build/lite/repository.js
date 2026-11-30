@@ -5443,10 +5443,16 @@ export class LiteRepository {
             const deferred = await client.query(`WITH raw_tasks AS MATERIALIZED (
           SELECT t.id, t.work_id, t.chapter_key, t.payload
           FROM (
-            SELECT work_key FROM importer_lite_ready_works
-            WHERE operation_rank <= 1 AND operation_rank = 1
-            ORDER BY priority ASC, last_claimed_at ASC NULLS FIRST, next_run_at ASC
-            LIMIT 200
+            SELECT rw.work_key FROM importer_lite_ready_works rw
+            WHERE rw.operation_rank <= 1
+              AND rw.work_key LIKE 'work:%'
+              AND EXISTS (
+                SELECT 1 FROM importer_work_mappings iwm
+                WHERE iwm.work_id = NULLIF(substring(rw.work_key from 6), '')::uuid
+                  AND iwm.source = $1
+              )
+            ORDER BY rw.priority ASC, rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC
+            LIMIT 400
           ) rw
           JOIN importer_lite_tasks t
             ON t.work_key = rw.work_key
