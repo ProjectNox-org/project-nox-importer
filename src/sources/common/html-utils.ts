@@ -67,3 +67,75 @@ export function extractChapterNumber(str: string): number {
   const num = parseFloat(raw);
   return isNaN(num) ? 0 : Number(num.toFixed(4));
 }
+
+export function parseChapterDisplayAndNumber(
+  rawNumber?: string | number | null,
+  rawTitle?: string | null,
+): { displayNumber: string; number: number } {
+  const explicitRaw = rawNumber !== undefined && rawNumber !== null
+    ? String(rawNumber).trim().replace(',', '.')
+    : '';
+  const explicitNumeric = /^\d+(?:\.\d+)?$/.test(explicitRaw) ? explicitRaw : null;
+  const titleStr = String(rawTitle || '').trim();
+  const extracted = extractChapterNumber(titleStr);
+  const hasExplicitZero = explicitNumeric !== null
+    ? Number.parseFloat(explicitNumeric) === 0
+    : /(?:capitulo|cap[ií]tulo|cap\.?|chapter|ch\.?)[-_\s]*0(?:\.0+)?(?:\D|$)|^0(?:\.0+)?$/i.test(titleStr);
+  const validExtracted = Number.isFinite(extracted) && (extracted > 0 || (extracted === 0 && hasExplicitZero))
+    ? Number(extracted.toFixed(4))
+    : null;
+  const number = explicitNumeric !== null
+    ? Number(Number.parseFloat(explicitNumeric).toFixed(4))
+    : (validExtracted ?? 0);
+  const displayNumber = explicitNumeric !== null
+    ? explicitNumeric
+    : validExtracted !== null
+      ? String(validExtracted)
+      : (titleStr || '0');
+  return { displayNumber, number };
+}
+
+export function extractLargestSrcsetUrl(srcset: string | null | undefined, baseUrl: string): string | null {
+  if (!srcset) return null;
+  let bestUrl: string | null = null;
+  let bestWidth = -1;
+  for (const part of srcset.split(',')) {
+    const tokens = part.trim().split(/\s+/);
+    if (tokens.length < 1 || !tokens[0]) continue;
+    const width = tokens[1] && /^\d+w$/i.test(tokens[1]) ? parseInt(tokens[1], 10) : 0;
+    if (width > bestWidth) {
+      bestWidth = width;
+      bestUrl = tokens[0];
+    }
+  }
+  if (!bestUrl) return null;
+  try {
+    return new URL(decodeHtmlEntities(bestUrl), `${baseUrl.replace(/\/$/, '')}/`).toString();
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeWorkStatus(raw: string | null | undefined): 'ONGOING' | 'COMPLETED' | 'HIATUS' | 'CANCELLED' | 'UNKNOWN' {
+  const s = String(raw || '').toLowerCase().trim();
+  if (!s) return 'UNKNOWN';
+  if (/ongoing|em\s*andamento|ativo|lan[çc]amento|publicando/.test(s)) return 'ONGOING';
+  if (/complet|finaliz|conclu|finished|encerrad/.test(s)) return 'COMPLETED';
+  if (/hiat|paus/.test(s)) return 'HIATUS';
+  if (/cancel|drop/.test(s)) return 'CANCELLED';
+  return 'UNKNOWN';
+}
+
+export function parseFlexibleDate(raw: string | null | undefined): string | undefined {
+  const s = String(raw || '').trim();
+  if (!s) return undefined;
+  const parsed = Date.parse(s);
+  if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
+  const brMatch = s.match(/^(\d{2})[\/.](\d{2})[\/.](\d{4})$/);
+  if (brMatch) {
+    const iso = `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}T00:00:00.000Z`;
+    if (!Number.isNaN(Date.parse(iso))) return iso;
+  }
+  return undefined;
+}
+

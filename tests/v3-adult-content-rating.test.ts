@@ -25,9 +25,9 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe('V3 +18 Content Rating Guard (P0/P1/P2 & 44 Sources)', () => {
-  it('1. flags all 15 strictly adult-only sources as CONFIRMED_ADULT_18 (age 18)', () => {
-    expect(ADULT_ONLY_SOURCES.size).toBe(15);
+describe('V3 +18 Content Rating Guard (P0/P1/P2 & 65 Sources)', () => {
+  it('1. flags all 20 strictly adult-only sources as CONFIRMED_ADULT_18 (age 18)', () => {
+    expect(ADULT_ONLY_SOURCES.size).toBe(20);
     for (const source of ADULT_ONLY_SOURCES) {
       const cls = classifyWorkContentRating({ source });
       expect(cls.decision).toBe('CONFIRMED_ADULT_18');

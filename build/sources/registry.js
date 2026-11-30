@@ -42,6 +42,27 @@ import { BrasilHentaiAdapter } from './brasilhentai/brasilhentai-adapter.js';
 import { BRScansAdapter } from './brscans/brscans-adapter.js';
 import { ImperioDaBritanniaAdapter } from './imperiodabritannia/imperiodabritannia-adapter.js';
 import { MediocreToonsAdapter } from './mediocretoons/mediocretoons-adapter.js';
+import { AnimyAdapter } from './animy/animy-adapter.js';
+import { NeoToonsAdapter } from './neotoons/neotoons-adapter.js';
+import { HipertoonAdapter } from './hipertoon/hipertoon-adapter.js';
+import { EgoToonsAdapter } from './egotoons/egotoons-adapter.js';
+import { ZinnesAdapter } from './zinnes/zinnes-adapter.js';
+import { CeriseScansAdapter } from './cerisescans/cerisescans-adapter.js';
+import { DropeScanAdapter } from './dropescan/dropescan-adapter.js';
+import { ToonBrAdapter } from './toonbr/toonbr-adapter.js';
+import { SukiMangasAdapter } from './sukimangas/sukimangas-adapter.js';
+import { HQNowAdapter } from './hqnow/hqnow-adapter.js';
+import { ReinoMangaAdapter } from './reinomanga/reinomanga-adapter.js';
+import { GoMangasAdapter } from './gomangas/gomangas-adapter.js';
+import { LerMangaOnlineAdapter } from './lermangaonline/lermangaonline-adapter.js';
+import { FenixProjectAdapter } from './fenixproject/fenixproject-adapter.js';
+import { JonDominguesAdapter } from './jondomingues/jondomingues-adapter.js';
+import { TraducoesDoLipeAdapter } from './traducoesdolipe/traducoesdolipe-adapter.js';
+import { QuadrinhosDeSexoAdapter } from './quadrinhosdesexo/quadrinhosdesexo-adapter.js';
+import { LapkzoneAdapter } from './lapkzone/lapkzone-adapter.js';
+import { HentaiDaTiaAdapter } from './hentaidatia/hentaidatia-adapter.js';
+import { HqDeSexoAdapter } from './hqdesexo/hqdesexo-adapter.js';
+import { HoraHentaiAdapter } from './horahentai/horahentai-adapter.js';
 export class SourceRegistry {
     adapters = new Map();
     constructor(rateLimiter) {
@@ -76,6 +97,22 @@ export class SourceRegistry {
             this.register(new BRScansAdapter(rateLimiter));
             this.register(new ImperioDaBritanniaAdapter(rateLimiter));
             this.register(new MediocreToonsAdapter(rateLimiter));
+            this.register(new AnimyAdapter(rateLimiter));
+            this.register(new NeoToonsAdapter(rateLimiter));
+            this.register(new HipertoonAdapter(rateLimiter));
+            this.register(new EgoToonsAdapter(rateLimiter));
+            this.register(new ZinnesAdapter(rateLimiter));
+            this.register(new CeriseScansAdapter(rateLimiter));
+            this.register(new DropeScanAdapter(rateLimiter));
+            this.register(new ToonBrAdapter(rateLimiter));
+            this.register(new SukiMangasAdapter(rateLimiter));
+            this.register(new HQNowAdapter(rateLimiter));
+            this.register(new ReinoMangaAdapter(rateLimiter));
+            this.register(new GoMangasAdapter(rateLimiter));
+            this.register(new LerMangaOnlineAdapter(rateLimiter));
+            this.register(new FenixProjectAdapter(rateLimiter));
+            this.register(new JonDominguesAdapter(rateLimiter));
+            this.register(new TraducoesDoLipeAdapter(rateLimiter));
             // Register adult sources (+18 / Adulto / Yaoi / Hentai)
             this.register(new HanamiHeavenAdapter(rateLimiter));
             this.register(new HipercoolAdapter(rateLimiter));
@@ -93,6 +130,11 @@ export class SourceRegistry {
             this.register(new ZettaHqAdapter(rateLimiter));
             this.register(new NHentaiBrAdapter(rateLimiter));
             this.register(new BrasilHentaiAdapter(rateLimiter));
+            this.register(new QuadrinhosDeSexoAdapter(rateLimiter));
+            this.register(new LapkzoneAdapter(rateLimiter));
+            this.register(new HentaiDaTiaAdapter(rateLimiter));
+            this.register(new HqDeSexoAdapter(rateLimiter));
+            this.register(new HoraHentaiAdapter(rateLimiter));
         }
     }
     register(adapter) {
@@ -111,6 +153,9 @@ export class SourceRegistry {
             this.adapters.set('mediocre', adapter);
             this.adapters.set('mediocrescan', adapter);
             this.adapters.set('laranjatoons', adapter);
+        }
+        if (adapter.id === 'cerisescans') {
+            this.adapters.set('loverstoon', adapter);
         }
     }
     clear() {
