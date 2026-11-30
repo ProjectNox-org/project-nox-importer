@@ -760,5 +760,49 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(wideSnap.focusWorkCount).toBe(36);
     expect(wideSnap.focusContentRatings.GENERAL).toBe(18);
     expect(wideSnap.focusContentRatings.ADULT_18).toBe(18);
+
+    // Even when manhastro dominates emergency supply alongside only a handful of mangaflix/mangotoons/hipercool works,
+    // cold boot must never treat mangaflix/mangotoons/hipercool as slower than manhastro or let manhastro exceed 3 slots.
+    const coldFloodRows = [
+      ...Array.from({ length: 20 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-a000-${String(idx).padStart(12, '0')}`,
+        work_id: `00000000-0000-4000-a000-${String(idx).padStart(12, '0')}`,
+        remaining_chapters: 40,
+        oldest_task_at: new Date(Date.now() - 800_000).toISOString(),
+        content_rating: 'GENERAL',
+        age_rating: 12,
+        pub_chapter_count: 10,
+        runnable_sources: ['manhastro'],
+        healthy_runnable_sources: ['manhastro'],
+        has_recorded_routes: true,
+      })),
+      ...['mangaflix', 'mangotoons', 'hipercool', 'hanamiheaven'].flatMap((src, sIdx) =>
+        Array.from({ length: 5 }, (_, idx) => ({
+          work_key: `work:00000000-0000-4000-b000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
+          work_id: `00000000-0000-4000-b000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
+          remaining_chapters: 20,
+          oldest_task_at: new Date(Date.now() - 200_000).toISOString(),
+          content_rating: 'ADULT_18',
+          age_rating: 18,
+          pub_chapter_count: 8,
+          runnable_sources: [src],
+          healthy_runnable_sources: [src],
+          has_recorded_routes: true,
+        })),
+      ),
+    ];
+    const coldFloodDb = {
+      query: async (sql: string) =>
+        sql.includes('WITH current_focus_works AS') ? { rows: coldFloodRows } : { rows: [] },
+    } as unknown as Pool;
+    const coldRepo = new LiteRepository(coldFloodDb, coldFloodDb);
+    const coldSnap = await coldRepo.refreshP1FocusGroup({
+      targetSize: 36,
+      maxPerSource: 2,
+      categoryCaps: { normal: 18, adult: 18 },
+    });
+    expect(coldSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
+    expect(coldSnap.focusSources.mangaflix || 0).toBeGreaterThanOrEqual(4);
+    expect(coldSnap.focusSources.mangotoons || 0).toBeGreaterThanOrEqual(4);
   });
 });
