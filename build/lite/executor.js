@@ -1075,8 +1075,34 @@ export class LiteExecutor {
                 // absent.  This preserves recovery races and avoids holding a client
                 // while any network work occurs.
                 mapped = await client.query(`WITH existing_mapping AS (
-            SELECT chapter_id FROM importer_lite_chapters
-            WHERE work_id=$2::uuid AND canonical_chapter_key=$5
+            SELECT chapter_id FROM (
+              SELECT chapter_id, 0 AS ord FROM importer_lite_chapters
+              WHERE work_id=$2::uuid AND canonical_chapter_key=$5
+              UNION ALL
+              SELECT c.id AS chapter_id, 1 AS ord FROM chapters c
+              WHERE c.work_id=$2::uuid
+                AND COALESCE(c.chapter_kind,'chapter')=$7
+                AND COALESCE(c.edition,'default')=$8
+                AND lower(COALESCE(c.language,'und'))=lower($9)
+                AND (
+                  c.canonical_chapter_key=$5
+                  OR (
+                    $7='chapter'
+                    AND $3::numeric IS NOT NULL
+                    AND c.number=$3::numeric
+                    AND (
+                      c.canonical_chapter_key IS NULL
+                      OR c.canonical_chapter_key LIKE 'legacy:%'
+                      OR btrim(COALESCE(c.display_number,''))=''
+                      OR btrim(COALESCE(c.display_number,'')) ~ '[A-Za-z]'
+                      OR COALESCE(NULLIF(ltrim(lower(btrim(c.display_number)),'0'),''),'0')
+                         = COALESCE(NULLIF(ltrim(lower(btrim($4)),'0'),''),'0')
+                    )
+                  )
+                )
+              ORDER BY ord ASC, chapter_id ASC
+              LIMIT 1
+            ) matched
           ), durable_chapter AS (
             INSERT INTO chapters(
               id,work_id,number,display_number,canonical_chapter_key,chapter_order_key,chapter_kind,edition,language,title,origin
@@ -1142,9 +1168,36 @@ export class LiteExecutor {
             WHERE id = $1::uuid AND state = 'RUNNING' AND lease_owner = $2 AND lease_until > now()
            RETURNING id
          ), existing_mapping AS (
-           SELECT chapter_id FROM importer_lite_chapters
-            WHERE EXISTS (SELECT 1 FROM fenced_checkpoint)
-              AND work_id = $5::uuid AND canonical_chapter_key = $8
+           SELECT chapter_id FROM (
+             SELECT chapter_id, 0 AS ord FROM importer_lite_chapters
+              WHERE EXISTS (SELECT 1 FROM fenced_checkpoint)
+                AND work_id = $5::uuid AND canonical_chapter_key = $8
+             UNION ALL
+             SELECT c.id AS chapter_id, 1 AS ord FROM chapters c
+              WHERE EXISTS (SELECT 1 FROM fenced_checkpoint)
+                AND c.work_id = $5::uuid
+                AND COALESCE(c.chapter_kind, 'chapter') = $10
+                AND COALESCE(c.edition, 'default') = $11
+                AND lower(COALESCE(c.language, 'und')) = lower($12)
+                AND (
+                  c.canonical_chapter_key = $8
+                  OR (
+                    $10 = 'chapter'
+                    AND $6::numeric IS NOT NULL
+                    AND c.number = $6::numeric
+                    AND (
+                      c.canonical_chapter_key IS NULL
+                      OR c.canonical_chapter_key LIKE 'legacy:%'
+                      OR btrim(COALESCE(c.display_number, '')) = ''
+                      OR btrim(COALESCE(c.display_number, '')) ~ '[A-Za-z]'
+                      OR COALESCE(NULLIF(ltrim(lower(btrim(c.display_number)), '0'), ''), '0')
+                         = COALESCE(NULLIF(ltrim(lower(btrim($7)), '0'), ''), '0')
+                    )
+                  )
+                )
+             ORDER BY ord ASC, chapter_id ASC
+             LIMIT 1
+           ) matched
          ), durable_chapter AS (
            INSERT INTO chapters(
              id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, chapter_kind, edition, language, title, origin

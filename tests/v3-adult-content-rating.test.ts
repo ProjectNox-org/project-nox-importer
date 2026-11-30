@@ -194,7 +194,7 @@ describe('V3 +18 Content Rating Guard (P0/P1/P2 & 65 Sources)', () => {
     const nexus = new NexusAdapter(limiter, async () =>
       jsonResponse([
         {
-          id: 'nx-18',
+          id: '00000000-0000-4000-8000-000000000018',
           title: 'Obra Adulta Nexus',
           slug: 'obra-adulta-nexus',
           content_rating: 'PORNOGRAPHIC',
@@ -202,7 +202,7 @@ describe('V3 +18 Content Rating Guard (P0/P1/P2 & 65 Sources)', () => {
         },
       ]),
     );
-    const nxDetails = await nexus.fetchWorkDetails('nx-18');
+    const nxDetails = await nexus.fetchWorkDetails('00000000-0000-4000-8000-000000000018');
     expect(nxDetails.contentRating).toBe('ADULT_18');
     expect(nxDetails.ageRating).toBe(18);
 

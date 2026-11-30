@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   BLOCKED_SOURCE_RETIREMENT_RELEASE,
   KURO_RETIREMENT_RELEASE,
+  PTBR_21_EXPANSION_RELEASE,
+  PTBR_21_NEW_SOURCES,
   reconcileAuditedSources,
   SOURCE_AUDIT_RELEASE,
 } from '../src/core/source-audit-bootstrap.js';
@@ -13,11 +15,12 @@ describe('source audit bootstrap', () => {
       .mockResolvedValueOnce({ rowCount: 4 })
       .mockResolvedValueOnce({ rowCount: 1 })
       .mockResolvedValueOnce({ rowCount: 2 })
-      .mockResolvedValueOnce({ rowCount: 11 });
+      .mockResolvedValueOnce({ rowCount: 11 })
+      .mockResolvedValueOnce({ rowCount: 21 });
 
     await reconcileAuditedSources({ query } as any);
 
-    expect(query).toHaveBeenCalledTimes(5);
+    expect(query).toHaveBeenCalledTimes(6);
     const calls = query.mock.calls.map(([sql]) => String(sql));
     expect(calls[0]).toContain("'brscans'");
     expect(calls[0]).not.toContain("'mangastop'");
@@ -62,5 +65,9 @@ describe('source audit bootstrap', () => {
       'yaoifanclub', 'AUDIT_2026_10_JS_CHALLENGE',
       'yuriverso', 'AUDIT_2026_10_JS_CHALLENGE',
     ]);
+    expect(calls[5]).toContain('ptbr21ExpansionRelease');
+    expect(calls[5]).toContain('ON CONFLICT (id) DO UPDATE');
+    expect(query.mock.calls[5][1]).toEqual([PTBR_21_EXPANSION_RELEASE, ...PTBR_21_NEW_SOURCES.flat()]);
+    expect(PTBR_21_NEW_SOURCES).toHaveLength(21);
   });
 });

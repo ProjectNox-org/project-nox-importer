@@ -3514,7 +3514,7 @@ export class LiteRepository {
     };
 
     const mappedSources = Array.isArray(row.mapped_sources) ? row.mapped_sources : [];
-    const totalSources = Number(row.enabled_sources_cnt || 43);
+    const totalSources = Number(row.enabled_sources_cnt || 64);
 
     if (Number(row.blocked_p1_cnt || 0) > 0) {
       await markBlocked('BLOCKED_CHAPTER_TASKS', { mappedSources, totalEnabledSources: totalSources, blockedTasks: row.blocked_p1_cnt });
@@ -3963,7 +3963,13 @@ export class LiteRepository {
           AND (health.cooldown_until IS NULL OR health.cooldown_until<=now())
           AND NOT (task.payload ? 'metadataEnrichment')
           AND NOT (task.payload ? 'metadataSourceRefresh')
-        ORDER BY task.created_at,task.id
+        ORDER BY
+          NOT EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm
+            WHERE iwm.source = source.id AND iwm.work_id IS NOT NULL
+          ) DESC,
+          task.created_at,
+          task.id
         LIMIT 1 FOR UPDATE OF task SKIP LOCKED
       )
       UPDATE importer_lite_tasks task
@@ -4001,7 +4007,14 @@ export class LiteRepository {
           AND COALESCE(health.health,'HEALTHY') NOT IN ('BROKEN','DISABLED')
           AND (source.cooldown_until IS NULL OR source.cooldown_until<=now())
           AND (health.cooldown_until IS NULL OR health.cooldown_until<=now())
-        ORDER BY task.next_run_at,task.updated_at,task.id
+        ORDER BY
+          NOT EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm
+            WHERE iwm.source = source.id AND iwm.work_id IS NOT NULL
+          ) DESC,
+          task.next_run_at,
+          task.updated_at,
+          task.id
         LIMIT 1
       )
       UPDATE importer_lite_tasks task

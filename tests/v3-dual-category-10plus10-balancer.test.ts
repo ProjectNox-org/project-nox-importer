@@ -354,4 +354,16 @@ describe('Dual-Category 10+10 Balancer & Canonical Classification (PR #1014 + PR
 
     expect(balancer2.choosePreferredCategory({ normal: true, adult: true }, now)).toBe('ADULT_18');
   });
+
+  it('prevents adult active worker share from collapsing below floor when 1m margin is tight', () => {
+    const balancer = new DualCategoryThroughputBalancer({ targetPerCategoryPerMin: 10 });
+    const now = 3_000_000;
+
+    for (let i = 0; i < 16; i++) balancer.recordPublished('NORMAL', now - i * 3_000);
+    for (let i = 0; i < 15; i++) balancer.recordPublished('ADULT_18', now - i * 3_500);
+    for (let i = 0; i < 17; i++) balancer.acquireActive('NORMAL');
+    for (let i = 0; i < 7; i++) balancer.acquireActive('ADULT_18');
+
+    expect(balancer.choosePreferredCategory({ normal: true, adult: true }, now)).toBe('ADULT_18');
+  });
 });
