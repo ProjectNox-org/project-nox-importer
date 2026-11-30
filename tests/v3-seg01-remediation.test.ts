@@ -903,18 +903,17 @@ describe('Segment 01/24 Remediation Regressions', () => {
 
     const claimed = await rt.claimNext('worker-adult-pref', false);
     expect(claimed?.id).toBe('t-adult-p1b');
-    // Must try ADULT_18 P1-A (focus + unfocused) first, then ADULT_18 P1-B, NEVER spilling into NORMAL first!
+    // Must try ADULT_18 P1-A (focus + unfocused in one SQL roundtrip) first, then ADULT_18 P1-B, NEVER spilling into NORMAL first!
     expect(claimCalls.every((c) => c.preferredCategory === 'ADULT_18')).toBe(true);
-    expect(claimCalls[0]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1a-1'] });
-    expect(claimCalls[1]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: false, requireP1A: true });
-    expect(claimCalls[2]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1b-hanami'] });
+    expect(claimCalls[0]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: false, requireP1A: true, focusWorkKeys: ['work:adult-p1a-1'] });
+    expect(claimCalls[1]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: false, requireP1A: false, focusWorkKeys: ['work:adult-p1b-hanami'] });
 
     // Second worker immediately afterward must skip the memoized empty ADULT_18 P1-A tier without re-querying PG.
     claimCalls.length = 0;
     const claimed2 = await rt.claimNext('worker-adult-pref-2', false);
     expect(claimed2?.id).toBe('t-adult-p1b');
     expect(claimCalls).toHaveLength(1);
-    expect(claimCalls[0]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: true, focusWorkKeys: ['work:adult-p1b-hanami'] });
+    expect(claimCalls[0]).toMatchObject({ preferredCategory: 'ADULT_18', strictFocus: false, requireP1A: false, focusWorkKeys: ['work:adult-p1b-hanami'] });
   });
 
   it('refreshP1FocusGroup does not deadlock ADULT_18 P1_B behind unpickable slow/degraded ADULT_18 P1_A works', async () => {

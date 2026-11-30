@@ -3938,13 +3938,14 @@ export class ImporterLiteRuntime {
                 };
                 const preferredCat = prefCategory ?? 'NORMAL';
                 const otherCat = preferredCat === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
-                const claimUnfocusedCategory = async (cat, requireP1A, excluded) => {
+                const claimUnfocusedCategory = async (cat, requireP1A, excluded, preferredKeys) => {
                     const catFocusKeys = cat === 'ADULT_18'
                         ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
                         : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
+                    const keys = preferredKeys && preferredKeys.length > 0 ? preferredKeys : catFocusKeys;
                     return this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                        focusWorkKeys: catFocusKeys,
-                        preferFocus: catFocusKeys.length > 0,
+                        focusWorkKeys: keys,
+                        preferFocus: keys.length > 0,
                         strictFocus: false,
                         requireP1A,
                         preferredCategory: cat,
@@ -3965,23 +3966,21 @@ export class ImporterLiteRuntime {
                     const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${excludedKey}:${hardExcludedKey}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
-                    if (memo && memo.focusSig === focusSig && nowMs - memo.at < 2_500) {
+                    const memoTtlMs = requireP1A ? 5_000 : 2_500;
+                    if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
                         return null;
                     }
                     const tierFocusKeys = requireP1A
                         ? (cat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys)
                         : (cat === 'ADULT_18' ? p1BAdultKeys : p1BNormalKeys);
                     activeExcluded = excludedSources;
-                    let claimed = await claimFocusPool(tierFocusKeys, excludedSources, cat);
-                    if (claimed)
-                        return claimed;
-                    claimed = await claimUnfocusedCategory(cat, requireP1A, excludedSources);
+                    // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
+                    let claimed = await claimUnfocusedCategory(cat, requireP1A, excludedSources, tierFocusKeys);
                     if (claimed)
                         return claimed;
                     if (hardExcludedForMemo.length < excludedSources.length) {
                         activeExcluded = hardExcludedForMemo;
-                        // Unfocused call with preferFocus=true already tries catFocusKeys first before v_pass=2.
-                        claimed = await claimUnfocusedCategory(cat, requireP1A, hardExcludedForMemo);
+                        claimed = await claimUnfocusedCategory(cat, requireP1A, hardExcludedForMemo, tierFocusKeys);
                         if (claimed)
                             return claimed;
                     }

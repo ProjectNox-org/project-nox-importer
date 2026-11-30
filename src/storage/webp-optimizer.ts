@@ -348,12 +348,12 @@ export async function optimizePageToWebp(
       };
     }
 
-    // Bounded max-2-pass quality ladder with capped effort to eliminate libvips CPU stalls
-    const cappedEffort = Math.min(effort, 2);
-    const fastEffort = pixels > 8_000_000 ? 0 : pixels > 5_000_000 ? 1 : cappedEffort;
+    // Bounded single-pass quality target with effort <= 1 to prevent libvips/event-loop CPU stalls
+    const cappedEffort = Math.min(effort, 1);
+    const fastEffort = pixels > 8_000_000 ? 0 : cappedEffort;
     const candidateLadder: number[] = pixels > 2_500_000 || bytesIn > budgetBytes * 6
       ? [Math.max(minQuality, 70)]
-      : [76, minQuality];
+      : [Math.max(minQuality, 72)];
     const qualityLadder = candidateLadder.filter(
       (q, idx, arr) => q >= minQuality && arr.indexOf(q) === idx,
     );
