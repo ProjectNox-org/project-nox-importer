@@ -2453,7 +2453,7 @@ export class LiteRepository {
             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
           ) AS is_runnable,
           (COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED'
-           OR COALESCE(sh.consecutive_failures, 0) >= 2) AS is_degraded
+           OR COALESCE(sh.consecutive_failures, 0) >= 4) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
       ), work_stats AS MATERIALIZED (
@@ -2973,15 +2973,20 @@ export class LiteRepository {
         });
       }
       if (nextFocus.length < desiredSize) {
-        const hasAnyP1ALeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.tier === 'P1_A');
+        const isHardCappedOut = (c: { source: string }): boolean =>
+          (desiredSize >= 20 && c.source === 'manhastro' && (sourceCounts.get('manhastro') || 0) >= 3)
+          || (desiredSize >= 20 && c.source === 'mrtenzus' && (sourceCounts.get('mrtenzus') || 0) >= 1);
+        const pickableLeft = (c: { workKey: string; source: string }): boolean =>
+          !selectedSet.has(c.workKey) && !isHardCappedOut(c);
+        const hasAnyP1ALeft = remainingCandidates.some((c) => pickableLeft(c) && c.tier === 'P1_A');
         const hasUnderCappedNonSlowLeft = (category: PublicationCategory, sameCatP1ALeft: boolean, passCap: number) =>
           remainingCandidates.some(
             (c) =>
-              !selectedSet.has(c.workKey)
+              pickableLeft(c)
               && c.category === category
               && !isSlowCandidate(c)
               && (!sameCatP1ALeft || c.tier === 'P1_A')
-              && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source))),
+              && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source)), SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? passCap),
           );
         const baseFallbackCap = Math.max(2, maxPerSource);
         const strictFallbackCap = Math.max(3, maxPerSource);
@@ -2995,25 +3000,24 @@ export class LiteRepository {
           const isEmergencyPass = maxSourceCap === desiredSize;
           for (const chosen of remainingCandidates) {
             if (nextFocus.length >= desiredSize) break;
-            if (selectedSet.has(chosen.workKey)) continue;
+            if (!pickableLeft(chosen)) continue;
             const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
-            if (!catNeedsFill && isEmergencyPass) continue;
             const oppCat: PublicationCategory = chosen.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
             const oppDeficitNow = oppCat === 'ADULT_18'
               ? (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
               : (categoryCounts.get('NORMAL') || 0) < normalCohortCap;
             const oppHasP1ANow = remainingCandidates.some(
-              (c) => !selectedSet.has(c.workKey) && c.category === oppCat && c.tier === 'P1_A',
+              (c) => pickableLeft(c) && c.category === oppCat && c.tier === 'P1_A',
             );
             const oppHasHealthyNow = oppDeficitNow && remainingCandidates.some(
-              (c) => !selectedSet.has(c.workKey) && c.category === oppCat && !c.isDegraded && (!oppHasP1ANow || c.tier === 'P1_A'),
+              (c) => pickableLeft(c) && c.category === oppCat && !c.isDegraded && (!oppHasP1ANow || c.tier === 'P1_A'),
             );
             if (!catNeedsFill && oppHasHealthyNow) continue;
             const hasSameCatP1ALeft = remainingCandidates.some(
-              (c) => !selectedSet.has(c.workKey) && c.category === chosen.category && c.tier === 'P1_A',
+              (c) => pickableLeft(c) && c.category === chosen.category && c.tier === 'P1_A',
             );
             if (hasSameCatP1ALeft && chosen.tier !== 'P1_A') continue;
-            if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill) continue;
+            if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill && oppHasHealthyNow) continue;
             const isSlow = isSlowCandidate(chosen);
             const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
             const sourceConcurrencyCap = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
@@ -3031,7 +3035,7 @@ export class LiteRepository {
             }
             if (isEmergencyPass && chosenSourceCount >= Math.min(relaxedFallbackCap, sourceConcurrencyCap ?? relaxedFallbackCap)) {
               const otherHealthyUnderCapped = remainingCandidates.some((c) => {
-                if (selectedSet.has(c.workKey) || c.isDegraded) return false;
+                if (!pickableLeft(c) || c.isDegraded) return false;
                 if (catNeedsFill && c.category !== chosen.category) return false;
                 if (hasSameCatP1ALeft && c.tier !== 'P1_A') return false;
                 const cap = Math.min(relaxedFallbackCap, SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? relaxedFallbackCap);
@@ -3041,7 +3045,7 @@ export class LiteRepository {
             }
             const hasHealthyInCategory = remainingCandidates.some(
               (c) =>
-                !selectedSet.has(c.workKey)
+                pickableLeft(c)
                 && c.category === chosen.category
                 && !c.isDegraded
                 && (!hasSameCatP1ALeft || c.tier === 'P1_A'),
@@ -3052,7 +3056,7 @@ export class LiteRepository {
             const slowPassCap = !chosen.isDegraded && catNeedsFill && maxSourceCap >= relaxedFallbackCap
               ? Math.max(3, maxSlowPerSource + 1)
               : Math.max(2, maxSlowPerSource);
-            if (isSlow && (hasUnderCappedNonSlowLeft(chosen.category, hasSameCatP1ALeft, maxSourceCap) || (!isEmergencyPass && chosenSourceCount >= slowPassCap) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
+            if (isSlow && (hasUnderCappedNonSlowLeft(chosen.category, hasSameCatP1ALeft, maxSourceCap) || (!isEmergencyPass && chosenSourceCount >= slowPassCap) || (!catNeedsFill && oppHasHealthyNow && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
               continue;
             }
             if (chosenSourceCount >= maxSourceCap) continue;
