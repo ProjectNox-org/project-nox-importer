@@ -2112,7 +2112,7 @@ export class LiteRepository {
       ? Math.min(3, Math.max(maxPerSource, 3))
       : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
     const maxSlowPerSource = Math.min(maxPerSource, 1);
-    const maxTotalSlowInFocus = Math.max(1, Math.min(2, Math.floor(desiredSize * 0.12)));
+    const maxTotalSlowInFocus = Math.max(4, Math.floor(desiredSize * 0.4));
     const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['mangaflix', 'mangotoons', 'hipercool']);
     const degradedSources = new Set<string>();
     const maxForSource = (source: string): number => {
@@ -2809,8 +2809,9 @@ export class LiteRepository {
           const count = sourceCounts.get(cand.source) || 0;
           const isSlow = isSlowCandidate(cand);
           if (isSlow) {
-            if (!catNeedsFill || healthyP1AByCategory[cand.category]) continue;
-            if (count >= Math.max(1, maxSlowPerSource) && totalSlowCount >= maxTotalSlowInFocus) continue;
+            if (!catNeedsFill) continue;
+            const deficitSlowCap = Math.max(2, maxSlowPerSource);
+            if (count >= deficitSlowCap || totalSlowCount >= Math.max(maxTotalSlowInFocus, Math.floor(desiredSize * 0.5))) continue;
           } else {
             const relaxedSourceCap = Math.min(
               Math.max(maxForSource(cand.source), 2),

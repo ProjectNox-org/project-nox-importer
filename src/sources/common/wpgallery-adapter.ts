@@ -183,7 +183,7 @@ export class WpGalleryAdapter implements SourceAdapter {
     options?: { mode?: 'bootstrap' | 'maintenance' }
   ): Promise<{ works: SourceWorkSummary[]; nextCursor: string | null }> {
     const page = cursor ? parseInt(cursor, 10) : 1;
-    const perPage = 20;
+    const perPage = 10;
 
     const urlObj = new URL(`${this.baseUrl}/wp-json/wp/v2/posts`);
     urlObj.searchParams.set('page', String(page));
