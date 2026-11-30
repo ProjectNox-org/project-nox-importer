@@ -2496,6 +2496,11 @@ export class LiteRepository {
                 if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
                     continue;
                 const srcCount = sourceCounts.get(cand.source) || 0;
+                if (cand.isDegraded) {
+                    const hasHealthySameCategoryLeft = remainingCandidates.some((c) => c.category === cand.category && !c.isDegraded && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
+                    if (hasHealthySameCategoryLeft || srcCount >= 1)
+                        continue;
+                }
                 if (srcCount >= maxForSource(cand.source))
                     continue;
                 const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
@@ -2560,12 +2565,24 @@ export class LiteRepository {
                     if (selectedSet.has(cand.workKey))
                         continue;
                     const catNeedsFill = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
+                    const oppCategory = cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
+                    const oppDeficit = oppCategory === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
+                    const oppHasP1A = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === oppCategory && c.tier === 'P1_A');
+                    const oppHasHealthyWork = oppDeficit && remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === oppCategory && !c.isDegraded && (!oppHasP1A || c.tier === 'P1_A'));
+                    if (!catNeedsFill && oppHasHealthyWork)
+                        continue;
                     const hasSameCategoryP1ALeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === cand.category && c.tier === 'P1_A');
                     if (hasSameCategoryP1ALeft && cand.tier !== 'P1_A')
                         continue;
                     if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !catNeedsFill)
                         continue;
                     const count = sourceCounts.get(cand.source) || 0;
+                    const hasHealthySameCategoryLeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey)
+                        && c.category === cand.category
+                        && !c.isDegraded
+                        && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
+                    if (cand.isDegraded && (hasHealthySameCategoryLeft || count >= 1))
+                        continue;
                     const isSlow = isSlowCandidate(cand);
                     if (isSlow) {
                         if (!catNeedsFill)
@@ -2637,6 +2654,14 @@ export class LiteRepository {
                         const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
                         if (!catNeedsFill && isEmergencyPass)
                             continue;
+                        const oppCat = chosen.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
+                        const oppDeficitNow = oppCat === 'ADULT_18'
+                            ? (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
+                            : (categoryCounts.get('NORMAL') || 0) < normalCohortCap;
+                        const oppHasP1ANow = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === oppCat && c.tier === 'P1_A');
+                        const oppHasHealthyNow = oppDeficitNow && remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === oppCat && !c.isDegraded && (!oppHasP1ANow || c.tier === 'P1_A'));
+                        if (!catNeedsFill && oppHasHealthyNow)
+                            continue;
                         const hasSameCatP1ALeft = remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.category === chosen.category && c.tier === 'P1_A');
                         if (hasSameCatP1ALeft && chosen.tier !== 'P1_A')
                             continue;
@@ -2651,7 +2676,10 @@ export class LiteRepository {
                         if (chosen.isDegraded && (hasHealthyInCategory || (!isEmergencyPass && chosenSourceCount >= 1))) {
                             continue;
                         }
-                        if (isSlow && (hasUnderCappedNonSlowLeft(chosen.category, hasSameCatP1ALeft, maxSourceCap) || (!isEmergencyPass && chosenSourceCount >= Math.max(2, maxSlowPerSource)) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
+                        const slowPassCap = !chosen.isDegraded && catNeedsFill && maxSourceCap >= relaxedFallbackCap
+                            ? Math.max(3, maxSlowPerSource + 1)
+                            : Math.max(2, maxSlowPerSource);
+                        if (isSlow && (hasUnderCappedNonSlowLeft(chosen.category, hasSameCatP1ALeft, maxSourceCap) || (!isEmergencyPass && chosenSourceCount >= slowPassCap) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
                             continue;
                         }
                         if (chosenSourceCount >= maxSourceCap)

@@ -418,4 +418,68 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(snap.focusSources.hipercool || 0).toBeGreaterThanOrEqual(2);
     expect(snap.focusSources.manhastro || 0).toBeLessThanOrEqual(6);
   });
+
+  it('excludes degraded adult sources in Pass 3 and never overflows normal above cap while healthy adult works remain', async () => {
+    const healthyAdult = ['mangotoons', 'mangaflix', 'pizzariascan', 'imperiodabritannia'].flatMap((src, sIdx) =>
+      Array.from({ length: 3 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-000000001${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-000000001${sIdx}${idx}0`,
+        remaining_chapters: 30,
+        oldest_task_at: new Date(Date.now() - 400_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const degradedAdult = ['littletyrant', 'nocturnesummer'].flatMap((src, sIdx) =>
+      Array.from({ length: 3 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-000000002${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-000000002${sIdx}${idx}0`,
+        remaining_chapters: 30,
+        oldest_task_at: new Date(Date.now() - 900_000).toISOString(),
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        healthy_runnable_sources: [],
+        has_recorded_routes: true,
+      })),
+    );
+    const healthyNormal = ['covenscan', 'nexus', 'animy', 'taimumangas', 'sukimangas'].flatMap((src, sIdx) =>
+      Array.from({ length: 4 }, (_, idx) => ({
+        work_key: `work:00000000-0000-4000-8000-000000003${sIdx}${idx}0`,
+        work_id: `00000000-0000-4000-8000-000000003${sIdx}${idx}0`,
+        remaining_chapters: 20,
+        oldest_task_at: new Date(Date.now() - 600_000).toISOString(),
+        content_rating: 'GENERAL',
+        age_rating: 12,
+        pub_chapter_count: 5,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+      })),
+    );
+    const mockDb = {
+      query: async (sql: string) => {
+        if (sql.includes('WITH current_focus_works AS')) {
+          return { rows: [...healthyAdult, ...degradedAdult, ...healthyNormal] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 24,
+      maxPerSource: 2,
+      categoryCaps: { normal: 12, adult: 12 },
+      sourceTiers: new Map([['mangotoons', 'SLOW'], ['mangaflix', 'SLOW']]),
+    });
+    expect(snap.focusSources.littletyrant || 0).toBe(0);
+    expect(snap.focusSources.nocturnesummer || 0).toBe(0);
+    expect(snap.focusContentRatings.ADULT_18).toBe(12);
+    expect(snap.focusContentRatings.GENERAL).toBe(12);
+  });
 });
