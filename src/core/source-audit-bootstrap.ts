@@ -10,7 +10,7 @@ import { Logger } from './logger.js';
  */
 export const SOURCE_AUDIT_RELEASE = '2026-10-17';
 export const KURO_RETIREMENT_RELEASE = '2026-10-18';
-export const BLOCKED_SOURCE_RETIREMENT_RELEASE = '2026-10-18';
+export const BLOCKED_SOURCE_RETIREMENT_RELEASE = '2026-11-30';
 export const PTBR_21_EXPANSION_RELEASE = '2026-11-30';
 
 type Queryable = Pick<pg.Pool, 'query'>;
@@ -43,6 +43,8 @@ export const BLOCKED_SOURCE_RETIREMENTS = [
   ['vegitoons', 'AUDIT_2026_10_API_BLOCK'],
   ['yaoifanclub', 'AUDIT_2026_10_JS_CHALLENGE'],
   ['yuriverso', 'AUDIT_2026_10_JS_CHALLENGE'],
+  ['maidscan', 'AUDIT_2026_11_CLOUDFLARE_DATACENTER_BLOCK'],
+  ['hentaitokyo', 'AUDIT_2026_11_CLOUDFLARE_DATACENTER_BLOCK'],
 ] as const;
 
 /** 21 verified PT-BR sources added via feat/new-ptbr-sources with catalog discovery enabled. */

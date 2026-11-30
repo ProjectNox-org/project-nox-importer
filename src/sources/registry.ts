@@ -29,12 +29,10 @@ import { PinkRosaAdapter } from './pinkrosa/pinkrosa-adapter.js';
 import { GalaxScanlatorAdapter } from './galaxscanlator/galaxscanlator-adapter.js';
 import { ApenasUmaFaAdapter } from './apenasumafa/apenasumafa-adapter.js';
 import { Ler999Adapter } from './ler999/ler999-adapter.js';
-import { MaidScanAdapter } from './maidscan/maidscan-adapter.js';
 import { HentaiHomeAdapter } from './hentaihome/hentaihome-adapter.js';
 import { MundoHentaiAdapter } from './mundohentai/mundohentai-adapter.js';
 import { HentaiSeasonAdapter } from './hentaiseason/hentaiseason-adapter.js';
 import { HentaiTecaAdapter } from './hentaiteca/hentaiteca-adapter.js';
-import { HentaiTokyoAdapter } from './hentaitokyo/hentaitokyo-adapter.js';
 import { UniversoHentaiAdapter } from './universohentai/universohentai-adapter.js';
 import { HentaiFusionAdapter } from './hentaifusion/hentaifusion-adapter.js';
 import { ZettaHqAdapter } from './zettahq/zettahq-adapter.js';
@@ -98,7 +96,6 @@ export class SourceRegistry {
       this.register(new GalaxScanlatorAdapter(rateLimiter));
       this.register(new ApenasUmaFaAdapter(rateLimiter));
       this.register(new Ler999Adapter(rateLimiter));
-      this.register(new MaidScanAdapter(rateLimiter));
       this.register(new BRScansAdapter(rateLimiter));
       this.register(new ImperioDaBritanniaAdapter(rateLimiter));
       this.register(new MediocreToonsAdapter(rateLimiter));
@@ -130,7 +127,6 @@ export class SourceRegistry {
       this.register(new MundoHentaiAdapter(rateLimiter));
       this.register(new HentaiSeasonAdapter(rateLimiter));
       this.register(new HentaiTecaAdapter(rateLimiter));
-      this.register(new HentaiTokyoAdapter(rateLimiter));
       this.register(new UniversoHentaiAdapter(rateLimiter));
       this.register(new HentaiFusionAdapter(rateLimiter));
       this.register(new ZettaHqAdapter(rateLimiter));

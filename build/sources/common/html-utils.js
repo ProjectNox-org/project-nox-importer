@@ -80,11 +80,13 @@ export function parseChapterDisplayAndNumber(rawNumber, rawTitle) {
     const number = explicitNumeric !== null
         ? Number(Number.parseFloat(explicitNumeric).toFixed(4))
         : (validExtracted ?? 0);
+    const isTechnicalSlug = /^[a-z0-9]+(?:-[a-z0-9]+){2,}$/i.test(titleStr);
+    const safeFallbackLabel = titleStr && !isTechnicalSlug && titleStr.length <= 24 ? titleStr : 'S/N';
     const displayNumber = explicitNumeric !== null
         ? explicitNumeric
         : validExtracted !== null
             ? String(validExtracted)
-            : (titleStr || '0');
+            : (titleStr ? safeFallbackLabel : '0');
     return { displayNumber, number };
 }
 export function extractLargestSrcsetUrl(srcset, baseUrl) {
