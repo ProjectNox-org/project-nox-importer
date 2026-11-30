@@ -3957,11 +3957,12 @@ export class ImporterLiteRuntime {
                         }
                     }
                 }
+                const otherCategory = prefCategory === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
                 if (!task) {
                     task = await claimFocusPool(otherP1AFocusKeys, activeExcluded);
                 }
                 if (!task) {
-                    task = await claimUnfocusedP1A(prefCategory || 'NORMAL', activeExcluded);
+                    task = await claimUnfocusedP1A(otherCategory, activeExcluded);
                 }
                 if (!task && excludedSources.length > 0 && activeExcluded.length === excludedSources.length && typeof this.executor.getHardSaturatedSources === 'function') {
                     const hardExcluded = this.executor.getHardSaturatedSources(liveCounts);
@@ -3969,7 +3970,7 @@ export class ImporterLiteRuntime {
                         activeExcluded = hardExcluded;
                         task = await claimFocusPool(otherP1AFocusKeys, activeExcluded);
                         if (!task) {
-                            task = await claimUnfocusedP1A(prefCategory || 'NORMAL', activeExcluded);
+                            task = await claimUnfocusedP1A(otherCategory, activeExcluded);
                         }
                     }
                 }
