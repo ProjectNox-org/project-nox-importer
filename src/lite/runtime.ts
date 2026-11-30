@@ -545,6 +545,7 @@ export class ImporterLiteRuntime {
   };
   private lastP2PacedSlotAt = 0;
   private activeP2PacedTurn = false;
+  private newWorkTurnCounter = 0;
   private lastSiteProbe: { state: 'UNKNOWN' | 'HEALTHY' | 'DEGRADED' | 'PAUSED'; checkedAt: string; latencyMs: number | null } = {
     state: 'UNKNOWN', checkedAt: new Date(0).toISOString(), latencyMs: null,
   };
@@ -3167,15 +3168,17 @@ export class ImporterLiteRuntime {
     }
     try {
       const workerId = `${this.runtimeInstanceId}:new-work-catalog`;
-      if (pressured) {
-        this.lastNewWorkPressureTurnAt = Date.now();
-        const preferDiscovery = this.pressureDiscoveryTurn;
-        this.pressureDiscoveryTurn = !this.pressureDiscoveryTurn;
-        if (preferDiscovery) {
+      const discoveryFirstTurn = (this.newWorkTurnCounter = ((this.newWorkTurnCounter || 0) + 1)) % 2 === 0;
+      if (pressured || discoveryFirstTurn) {
+        if (pressured) this.lastNewWorkPressureTurnAt = Date.now();
+        const tryDiscoveryFirst = pressured ? (this.pressureDiscoveryTurn = !this.pressureDiscoveryTurn) : true;
+        if (tryDiscoveryFirst && typeof (this.queue as any).claimDueDiscovery === 'function') {
           this.lastNewWorkDiscoveryAt = Date.now();
           const discovery = await this.queue.claimDueDiscovery(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS || CATALOG_TASK_LEASE_SECONDS);
-          if (discovery) await this.discover(discovery, workerId);
-          return;
+          if (discovery) {
+            await this.discover(discovery, workerId);
+            return;
+          }
         }
       }
       const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS);
@@ -4044,59 +4047,61 @@ export class ImporterLiteRuntime {
           });
         };
 
-        // Always probe ALL P1-A pools (focus + unfocused requireP1A, even under hard-cap relaxation)
-        // ahead of any P1-B pool to strictly enforce P1-A > P1-B priority.
-        const orderedP1APools: string[][] = prefCategory === 'ADULT_18'
-          ? [p1AAdultKeys, p1ANormalKeys]
-          : [p1ANormalKeys, p1AAdultKeys];
-        const orderedP1BPools: string[][] = prefCategory === 'ADULT_18'
-          ? [p1BAdultKeys, p1BNormalKeys]
-          : [p1BNormalKeys, p1BAdultKeys];
-
-        for (const keys of orderedP1APools) {
-          task = await claimFocusPool(keys, activeExcluded);
-          if (task) break;
-        }
-        // Bounded unfocused P1-A fallback BEFORE admitting any P1-B work or relaxing soft source caps.
-        if (!task && hasP1APools && effectiveFocusKeys.length > 0) {
-          const prefFocusKeys = prefCategory === 'ADULT_18'
-            ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
-            : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
-          task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-            focusWorkKeys: prefFocusKeys,
+        // Exhaust preferred category P1-A (focus -> unfocused preferred P1-A -> hard-cap relaxed preferred P1-A)
+        // BEFORE spilling into the opposite category's P1-A pool, so saturated focus sources on one category
+        // never starve that category's workers while thousands of runnable works sit outside the focus cohort.
+        const prefP1AFocusKeys = prefCategory === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys;
+        const otherP1AFocusKeys = prefCategory === 'ADULT_18' ? p1ANormalKeys : p1AAdultKeys;
+        const prefAllFocusKeys = prefCategory === 'ADULT_18'
+          ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
+          : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
+        const claimUnfocusedP1A = async (preferredCat: 'NORMAL' | 'ADULT_18', excluded: string[]) => {
+          if (!hasP1APools || effectiveFocusKeys.length === 0) return null;
+          return this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+            focusWorkKeys: preferredCat === prefCategory ? prefAllFocusKeys : effectiveFocusKeys,
             preferFocus: true,
             strictFocus: false,
             requireP1A: true,
-            preferredCategory: prefCategory,
-            excludedSources: activeExcluded,
+            preferredCategory: preferredCat,
+            excludedSources: excluded,
             chaptersOnly: true,
           });
+        };
+
+        task = await claimFocusPool(prefP1AFocusKeys, activeExcluded);
+        if (!task && prefCategory) {
+          task = await claimUnfocusedP1A(prefCategory, activeExcluded);
         }
         if (!task && activeExcluded.length > 0 && typeof (this.executor as any).getHardSaturatedSources === 'function') {
           const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
           if (hardExcluded.length < activeExcluded.length) {
             activeExcluded = hardExcluded;
-            for (const keys of orderedP1APools) {
-              task = await claimFocusPool(keys, activeExcluded);
-              if (task) break;
+            task = await claimFocusPool(prefP1AFocusKeys, activeExcluded);
+            if (!task && prefCategory) {
+              task = await claimUnfocusedP1A(prefCategory, activeExcluded);
             }
-            if (!task && hasP1APools && effectiveFocusKeys.length > 0) {
-              const prefFocusKeys = prefCategory === 'ADULT_18'
-                ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
-                : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
-              task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-                focusWorkKeys: prefFocusKeys,
-                preferFocus: true,
-                strictFocus: false,
-                requireP1A: true,
-                preferredCategory: prefCategory,
-                excludedSources: activeExcluded,
-                chaptersOnly: true,
-              });
+          }
+        }
+        if (!task) {
+          task = await claimFocusPool(otherP1AFocusKeys, activeExcluded);
+        }
+        if (!task) {
+          task = await claimUnfocusedP1A(prefCategory || 'NORMAL', activeExcluded);
+        }
+        if (!task && excludedSources.length > 0 && activeExcluded.length === excludedSources.length && typeof (this.executor as any).getHardSaturatedSources === 'function') {
+          const hardExcluded = (this.executor as any).getHardSaturatedSources(liveCounts) as string[];
+          if (hardExcluded.length < activeExcluded.length) {
+            activeExcluded = hardExcluded;
+            task = await claimFocusPool(otherP1AFocusKeys, activeExcluded);
+            if (!task) {
+              task = await claimUnfocusedP1A(prefCategory || 'NORMAL', activeExcluded);
             }
           }
         }
         // Only admit P1-B works when no runnable P1-A work could be claimed.
+        const orderedP1BPools: string[][] = prefCategory === 'ADULT_18'
+          ? [p1BAdultKeys, p1BNormalKeys]
+          : [p1BNormalKeys, p1BAdultKeys];
         if (!task) {
           for (const keys of orderedP1BPools) {
             task = await claimFocusPool(keys, activeExcluded);
@@ -4104,11 +4109,8 @@ export class ImporterLiteRuntime {
           }
         }
         if (!task && !hasP1APools && effectiveFocusKeys.length > 0) {
-          const prefFocusKeys = prefCategory === 'ADULT_18'
-            ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
-            : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
           task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
-            focusWorkKeys: prefFocusKeys,
+            focusWorkKeys: prefAllFocusKeys,
             preferFocus: true,
             strictFocus: false,
             requireP1A: false,
