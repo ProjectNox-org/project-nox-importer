@@ -4112,10 +4112,11 @@ export class ImporterLiteRuntime {
         ): Promise<LiteTask | null> => {
           const baseExcl = useHardExcluded ? hardExcludedForMemo : excludedSources;
           const a1mNow = balancer.countInWindow('ADULT_18', 60_000);
+          const a5mRate = balancer.ratePerMin('ADULT_18', 300_000);
           const n1mNow = balancer.countInWindow('NORMAL', 60_000);
           const reserveAdultMixed =
             cat === 'NORMAL'
-            && a1mNow < 15
+            && (a1mNow < 15 || a5mRate < 12)
             && (n1mNow >= 8 || a1mNow < n1mNow)
             && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
           const excl = reserveAdultMixed
