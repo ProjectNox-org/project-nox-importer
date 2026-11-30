@@ -6,7 +6,7 @@ export class HipertoonAdapter extends HiperAdapter {
             name: 'Hipertoon',
             baseUrl: 'https://hipertoon.com',
             mangaPath: 'manga',
-            rateLimitRps: 1.1,
+            rateLimitRps: 0.7,
             maxRating: 'pornographic',
         }, rateLimiter, transport);
     }

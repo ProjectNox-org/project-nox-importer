@@ -128,13 +128,13 @@ export class ImperioDaBritanniaAdapter {
             return this.tokenRefreshInFlight;
         this.tokenRefreshInFlight = (async () => {
             try {
-                const page = await this.transport(BASE_URL, { signal: AbortSignal.timeout(6_000) });
+                const page = await this.transport(BASE_URL, { signal: AbortSignal.timeout(10_000) });
                 const html = await page.text();
                 const envPath = html.match(/<link[^>]+href=["']([^"']*env[^"']*)/i)?.[1];
                 if (!envPath)
                     return this.apiToken;
                 const envUrl = new URL(envPath, BASE_URL).href;
-                const asset = await this.transport(envUrl, { signal: AbortSignal.timeout(6_000) });
+                const asset = await this.transport(envUrl, { signal: AbortSignal.timeout(10_000) });
                 const text = await asset.text();
                 const token = text.split('apiToken:')[1]?.split(String.fromCharCode(96))[0]
                     ?.replace(/^[^A-Za-z0-9_-]+/, '').trim();
