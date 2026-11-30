@@ -4114,7 +4114,7 @@ export class ImporterLiteRuntime {
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
           const memo = memoMap.get(memoKey);
           const nowMs = Date.now();
-          const memoTtlMs = requireP1A ? 5_000 : 2_500;
+          const memoTtlMs = requireP1A ? 1_000 : 500;
           if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
             return null;
           }
