@@ -687,5 +687,45 @@ describe('Segment 01/24 Remediation Regressions', () => {
     expect(satExec.getHardSaturatedSources()).toContain('mundohentai');
     (satExec as any).sourceSlots.set('mangaflix', { active: 2, queued: 10, setCapacity: vi.fn() });
     expect(satExec.getHardSaturatedSources()).toContain('mangaflix');
+
+    // Verify LiteRepository.claim() reuses cached p1FocusMeta.source without issuing an extra DB hint query
+    const hintlessDb = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes('importer_lite_claim_task_focused')) {
+          return {
+            rows: [
+              {
+                id: '33333333-3333-4333-8333-333333333333',
+                task_type: 'IMPORT_CHAPTER',
+                work_key: 'work:44444444-4444-4444-8444-444444444444',
+                work_id: '44444444-4444-4444-8444-444444444444',
+                chapter_key: 'pt-br|default|chapter|11|-',
+                priority: 2,
+                state: 'RUNNING',
+                payload: { source: null },
+                checkpoint: {},
+                attempts: 0,
+                max_attempts: 5,
+                next_run_at: new Date().toISOString(),
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+    } as unknown as Pool;
+    const fastRepo = new LiteRepository(hintlessDb, hintlessDb);
+    (fastRepo as any).p1FocusMeta.set('work:44444444-4444-4444-8444-444444444444', {
+      workKey: 'work:44444444-4444-4444-8444-444444444444',
+      workId: '44444444-4444-4444-8444-444444444444',
+      source: 'hipercool',
+      remainingChapters: 12,
+      enteredAt: Date.now(),
+    });
+    const fastTask = await fastRepo.claim('worker-fast', 120, { preferredCategory: 'ADULT_18', preferFocus: true });
+    expect(fastTask?.checkpoint?.selectedSource).toBe('hipercool');
+    expect((hintlessDb.query as any)).toHaveBeenCalledTimes(1);
   });
 });
