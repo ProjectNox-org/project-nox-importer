@@ -2209,7 +2209,8 @@ export class LiteRepository {
           )
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
-          (COALESCE(sh.consecutive_failures, 0) >= 3) AS is_degraded
+          (COALESCE(sh.health, 'HEALTHY') IN ('DEGRADED', 'RATE_LIMITED')
+           OR COALESCE(sh.consecutive_failures, 0) >= 2) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
         WHERE src.enabled = true
@@ -2219,7 +2220,11 @@ export class LiteRepository {
           AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
           AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
       ), runnable_source_arr AS MATERIALIZED (
-        SELECT COALESCE(array_agg(source), '{}'::text[]) AS arr FROM runnable_diverse_sources
+        SELECT COALESCE(
+          array_agg(source) FILTER (WHERE NOT is_degraded),
+          array_agg(source),
+          '{}'::text[]
+        ) AS arr FROM runnable_diverse_sources
       ), adult_tag_ids AS MATERIALIZED (
         SELECT tg.id
         FROM tags tg
@@ -2383,7 +2388,8 @@ export class LiteRepository {
             AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
           ) AS is_runnable,
-          (COALESCE(sh.consecutive_failures, 0) >= 3) AS is_degraded
+          (COALESCE(sh.health, 'HEALTHY') IN ('DEGRADED', 'RATE_LIMITED')
+           OR COALESCE(sh.consecutive_failures, 0) >= 2) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
       ), work_stats AS MATERIALIZED (
@@ -2892,6 +2898,12 @@ export class LiteRepository {
             if (hasAnyP1ALeft && chosen.tier !== 'P1_A' && !catNeedsFill) continue;
             const isSlow = isSlowCandidate(chosen);
             const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
+            const hasHealthyInCategory = remainingCandidates.some(
+              (c) => !selectedSet.has(c.workKey) && c.category === chosen.category && !c.isDegraded,
+            );
+            if (chosen.isDegraded && (hasHealthyInCategory || (!isEmergencyPass && chosenSourceCount >= 1))) {
+              continue;
+            }
             if (isSlow && (hasAnyNonSlowLeft(chosen.category) || (!isEmergencyPass && chosenSourceCount >= Math.max(2, maxSlowPerSource)) || (!catNeedsFill && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
               continue;
             }
