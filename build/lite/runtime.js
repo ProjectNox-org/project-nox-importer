@@ -3999,8 +3999,13 @@ export class ImporterLiteRuntime {
                     return null;
                 };
                 // Keep P1-A strictly ahead of P1-B within each category, and exhaust fair-unsaturated sources across
-                // preferred/opposite categories before relaxing to hardExcluded caps (preventing claim->yield thrashing).
+                // preferred/opposite categories before relaxing to hardExcluded caps. When preferredCat is <12/min
+                // in the last 60s, relax fairMaxChapters->maxChapters for P1-A before spilling workers to otherCat.
+                const prefUrgentLag = balancer.countInWindow(preferredCat, 60_000) < 12;
                 task = await tryClaimCategoryTier(preferredCat, true, false);
+                if (!task && prefUrgentLag && hardExcludedForMemo.length < excludedSources.length) {
+                    task = await tryClaimCategoryTier(preferredCat, true, true);
+                }
                 if (!task)
                     task = await tryClaimCategoryTier(preferredCat, false, false);
                 if (!task)
@@ -4008,7 +4013,9 @@ export class ImporterLiteRuntime {
                 if (!task)
                     task = await tryClaimCategoryTier(otherCat, false, false);
                 if (!task && hardExcludedForMemo.length < excludedSources.length) {
-                    task = await tryClaimCategoryTier(preferredCat, true, true);
+                    if (!prefUrgentLag) {
+                        task = await tryClaimCategoryTier(preferredCat, true, true);
+                    }
                     if (!task)
                         task = await tryClaimCategoryTier(preferredCat, false, true);
                     if (!task)
