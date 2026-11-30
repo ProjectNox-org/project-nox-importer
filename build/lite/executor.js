@@ -1295,6 +1295,20 @@ export class LiteExecutor {
         const pinnedSource = typeof task.checkpoint.selectedSource === 'string' ? task.checkpoint.selectedSource : null;
         let effectiveHasPersistedUpload = hasPersistedUpload;
         let routes = selection.routes;
+        if (!effectiveHasPersistedUpload && routes.length > 1) {
+            const hardSaturated = new Set(this.getHardSaturatedSources());
+            const hasImmediateCapacity = (src) => {
+                if (hardSaturated.has(src))
+                    return false;
+                const slot = this.sourceSlots.get(src);
+                const cap = this.sourceCapacity(src);
+                return (slot ? slot.active + slot.queued : 0) < cap;
+            };
+            const unsaturated = routes.filter((r) => hasImmediateCapacity(r.source));
+            if (unsaturated.length > 0 && unsaturated.length < routes.length) {
+                routes = [...unsaturated, ...routes.filter((r) => !hasImmediateCapacity(r.source))];
+            }
+        }
         if (effectiveHasPersistedUpload && pinnedSource) {
             const pinnedRoutes = selection.routes.filter((route) => route.source === pinnedSource);
             const alternativeRoutes = selection.routes.filter((route) => route.source !== pinnedSource);

@@ -134,6 +134,7 @@ export declare class ImporterLiteRuntime {
     private siteRecoveryProbeScheduled;
     private idleClaimUntil;
     private lastClaimFilteredByExclusions;
+    private emptyTierClaimMemo?;
     private idleMonitorUntil;
     private fairDemandImportPriority;
     private sourceFairnessRefresh;
