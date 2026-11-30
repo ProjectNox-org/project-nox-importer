@@ -2239,7 +2239,7 @@ export class LiteRepository {
           )
           AND NOT ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 12
+        LIMIT 36
       ), candidate_normal_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2309,7 +2309,7 @@ export class LiteRepository {
           )
           AND ${adultWorkSqlPred}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 12
+        LIMIT 36
       ), candidate_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,

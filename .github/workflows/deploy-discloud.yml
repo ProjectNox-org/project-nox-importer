@@ -121,7 +121,8 @@ jobs:
             "MEMORY_COVER_VISION_MAX_RSS_MIB=${{ vars.V3_MEMORY_COVER_VISION_MAX_RSS_MIB || '' }}" \
             "MEMORY_PAGE_BYTE_BUDGET_MIB=${{ vars.V3_MEMORY_PAGE_BYTE_BUDGET_MIB || '' }}" \
             "MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB=${{ vars.V3_MEMORY_REDUCED_PAGE_BYTE_BUDGET_MIB || '' }}" \
-            "MEDIOCRE_PREFERRED=${{ vars.V3_MEDIOCRE_PREFERRED || '' }}"; do
+            "MEDIOCRE_PREFERRED=${{ vars.V3_MEDIOCRE_PREFERRED || '' }}" \
+            "V3_P2_PACED_SLOT_INTERVAL_MS=${{ vars.V3_P2_PACED_SLOT_INTERVAL_MS || '' }}"; do
             val="${pair#*=}"
             if [ -n "$val" ]; then
               printf '%s\n' "$pair" >> .env.pg18.override

@@ -3104,7 +3104,7 @@ export class ImporterLiteRuntime {
       const parsed = Number(raw);
       return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
     }
-    return process.env.NODE_ENV === 'test' ? 0 : 900_000;
+    return process.env.NODE_ENV === 'test' ? 0 : 120_000;
   }
 
   private async runNewWorkCatalog(): Promise<void> {
