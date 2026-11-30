@@ -252,10 +252,10 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   // New PT-BR sources (discovery batch 2026-11-29)
   animy: { maxChapters: 4, maxPagesPerChapter: 8 },
   neotoons: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },
-  hipertoon: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },
-  egotoons: { maxChapters: 4, maxPagesPerChapter: 8 },
+  hipertoon: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 4 },
+  egotoons: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 4 },
   zinnes: { maxChapters: 3, maxPagesPerChapter: 6 },
-  cerisescans: { maxChapters: 4, maxPagesPerChapter: 8 },
+  cerisescans: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 4 },
   dropescan: { maxChapters: 2, maxPagesPerChapter: 4 },
   toonbr: { maxChapters: 3, maxPagesPerChapter: 6 },
   sukimangas: { maxChapters: 4, maxPagesPerChapter: 8 },
@@ -268,9 +268,9 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   traducoesdolipe: { maxChapters: 3, maxPagesPerChapter: 6 },
   quadrinhosdesexo: { maxChapters: 3, maxPagesPerChapter: 6 },
   lapkzone: { maxChapters: 3, maxPagesPerChapter: 6 },
-  hentaidatia: { maxChapters: 3, maxPagesPerChapter: 6 },
-  hqdesexo: { maxChapters: 3, maxPagesPerChapter: 6 },
-  horahentai: { maxChapters: 3, maxPagesPerChapter: 6 },
+  hentaidatia: { maxChapters: 2, maxPagesPerChapter: 4 },
+  hqdesexo: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 4 },
+  horahentai: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 4 },
 };
 
 export const DEFAULT_SOURCE_LIMIT: SourceConcurrencyConfig = {

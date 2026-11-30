@@ -1943,6 +1943,16 @@ export class LiteRepository {
         const currentFocusKeys = [...new Set([...dbPinnedWorkKeys, ...(this.p1FocusWorkKeys || [])])];
         const adultTagSqlPred = buildAdultTagPredicateSql('tg');
         const adultWorkSqlPred = buildWorkIsAdultWithTagSetSql('cw', 'atw');
+        const buildRunnableTaskFilterSql = (workKeyExpr, sourceFilterSql) => `
+      EXISTS (
+        SELECT 1 FROM importer_lite_tasks rt
+        JOIN importer_lite_chapter_sources rcs
+          ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
+         AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+        WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
+          AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+          AND ${sourceFilterSql}
+      )`;
         const candidatesRes = await metaDb.query(`
       WITH current_focus_works AS (
         SELECT rw.work_key,
@@ -1959,154 +1969,6 @@ export class LiteRepository {
             WHERE lc.work_id = NULLIF(substring(rw.work_key from 6), '')::uuid
               AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
-      ), adult_tag_ids AS MATERIALIZED (
-        SELECT tg.id
-        FROM tags tg
-        WHERE ${adultTagSqlPred}
-      ), adult_tagged_works AS MATERIALIZED (
-        SELECT DISTINCT wt.work_id
-        FROM work_tags wt
-        WHERE wt.tag_id IN (SELECT id FROM adult_tag_ids)
-      ), candidate_normal_works AS (
-        SELECT rw.work_key,
-               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
-               rw.next_run_at,
-               rw.last_claimed_at
-        FROM importer_lite_ready_works rw
-        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
-        WHERE rw.priority = 2
-          AND rw.operation_rank <= 1
-          AND rw.work_key LIKE 'work:%'
-          AND rw.next_run_at <= $1::timestamptz
-          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
-          AND NOT EXISTS (
-            SELECT 1 FROM importer_work_lifecycle lc
-            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
-          )
-          AND EXISTS (
-            SELECT 1 FROM importer_lite_tasks rt
-            JOIN importer_lite_chapter_sources rcs
-              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
-             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            JOIN importer_sources rsrc ON rsrc.id = rcs.source
-            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
-            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
-              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
-              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
-              AND ${sourceExecutionEligibilitySql('rsrc')}
-              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
-          )
-          AND NOT ${adultWorkSqlPred}
-        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 36
-      ), candidate_normal_empty_works AS (
-        SELECT rw.work_key,
-               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
-               rw.next_run_at,
-               rw.last_claimed_at
-        FROM importer_lite_ready_works rw
-        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
-        WHERE rw.priority = 2
-          AND rw.operation_rank <= 1
-          AND rw.work_key LIKE 'work:%'
-          AND rw.next_run_at <= $1::timestamptz
-          AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
-          AND NOT EXISTS (
-            SELECT 1 FROM importer_work_lifecycle lc
-            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
-          )
-          AND EXISTS (
-            SELECT 1 FROM importer_lite_tasks rt
-            JOIN importer_lite_chapter_sources rcs
-              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
-             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            JOIN importer_sources rsrc ON rsrc.id = rcs.source
-            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
-            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
-              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
-              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
-              AND ${sourceExecutionEligibilitySql('rsrc')}
-              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
-          )
-          AND NOT ${adultWorkSqlPred}
-        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 16
-      ), candidate_adult_works AS (
-        SELECT rw.work_key,
-               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
-               rw.next_run_at,
-               rw.last_claimed_at
-        FROM importer_lite_ready_works rw
-        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
-        WHERE rw.priority = 2
-          AND rw.operation_rank <= 1
-          AND rw.work_key LIKE 'work:%'
-          AND rw.next_run_at <= $1::timestamptz
-          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
-          AND NOT EXISTS (
-            SELECT 1 FROM importer_work_lifecycle lc
-            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
-          )
-          AND EXISTS (
-            SELECT 1 FROM importer_lite_tasks rt
-            JOIN importer_lite_chapter_sources rcs
-              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
-             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            JOIN importer_sources rsrc ON rsrc.id = rcs.source
-            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
-            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
-              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
-              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
-              AND ${sourceExecutionEligibilitySql('rsrc')}
-              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
-          )
-          AND ${adultWorkSqlPred}
-        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 36
-      ), candidate_adult_empty_works AS (
-        SELECT rw.work_key,
-               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
-               rw.next_run_at,
-               rw.last_claimed_at
-        FROM importer_lite_ready_works rw
-        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
-        WHERE rw.priority = 2
-          AND rw.operation_rank <= 1
-          AND rw.work_key LIKE 'work:%'
-          AND rw.next_run_at <= $1::timestamptz
-          AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
-          AND NOT EXISTS (
-            SELECT 1 FROM importer_work_lifecycle lc
-            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
-          )
-          AND EXISTS (
-            SELECT 1 FROM importer_lite_tasks rt
-            JOIN importer_lite_chapter_sources rcs
-              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
-             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            JOIN importer_sources rsrc ON rsrc.id = rcs.source
-            LEFT JOIN importer_lite_source_health rsh ON rsh.source = rcs.source
-            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
-              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-              AND rsrc.enabled = true AND COALESCE(rsrc.status, 'ACTIVE') <> 'DISABLED'
-              AND COALESCE(rsrc.chapter_ingestion_enabled, true) = true
-              AND ${sourceExecutionEligibilitySql('rsrc')}
-              AND COALESCE(rsh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-              AND (rsh.cooldown_until IS NULL OR rsh.cooldown_until <= now())
-          )
-          AND ${adultWorkSqlPred}
-        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 8
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
           (COALESCE(sh.consecutive_failures, 0) >= 3) AS is_degraded
@@ -2118,12 +1980,127 @@ export class LiteRepository {
           AND ${sourceExecutionEligibilitySql('src')}
           AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
           AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
-      ), ranked_source_diverse AS (
+      ), runnable_source_arr AS MATERIALIZED (
+        SELECT COALESCE(array_agg(source), '{}'::text[]) AS arr FROM runnable_diverse_sources
+      ), adult_tag_ids AS MATERIALIZED (
+        SELECT tg.id
+        FROM tags tg
+        WHERE ${adultTagSqlPred}
+      ), adult_tagged_works AS MATERIALIZED (
+        SELECT DISTINCT wt.work_id
+        FROM work_tags wt
+        WHERE wt.tag_id IN (SELECT id FROM adult_tag_ids)
+      ), raw_normal_works AS (
+        SELECT rw.work_key,
+               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
+               rw.next_run_at,
+               rw.last_claimed_at
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
+          AND NOT ${adultWorkSqlPred}
+        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        LIMIT 144
+      ), candidate_normal_works AS (
+        SELECT rnw.work_key, rnw.work_id, rnw.next_run_at, rnw.last_claimed_at
+        FROM raw_normal_works rnw
+        CROSS JOIN runnable_source_arr rsa
+        WHERE ${buildRunnableTaskFilterSql('rnw.work_key', 'rcs.source = ANY(rsa.arr)')}
+        LIMIT 36
+      ), raw_normal_empty_works AS (
+        SELECT rw.work_key,
+               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
+               rw.next_run_at,
+               rw.last_claimed_at
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
+          AND NOT ${adultWorkSqlPred}
+        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        LIMIT 48
+      ), candidate_normal_empty_works AS (
+        SELECT rnew.work_key, rnew.work_id, rnew.next_run_at, rnew.last_claimed_at
+        FROM raw_normal_empty_works rnew
+        CROSS JOIN runnable_source_arr rsa
+        WHERE ${buildRunnableTaskFilterSql('rnew.work_key', 'rcs.source = ANY(rsa.arr)')}
+        LIMIT 16
+      ), raw_adult_works AS (
+        SELECT rw.work_key,
+               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
+               rw.next_run_at,
+               rw.last_claimed_at
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
+          AND ${adultWorkSqlPred}
+        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        LIMIT 144
+      ), candidate_adult_works AS (
+        SELECT raw.work_key, raw.work_id, raw.next_run_at, raw.last_claimed_at
+        FROM raw_adult_works raw
+        CROSS JOIN runnable_source_arr rsa
+        WHERE ${buildRunnableTaskFilterSql('raw.work_key', 'rcs.source = ANY(rsa.arr)')}
+        LIMIT 36
+      ), raw_adult_empty_works AS (
+        SELECT rw.work_key,
+               NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
+               rw.next_run_at,
+               rw.last_claimed_at
+        FROM importer_lite_ready_works rw
+        JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
+        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
+        WHERE rw.priority = 2
+          AND rw.operation_rank <= 1
+          AND rw.work_key LIKE 'work:%'
+          AND rw.next_run_at <= $1::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM chapters pub_c WHERE pub_c.work_id = cw.id AND pub_c.published_at IS NOT NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_work_lifecycle lc
+            WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
+          )
+          AND ${adultWorkSqlPred}
+        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        LIMIT 32
+      ), candidate_adult_empty_works AS (
+        SELECT raew.work_key, raew.work_id, raew.next_run_at, raew.last_claimed_at
+        FROM raw_adult_empty_works raew
+        CROSS JOIN runnable_source_arr rsa
+        WHERE ${buildRunnableTaskFilterSql('raew.work_key', 'rcs.source = ANY(rsa.arr)')}
+        LIMIT 8
+      ), pre_ranked_source_diverse AS (
         SELECT
           rw.work_key,
           cw.id AS work_id,
           rw.next_run_at,
           rw.last_claimed_at,
+          iwm.source,
           row_number() OVER (
             PARTITION BY iwm.source, ${adultWorkSqlPred}
             ORDER BY rds.is_degraded ASC, rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
@@ -2142,19 +2119,11 @@ export class LiteRepository {
             SELECT 1 FROM importer_work_lifecycle lc
             WHERE lc.work_id = cw.id AND (lc.p1_completed = true OR lc.p1_blocked = true)
           )
-          AND EXISTS (
-            SELECT 1 FROM importer_lite_tasks rt
-            JOIN importer_lite_chapter_sources rcs
-              ON rcs.work_id = rt.work_id AND rcs.canonical_chapter_key = rt.chapter_key
-             AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            WHERE rt.work_key = rw.work_key AND rt.state = 'READY' AND rt.priority = 2
-              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-              AND rcs.source = iwm.source
-          )
       ), candidate_source_diverse_works AS (
-        SELECT rsd.work_key, rsd.work_id, rsd.next_run_at, rsd.last_claimed_at
-        FROM ranked_source_diverse rsd
-        WHERE rsd.rn <= 2
+        SELECT pr.work_key, pr.work_id, pr.next_run_at, pr.last_claimed_at
+        FROM pre_ranked_source_diverse pr
+        WHERE pr.rn <= 4
+          AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
         UNION
@@ -4035,15 +4004,27 @@ export class LiteRepository {
      * ready-work projections.
      */
     async staggerReadyDiscoveries(spacingMs, limit = 64) {
-        const candidates = await this.db.query(`SELECT id FROM importer_lite_tasks
-       WHERE task_type='DISCOVER' AND state='READY' AND next_run_at<=now()
-       ORDER BY created_at,id LIMIT $1`, [Math.max(1, Math.min(limit, 256))]);
+        const candidates = await this.db.query(`SELECT t.id,
+              (t.work_key LIKE 'source:%' AND NOT EXISTS (
+                SELECT 1 FROM importer_work_mappings wm WHERE lower(wm.source) = substring(t.work_key from 8)
+              )) AS unseeded
+       FROM importer_lite_tasks t
+       WHERE t.task_type='DISCOVER' AND t.state='READY' AND t.next_run_at<=now()
+       ORDER BY unseeded DESC, t.created_at, t.id LIMIT $1`, [Math.max(1, Math.min(limit, 256))]);
         if (!candidates.rows.length)
             return 0;
         const base = Date.now();
         const step = Math.max(1_000, spacingMs);
         const ids = candidates.rows.map((row) => row.id);
-        const runAts = candidates.rows.map((_, index) => new Date(base + index * step));
+        let seededIdx = 0;
+        let unseededIdx = 0;
+        const unseededCount = candidates.rows.filter((r) => Boolean(r.unseeded)).length;
+        const runAts = candidates.rows.map((row) => {
+            if (row.unseeded) {
+                return new Date(base + (unseededIdx++ + 1) * 3_000);
+            }
+            return new Date(base + (unseededCount > 0 ? (unseededCount + 1) * 3_000 : 0) + (seededIdx++) * step);
+        });
         const result = await this.db.query(`UPDATE importer_lite_tasks AS t
        SET next_run_at = v.next_run_at, updated_at = now()
        FROM (SELECT unnest($1::uuid[]) AS id, unnest($2::timestamptz[]) AS next_run_at) AS v

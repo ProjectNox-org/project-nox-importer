@@ -2,7 +2,7 @@ import { HtmlSourceBase } from '../common/html-source-base.js';
 import { decodeHtmlEntities, parseChapterDisplayAndNumber, parseFlexibleDate, slugify, stripHtml, } from '../common/html-utils.js';
 export class HoraHentaiAdapter extends HtmlSourceBase {
     constructor(rateLimiter, transport) {
-        super({ id: 'horahentai', name: 'Hora Hentai', baseUrl: 'https://horahentai.com', rateLimitRps: 2.0 }, rateLimiter, transport);
+        super({ id: 'horahentai', name: 'Hora Hentai', baseUrl: 'https://horahentai.com', rateLimitRps: 3.0 }, rateLimiter, transport);
     }
     get probeUrl() {
         return `${this.baseUrl}/`;

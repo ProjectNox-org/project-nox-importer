@@ -1,4 +1,4 @@
-import { HtmlSourceBase } from '../common/html-source-base.js';
+import { HtmlSourceBase, curlAwareFetch } from '../common/html-source-base.js';
 import { decodeHtmlEntities, extractLargestSrcsetUrl, parseFlexibleDate, slugify, stripHtml, } from '../common/html-utils.js';
 const SIZE_SUFFIX_RE = /-\d+x\d+(?=\.\w+$)/;
 export class HentaiDaTiaAdapter extends HtmlSourceBase {
@@ -9,7 +9,13 @@ export class HentaiDaTiaAdapter extends HtmlSourceBase {
         return `${this.baseUrl}/`;
     }
     get admissionProbe() {
-        return { url: this.probeUrl, headers: this.headers, expectedType: 'html', usableHtmlMarker: /thumb-conteudo/i };
+        return {
+            url: this.probeUrl,
+            headers: this.headers,
+            expectedType: 'html',
+            usableHtmlMarker: /thumb-conteudo/i,
+            request: async () => (await curlAwareFetch(this.probeUrl, { headers: this.headers }, this.transport, 10_000)).response,
+        };
     }
     extractImgUrl(tag) {
         const srcset = tag.match(/\b(?:data-srcset|srcset)=["']([^"']+)["']/i)?.[1];

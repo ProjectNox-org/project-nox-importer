@@ -1,5 +1,5 @@
 import { SourceAdapter, SourceChapterSummary, SourceWorkDetails, SourceWorkSnapshot, SourceWorkSummary } from '../types.js';
-import { HostRateLimiter } from '../../core/rate-limiter.js';
+import { HostRateLimiter, abortableDelay } from '../../core/rate-limiter.js';
 import { normalizeWorkStatus, parseChapterDisplayAndNumber, parseFlexibleDate, slugify, stripHtml } from '../common/html-utils.js';
 
 const DEFAULT_UA =
@@ -16,7 +16,7 @@ export class EgoToonsAdapter implements SourceAdapter {
     private readonly transport: typeof fetch = fetch,
   ) {
     this.rateLimiter.setHostRate('egotoons.com', 2.0, 4, 4);
-    this.rateLimiter.setHostRate('api.egotoons.com', 3.0, 6, 6);
+    this.rateLimiter.setHostRate('api.egotoons.com', 1.8, 3, 3);
   }
 
   get probeUrl(): string {
@@ -32,17 +32,27 @@ export class EgoToonsAdapter implements SourceAdapter {
       'User-Agent': DEFAULT_UA,
       Accept: 'application/json, text/plain, */*',
       'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+      Origin: this.baseUrl,
       Referer: referer,
     };
   }
 
   private async getJson<T = any>(url: string, referer?: string): Promise<T> {
     const host = new URL(url).host;
-    await this.rateLimiter.acquire(host);
-    const res = await this.transport(url, { headers: this.headers(referer), signal: AbortSignal.timeout(15_000) });
-    if (!res.ok) throw new Error(`EgoToons HTTP ${res.status} from ${url}`);
-    this.rateLimiter.recordSuccess(host);
-    return (await res.json()) as T;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await this.rateLimiter.acquire(host);
+      const res = await this.transport(url, { headers: this.headers(referer), signal: AbortSignal.timeout(15_000) });
+      if (res.status === 429 && attempt === 1) {
+        this.rateLimiter.handle429(host, res.headers.get('Retry-After'), attempt);
+        try { await res.body?.cancel(); } catch {}
+        await abortableDelay(900);
+        continue;
+      }
+      if (!res.ok) throw new Error(`EgoToons HTTP ${res.status} from ${url}`);
+      this.rateLimiter.recordSuccess(host);
+      return (await res.json()) as T;
+    }
+    throw new Error(`EgoToons failed from ${url}`);
   }
 
   private resolveUrl(pathOrUrl: string | null | undefined, base = this.baseUrl): string | null {
@@ -180,6 +190,14 @@ export class EgoToonsAdapter implements SourceAdapter {
   }
 
   getImageHeaders(): Record<string, string> {
-    return { Referer: `${this.baseUrl}/`, 'User-Agent': DEFAULT_UA, Accept: 'image/avif,image/webp,image/*,*/*;q=0.8' };
+    return {
+      Origin: this.baseUrl,
+      Referer: `${this.baseUrl}/`,
+      'User-Agent': DEFAULT_UA,
+      Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+      'Sec-Fetch-Site': 'same-site',
+      'Sec-Fetch-Mode': 'no-cors',
+      'Sec-Fetch-Dest': 'image',
+    };
   }
 }

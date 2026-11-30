@@ -1,6 +1,7 @@
 import { SourceAdapter, SourceChapterSummary, SourceWorkDetails, SourceWorkSnapshot, SourceWorkSummary } from '../types.js';
 import { HostRateLimiter } from '../../core/rate-limiter.js';
 import { normalizeWorkStatus, parseChapterDisplayAndNumber, parseFlexibleDate, slugify } from '../common/html-utils.js';
+import { fetchWithCurlFallback, curlAwareFetch } from '../common/html-source-base.js';
 import { canonicalChapterKey, chapterKind } from '../../lite/chapter-identity.js';
 
 const DEFAULT_UA =
@@ -27,7 +28,12 @@ export class DropeScanAdapter implements SourceAdapter {
   }
 
   get admissionProbe(): NonNullable<SourceAdapter['admissionProbe']> {
-    return { url: this.probeUrl, headers: this.headers(), expectedType: 'json' };
+    return {
+      url: this.probeUrl,
+      headers: this.headers(),
+      expectedType: 'json',
+      request: async () => (await curlAwareFetch(this.probeUrl, { headers: this.headers() }, this.transport, 10_000)).response,
+    };
   }
 
   private headers(): Record<string, string> {
@@ -43,10 +49,10 @@ export class DropeScanAdapter implements SourceAdapter {
   private async getJson<T = any>(url: string): Promise<T> {
     const host = new URL(url).host;
     await this.rateLimiter.acquire(host);
-    const res = await this.transport(url, { headers: this.headers(), signal: AbortSignal.timeout(15_000) });
+    const res = await fetchWithCurlFallback(url, { headers: this.headers() }, this.transport, 15_000);
     if (!res.ok) throw new Error(`DropeScan HTTP ${res.status} from ${url}`);
     this.rateLimiter.recordSuccess(host);
-    return (await res.json()) as T;
+    return JSON.parse(res.body) as T;
   }
 
   private resolveCover(work: any): string | null {
