@@ -671,5 +671,21 @@ describe('Segment 01/24 Remediation Regressions', () => {
       ),
     ).resolves.toBeUndefined();
     expect(recordSourceFailure).not.toHaveBeenCalled();
+
+    // Verify queued waiters on single-lane sources like hentaitokyo / mundohentai count toward saturation
+    const satExec = new LiteExecutor(
+      fakeDb,
+      fakeQueue,
+      fakeRegistry,
+      fakeRateLimiter,
+      'importer',
+      { acquire: async () => () => {} } as any,
+      undefined,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any,
+    );
+    (satExec as any).sourceSlots.set('mundohentai', { active: 1, queued: 0, setCapacity: vi.fn() });
+    expect(satExec.getHardSaturatedSources()).toContain('mundohentai');
+    (satExec as any).sourceSlots.set('mangaflix', { active: 2, queued: 10, setCapacity: vi.fn() });
+    expect(satExec.getHardSaturatedSources()).toContain('mangaflix');
   });
 });
