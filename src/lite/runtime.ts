@@ -3886,6 +3886,9 @@ export class ImporterLiteRuntime {
           }
           if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
             activeCategory = this.getTaskCategoryFast(task);
+            if (!activeCategory && typeof (this.queue as any)?.resolveTaskCategory === 'function') {
+              activeCategory = await (this.queue as any).resolveTaskCategory(task).catch(() => null);
+            }
             if (activeCategory) this.getCategoryBalancer().acquireActive(activeCategory);
             const rawSrc = String(task.payload?.source || task.checkpoint?.selectedSource || '').trim();
             if (rawSrc) {
