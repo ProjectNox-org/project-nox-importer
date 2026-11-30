@@ -2514,6 +2514,7 @@ export class LiteRepository {
         //    strictly preferring P1_A gaps ahead of P1_B empty works and healthy FAST/NORMAL sources.
         const remainingCandidates = [...candidateByKey.values()].filter((c) => !selectedSet.has(c.workKey));
         const isSlowCandidate = (c) => Boolean(isSingleLaneOrSlowSource(c.source) || c.isDegraded);
+        const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
         const maxCohortSourceCeiling = (source) => {
             if (desiredSize >= 20 && source === 'manhastro')
                 return 3;
@@ -2523,10 +2524,11 @@ export class LiteRepository {
                 return Math.max(4, maxPerSource);
             if (source === 'universohentai')
                 return Math.max(2, maxPerSource);
-            return desiredSize;
+            return maxEmergencySourceCeiling;
         };
         const isCohortHealthySelectable = (c) => !selectedSet.has(c.workKey)
             && !c.isDegraded
+            && c.source !== 'unattributed'
             && (sourceCounts.get(c.source) || 0) < maxCohortSourceCeiling(c.source);
         const healthyP1AByCategory = {
             NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
