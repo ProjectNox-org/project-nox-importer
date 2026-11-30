@@ -2820,7 +2820,7 @@ export class LiteRepository {
     const maxCohortSourceCeiling = (source: string): number => {
       if (desiredSize >= 20 && source === 'manhastro') return 3;
       if (desiredSize >= 20 && source === 'mrtenzus') return 1;
-      if (desiredSize >= 20 && (source === 'hentaitokyo' || source === 'nhentaibr')) return 2;
+      if (desiredSize >= 28 && (source === 'hentaitokyo' || source === 'nhentaibr')) return 2;
       if (source === 'mangotoons') return Math.max(4, maxPerSource);
       if (source === 'universohentai') return Math.max(2, maxPerSource);
       return maxEmergencySourceCeiling;
@@ -3051,12 +3051,12 @@ export class LiteRepository {
               || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
               || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
-              || (desiredSize >= 20 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2);
+              || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2);
             if (!isEmergencyPass && isCappedSlowishFocus) return false;
             if (isEmergencyPass && desiredSize >= 20 && (
               (chosen.source === 'manhastro' && chosenSourceCount >= 3)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
-              || ((chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2)
+              || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2)
             )) {
               return false;
             }
