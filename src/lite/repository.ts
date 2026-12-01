@@ -3149,7 +3149,7 @@ export class LiteRepository {
                 && c.category === chosen.category
                 && (!hasSameCatP1ALeft || c.tier === 'P1_A'),
             );
-            if (chosen.isDegraded && (hasHealthyInCategory || (!isEmergencyPass && chosenSourceCount >= 1))) {
+            if (chosen.isDegraded) {
               continue;
             }
             const slowPassCap = !chosen.isDegraded && catNeedsFill && maxSourceCap >= relaxedFallbackCap
@@ -3188,7 +3188,7 @@ export class LiteRepository {
                 if (targetCategory && chosen.category !== targetCategory) continue;
                 if (targetCategory === 'ADULT_18' && (categoryCounts.get('ADULT_18') || 0) >= adultCohortCap) break;
                 const srcCap = chosen.source === 'manhastro'
-                  ? (allowWarmManhastroOverflow ? 6 : 3)
+                  ? (allowWarmManhastroOverflow && chosen.category === 'ADULT_18' ? 6 : 3)
                   : chosen.source === 'mrtenzus'
                     ? 1
                     : lastResortSourceCap;
