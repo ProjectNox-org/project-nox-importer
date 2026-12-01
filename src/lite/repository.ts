@@ -3173,6 +3173,45 @@ export class LiteRepository {
             });
           }
         }
+        // Pass 4f: last-resort deficit fill only when Pass 4e still left empty focus slots (< desiredSize).
+        // Prioritizes ADULT_18 (up to adultCohortCap) using healthy non-degraded candidates (e.g. manhastro/mangaflix)
+        // so workers never sit idle with adultFocusPoolSize=4 while 500+ healthy ADULT_18 works wait in PG18.
+        if (nextFocus.length < desiredSize) {
+          const allowWarmManhastroOverflow = Boolean(sourceTiers && sourceTiers.size > 0);
+          const lastResortSourceCap = Math.max(8, Math.ceil(desiredSize * 0.28));
+          const fillLastResort = (targetCategory: PublicationCategory | null) => {
+            for (const tierPass of ['P1_A', 'P1_B'] as const) {
+              for (const chosen of remainingCandidates) {
+                if (nextFocus.length >= desiredSize) break;
+                if (selectedSet.has(chosen.workKey) || chosen.isDegraded) continue;
+                if (chosen.tier !== tierPass) continue;
+                if (targetCategory && chosen.category !== targetCategory) continue;
+                if (targetCategory === 'ADULT_18' && (categoryCounts.get('ADULT_18') || 0) >= adultCohortCap) break;
+                const srcCap = chosen.source === 'manhastro'
+                  ? (allowWarmManhastroOverflow ? 6 : 3)
+                  : chosen.source === 'mrtenzus'
+                    ? 1
+                    : lastResortSourceCap;
+                if ((sourceCounts.get(chosen.source) || 0) >= srcCap) continue;
+                selectedSet.add(chosen.workKey);
+                recordSelectedTaxonomy(chosen);
+                nextFocus.push({
+                  workKey: chosen.workKey,
+                  workId: chosen.workId,
+                  source: chosen.source,
+                  remainingChapters: chosen.remainingChapters,
+                  enteredAt: now,
+                  kind: chosen.kind,
+                  contentRating: chosen.contentRating,
+                  genres: chosen.genres,
+                  popularityTier: chosen.popularityTier,
+                });
+              }
+            }
+          };
+          fillLastResort('ADULT_18');
+          if (nextFocus.length < desiredSize) fillLastResort(null);
+        }
       }
     }
 
