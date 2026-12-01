@@ -5500,8 +5500,8 @@ export class LiteRepository {
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 500 THEN now() + interval '3600 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 100 THEN now() + interval '1800 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 50 THEN now() + interval '900 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 10 THEN now() + interval '600 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 5 THEN now() + interval '300 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 25 THEN now() + interval '300 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 10 THEN now() + interval '120 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 3 THEN now()+($4 || ' seconds')::interval
             ELSE importer_lite_source_health.cooldown_until
           END,
