@@ -2034,7 +2034,7 @@ export class LiteRepository {
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now())
-           OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 4)) AS is_degraded
+           OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
         WHERE src.enabled = true
@@ -2248,7 +2248,7 @@ export class LiteRepository {
             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
           ) AS is_runnable,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now())
-           OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 4)) AS is_degraded
+           OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
       ), work_stats AS MATERIALIZED (
