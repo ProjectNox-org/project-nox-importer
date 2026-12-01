@@ -3983,8 +3983,8 @@ export class ImporterLiteRuntime {
                     const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
                     const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
                     const reserveAdultMixed = cat === 'NORMAL'
-                        && (a1mNow < 12 || a5mRate < 10.5)
-                        && n1mNow >= 8
+                        && (a1mNow < 13 || a5mRate < 11)
+                        && (n1mNow >= 8 || a1mNow < n1mNow)
                         && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                     const excl = reserveAdultMixed
                         ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
