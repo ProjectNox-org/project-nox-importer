@@ -63,10 +63,10 @@ export const DUPLICATE_CANONICAL_BATCH_REASON = 'ON CONFLICT DO UPDATE command c
 // because the generic retry pass is intentionally small. Keep re-admission
 // bounded per source, work and recovery turn so a large work cannot hide other
 // confirmed chapter gaps or immediately recreate the rate limit.
-const SOURCE_COOLDOWN_RECOVERY_SOURCES_PER_TURN = 8;
-const SOURCE_COOLDOWN_RECOVERY_TASKS_PER_SOURCE = 8;
-const SOURCE_COOLDOWN_RECOVERY_CANDIDATE_WORKS = 64;
-const SOURCE_COOLDOWN_RECOVERY_TASKS_PER_WORK = 2;
+const SOURCE_COOLDOWN_RECOVERY_SOURCES_PER_TURN = 16;
+const SOURCE_COOLDOWN_RECOVERY_TASKS_PER_SOURCE = 24;
+const SOURCE_COOLDOWN_RECOVERY_CANDIDATE_WORKS = 128;
+const SOURCE_COOLDOWN_RECOVERY_TASKS_PER_WORK = 4;
 /** Reuse an abundant executable-P1 reserve measurement for this long. */
 const EXECUTABLE_P1_RESERVE_CACHE_MS = 180_000;
 // Historical refetch owns one P2 seat while the importer is serving chapter
@@ -5952,7 +5952,7 @@ export class LiteRepository {
       });
     }
     if (!(retryAfter > 0)) {
-      const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED)/.test(message)
+      const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED)/.test(message)
         || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter/i.test(message);
       const healthDb = this.sourceMetadataDb || this.db;
       const hRes = await healthDb.query<Row>(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
@@ -6186,7 +6186,7 @@ export class LiteRepository {
              AND NOT (picked.task_type='DISCOVER' OR (picked.task_type='CATALOG' AND (picked.monitoring OR picked.payload ? 'metadataCrossSourceDiscovery')))
              THEN 'MAX_ATTEMPTS_EXHAUSTED' ELSE t.reason END,
            updated_at=now()
-         FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [Math.max(limit, 250)],
+         FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [Math.max(limit, 1000)],
       );
       // Reopen due monitors in bounded sub-second batches so P0 stale backlog drains quickly.
       const dueMonitorLimit = Math.min(Math.max(limit, 64), 64);
@@ -6245,7 +6245,7 @@ export class LiteRepository {
            WHERE task.state='RETRY_WAIT' AND task.monitoring=false AND task.task_type='IMPORT_CHAPTER'
              AND task.reason='SOURCE_RATE_LIMITED' AND task.next_run_at<=now()
            ORDER BY task.next_run_at ASC, task.work_key ASC, task.created_at ASC, task.id ASC
-           LIMIT 512
+           LIMIT 1024
          ), window_routes AS MATERIALIZED (
            SELECT dw.id AS task_id, route.source, route.source_rank,
              (s.enabled=true
