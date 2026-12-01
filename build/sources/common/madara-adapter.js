@@ -430,7 +430,7 @@ export class MadaraAdapter {
             && !/wp-manga-chapter-img/i.test(html);
         if (isProseNovel) {
             this.logger.warn('Skipping novel chapter without comic pages', { sourceChapterId });
-            return [];
+            throw new Error('CHAPTER_CONTENT_INVALID_PLACEHOLDER: prose novel chapter without comic pages');
         }
         // Madara's paged reader renders only its first image in HTML. The complete
         // chapter is a JSON array; sidebar thumbnails must never become chapter pages.
