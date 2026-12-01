@@ -3768,6 +3768,10 @@ export class ImporterLiteRuntime {
                 let activeCategory = null;
                 try {
                     if (!task) {
+                        if (admissionAcquired) {
+                            this.chapterAdmissionGate.release();
+                            admissionAcquired = false;
+                        }
                         if (this.lastClaimFilteredByExclusions) {
                             this.setWorkerLiveness(workerId, 'IDLE');
                             telemetryCollector.setSlotState(slotIndex, 'IDLE');
@@ -3979,8 +3983,8 @@ export class ImporterLiteRuntime {
                     const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
                     const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
                     const reserveAdultMixed = cat === 'NORMAL'
-                        && (a1mNow < 15 || a5mRate < 12)
-                        && !(n1mNow < 5 && a1mNow >= 12)
+                        && (a1mNow < 12 || a5mRate < 10.5)
+                        && n1mNow >= 8
                         && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                     const excl = reserveAdultMixed
                         ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
