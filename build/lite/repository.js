@@ -2064,8 +2064,9 @@ export class LiteRepository {
           AND NOT ${adultWorkSqlPred}
           AND EXISTS (
             SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
-              AND iwm_r.source = ANY((SELECT arr FROM runnable_source_arr))
+              AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 256
@@ -2095,8 +2096,9 @@ export class LiteRepository {
           AND NOT ${adultWorkSqlPred}
           AND EXISTS (
             SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
-              AND iwm_r.source = ANY((SELECT arr FROM runnable_source_arr))
+              AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 96
@@ -2126,8 +2128,9 @@ export class LiteRepository {
           AND ${adultWorkSqlPred}
           AND EXISTS (
             SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
-              AND iwm_r.source = ANY((SELECT arr FROM runnable_source_arr))
+              AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 400
@@ -2157,8 +2160,9 @@ export class LiteRepository {
           AND ${adultWorkSqlPred}
           AND EXISTS (
             SELECT 1 FROM importer_work_mappings iwm_r
+            JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
-              AND iwm_r.source = ANY((SELECT arr FROM runnable_source_arr))
+              AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 160
