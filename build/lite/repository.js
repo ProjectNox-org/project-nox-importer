@@ -5600,14 +5600,14 @@ export class LiteRepository {
              THEN 'LEASE_EXPIRED_MAX_ATTEMPTS' ELSE 'LEASE_EXPIRED' END,
            updated_at=now()
          FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [limit]);
-            const retries = await client.query(`/*+ IndexScan(importer_lite_tasks importer_lite_tasks_generic_retry_due_idx) */ WITH picked AS (
+            const retries = await client.query(`WITH picked AS (
            SELECT id,work_key,attempts,max_attempts,task_type,monitoring,payload FROM importer_lite_tasks
            WHERE state='RETRY_WAIT' AND monitoring=false AND next_run_at<=now()
              -- Explicit provider cooldown work is admitted only by the
              -- per-source pass below. A later 429 may extend health cooldown
              -- after this task received its own retry timestamp.
              AND COALESCE(reason,'')<>'SOURCE_RATE_LIMITED'
-           ORDER BY next_run_at LIMIT $1 FOR UPDATE SKIP LOCKED
+           ORDER BY priority ASC, next_run_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED
          ) UPDATE importer_lite_tasks t SET
            state=CASE WHEN picked.attempts >= picked.max_attempts
              AND NOT (picked.task_type='DISCOVER' OR (picked.task_type='CATALOG' AND (picked.monitoring OR picked.payload ? 'metadataCrossSourceDiscovery')))
@@ -5616,7 +5616,7 @@ export class LiteRepository {
              AND NOT (picked.task_type='DISCOVER' OR (picked.task_type='CATALOG' AND (picked.monitoring OR picked.payload ? 'metadataCrossSourceDiscovery')))
              THEN 'MAX_ATTEMPTS_EXHAUSTED' ELSE t.reason END,
            updated_at=now()
-         FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [limit]);
+         FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [Math.max(limit, 250)]);
             // Reopen due monitors in bounded sub-second batches so P0 stale backlog drains quickly.
             const dueMonitorLimit = Math.min(Math.max(limit, 64), 64);
             const dueMonitors = await client.query(`/*+ IndexScan(t importer_lite_tasks_generic_retry_due_idx) */ WITH blocked_sources AS MATERIALIZED (
