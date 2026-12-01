@@ -2468,7 +2468,7 @@ export class LiteRepository {
       ), candidate_source_diverse_works AS (
         SELECT esd.work_key, esd.work_id, esd.next_run_at, esd.last_claimed_at
         FROM eligible_source_diverse esd
-        WHERE esd.rn2 <= 6
+        WHERE esd.rn2 <= 8
       ), ready_p1_works AS MATERIALIZED (
         SELECT * FROM current_focus_works
         UNION
@@ -5978,7 +5978,7 @@ export class LiteRepository {
         RETURNING cooldown_until`,
       [source, health, message, String(cooldownSeconds), isChapterContentDefect]).catch(() => ({ rows: [] as Row[] }));
       const non429Cooldown = hRes.rows[0]?.cooldown_until;
-      if (!isChapterContentDefect && non429Cooldown && new Date(non429Cooldown).getTime() - Date.now() >= 540_000) {
+      if (!isChapterContentDefect && non429Cooldown && new Date(non429Cooldown).getTime() - Date.now() >= 3_600_000) {
         await this.deferReadyTasksForCoolingSource(source, non429Cooldown, 'SOURCE_DEGRADED_COOLDOWN');
       }
       return;
