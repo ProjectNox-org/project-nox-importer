@@ -2907,11 +2907,12 @@ export class LiteRepository {
                                     continue;
                                 if (targetCategory === 'ADULT_18' && (categoryCounts.get('ADULT_18') || 0) >= adultCohortCap)
                                     break;
+                                const configuredMax = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
                                 const srcCap = chosen.source === 'manhastro'
                                     ? (allowWarmManhastroOverflow && chosen.category === 'ADULT_18' ? 6 : 3)
                                     : chosen.source === 'mrtenzus'
                                         ? 1
-                                        : lastResortSourceCap;
+                                        : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
                                 if ((sourceCounts.get(chosen.source) || 0) >= srcCap)
                                     continue;
                                 selectedSet.add(chosen.workKey);
