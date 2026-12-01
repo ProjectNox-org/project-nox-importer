@@ -2747,12 +2747,10 @@ export class LiteRepository {
     //    within their category cap whenever the opposite category has candidates waiting,
     //    preventing one category (e.g. 10 GENERAL works) from locking the other out at 0/10.
     const rawRetentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
-    const retentionOrder = adultCohortCap >= normalCohortCap
-      ? [
-          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
-          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
-        ]
-      : rawRetentionOrder;
+    const retentionOrder = [
+      ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
+      ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
+    ];
     const adultMixedPrioritySources = new Set(['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans']);
     const retentionSourceSet = new Set(
       retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s): s is string => Boolean(s)),
@@ -2797,7 +2795,6 @@ export class LiteRepository {
       }
       if (
         cand.category === 'NORMAL'
-        && adultCohortCap >= normalCohortCap
         && adultMixedPrioritySources.has(cand.source)
         && prevSrcCount >= 1
         && [...candidateByKey.values()].some(
