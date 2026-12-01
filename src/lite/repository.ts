@@ -3072,8 +3072,11 @@ export class LiteRepository {
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
               || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2);
             if (!isEmergencyPass && isCappedSlowishFocus) return false;
+            const adultDeficitEmergency = isEmergencyPass
+              && chosen.category === 'ADULT_18'
+              && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap;
             if (isEmergencyPass && desiredSize >= 20 && (
-              (chosen.source === 'manhastro' && chosenSourceCount >= 3)
+              (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
               || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2)
             )) {
