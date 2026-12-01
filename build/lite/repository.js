@@ -2033,7 +2033,7 @@ export class LiteRepository {
           )
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
-          ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now())
+          ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
@@ -2042,7 +2042,7 @@ export class LiteRepository {
           AND COALESCE(src.chapter_ingestion_enabled, true) = true
           AND ${sourceExecutionEligibilitySql('src')}
           AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-          AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+          AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now() + interval '30 seconds')
       ), runnable_source_arr AS MATERIALIZED (
         SELECT COALESCE(
           array_agg(source) FILTER (WHERE NOT is_degraded),
@@ -2245,9 +2245,9 @@ export class LiteRepository {
             AND COALESCE(src.chapter_ingestion_enabled, true) = true
             AND ${sourceExecutionEligibilitySql('src')}
             AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-            AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+            AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now() + interval '30 seconds')
           ) AS is_runnable,
-          ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now())
+          ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
