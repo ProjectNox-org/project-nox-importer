@@ -2588,6 +2588,9 @@ export class LiteRepository {
             NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
             ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
         };
+        const hasPickableSameSourceAdult = (source) => adultMixedPrioritySources.has(source)
+            && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
+            && remainingCandidates.some((c) => !selectedSet.has(c.workKey) && !c.isDegraded && c.category === 'ADULT_18' && c.source === source);
         while (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
             const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A' && isCohortHealthySelectable(c));
             const normalDeficit = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
@@ -2622,6 +2625,8 @@ export class LiteRepository {
                         continue;
                 }
                 if (srcCount >= Math.min(maxForSource(cand.source), maxCohortSourceCeiling(cand.source)))
+                    continue;
+                if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(cand.source))
                     continue;
                 const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
                 const srcDiversityBonus = srcCount === 0 ? 25 : srcCount === 1 ? 10 : 0;
@@ -2853,6 +2858,9 @@ export class LiteRepository {
                             ? Math.max(3, maxSlowPerSource + 1)
                             : Math.max(2, maxSlowPerSource);
                         if (isSlow && (hasUnderCappedNonSlowLeft(chosen.category, hasSameCatP1ALeft, maxSourceCap) || (!isEmergencyPass && chosenSourceCount >= slowPassCap) || (!catNeedsFill && oppHasHealthyNow && totalSlowCount >= maxTotalSlowInFocus && nextFocus.length > 0))) {
+                            continue;
+                        }
+                        if (chosen.category === 'NORMAL' && chosenSourceCount >= 1 && hasPickableSameSourceAdult(chosen.source)) {
                             continue;
                         }
                         selectedSet.add(chosen.workKey);
