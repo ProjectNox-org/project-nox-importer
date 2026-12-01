@@ -1842,6 +1842,27 @@ export class LiteExecutor {
                 ? (retryAfter + 2) * 1_000
                 : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts)))),
         });
+        if (permanent && task.workId && /prose novel chapter without comic pages/.test(message) && typeof this.db?.query === 'function') {
+            await this.db.query(`WITH stats AS (
+           SELECT
+             count(*) FILTER (WHERE reason LIKE '%prose novel chapter%') AS novel_cnt,
+             count(*) FILTER (WHERE state = 'DONE') AS done_cnt
+           FROM importer_lite_tasks
+           WHERE work_id = $1::uuid AND task_type = 'IMPORT_CHAPTER'
+         )
+         UPDATE importer_lite_tasks t
+         SET state = 'BLOCKED',
+             reason = 'WORK_PROSE_NOVEL_WITHOUT_COMIC_PAGES',
+             lease_owner = NULL,
+             lease_until = NULL,
+             updated_at = now()
+         FROM stats s
+         WHERE t.work_id = $1::uuid
+           AND t.task_type = 'IMPORT_CHAPTER'
+           AND t.state IN ('READY', 'RETRY_WAIT')
+           AND s.novel_cnt >= 3
+           AND s.done_cnt = 0`, [task.workId]).catch(() => { });
+        }
     }
     async publish(task, workerId) {
         // Normal imports materialize this payload atomically with their durable
