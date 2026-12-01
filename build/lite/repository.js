@@ -2291,7 +2291,8 @@ export class LiteRepository {
               AND bt.priority = 2
               AND bt.monitoring = false
               AND bt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-              AND bt.state IN ('RETRY_WAIT', 'RUNNING', 'BLOCKED')
+              AND bt.state = 'RETRY_WAIT'
+              AND bt.attempts < bt.max_attempts
               AND COALESCE(NULLIF(bt.payload->>'orderKey', ''), bt.chapter_key) < ft.frontier_eff_order_key
           )
       ), pub_stats AS MATERIALIZED (
