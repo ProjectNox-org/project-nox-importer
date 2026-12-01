@@ -2746,7 +2746,14 @@ export class LiteRepository {
     // 1. Strict Slot Stability: retain DB-pinned and in-memory active Focus works FIRST
     //    within their category cap whenever the opposite category has candidates waiting,
     //    preventing one category (e.g. 10 GENERAL works) from locking the other out at 0/10.
-    const retentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
+    const rawRetentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
+    const retentionOrder = adultCohortCap >= normalCohortCap
+      ? [
+          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
+          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
+        ]
+      : rawRetentionOrder;
+    const adultMixedPrioritySources = new Set(['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans']);
     const retentionSourceSet = new Set(
       retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s): s is string => Boolean(s)),
     );
@@ -2785,6 +2792,20 @@ export class LiteRepository {
         continue;
       }
       const prevSrcCount = sourceCounts.get(cand.source) || 0;
+      if (cand.source === 'mrtenzus' && prevSrcCount >= 1) {
+        continue;
+      }
+      if (
+        cand.category === 'NORMAL'
+        && adultCohortCap >= normalCohortCap
+        && adultMixedPrioritySources.has(cand.source)
+        && prevSrcCount >= 1
+        && [...candidateByKey.values()].some(
+          (c) => !selectedSet.has(c.workKey) && c.category === 'ADULT_18' && c.source === cand.source && !c.isDegraded,
+        )
+      ) {
+        continue;
+      }
       const prevIsSlow = isSingleLaneOrSlowSource(cand.source) || cand.isDegraded;
       if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
         continue;
