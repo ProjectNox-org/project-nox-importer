@@ -2237,7 +2237,7 @@ export class LiteRepository {
     const buildRunnableTaskFilterSql = (workKeyExpr: string, sourceFilterSql: string) => `
       EXISTS (
         SELECT 1 FROM (
-          SELECT rt.work_id, rt.chapter_key, COALESCE(NULLIF(rt.payload->>'orderKey', ''), rt.chapter_key) AS eff_order_key
+          SELECT rt.work_id, rt.chapter_key
           FROM importer_lite_tasks rt
           WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
             AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
@@ -2245,24 +2245,16 @@ export class LiteRepository {
           LIMIT 1
         ) ft_chk
         WHERE NOT EXISTS (
-          SELECT 1 FROM importer_lite_tasks bt
-          WHERE bt.work_key = ${workKeyExpr} AND bt.priority = 2 AND bt.monitoring = false
-            AND bt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-            AND bt.state IN ('RETRY_WAIT', 'RUNNING', 'BLOCKED')
-            AND COALESCE(NULLIF(bt.payload->>'orderKey', ''), bt.chapter_key) < ft_chk.eff_order_key
-        ) AND (
-          NOT EXISTS (
-            SELECT 1 FROM importer_lite_chapter_sources rcs_any
-            WHERE rcs_any.work_id = ft_chk.work_id
-              AND rcs_any.canonical_chapter_key = ft_chk.chapter_key
-              AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
-          ) OR EXISTS (
-            SELECT 1 FROM importer_lite_chapter_sources rcs
-            WHERE rcs.work_id = ft_chk.work_id
-              AND rcs.canonical_chapter_key = ft_chk.chapter_key
-              AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-              AND ${sourceFilterSql}
-          )
+          SELECT 1 FROM importer_lite_chapter_sources rcs_any
+          WHERE rcs_any.work_id = ft_chk.work_id
+            AND rcs_any.canonical_chapter_key = ft_chk.chapter_key
+            AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
+        ) OR EXISTS (
+          SELECT 1 FROM importer_lite_chapter_sources rcs
+          WHERE rcs.work_id = ft_chk.work_id
+            AND rcs.canonical_chapter_key = ft_chk.chapter_key
+            AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+            AND ${sourceFilterSql}
         )
       )`;
 
@@ -2471,7 +2463,7 @@ export class LiteRepository {
           pr.last_claimed_at,
           row_number() OVER (PARTITION BY pr.source, pr.is_adult ORDER BY pr.rn ASC) AS rn2
         FROM pre_ranked_source_diverse pr
-        WHERE pr.rn <= 120
+        WHERE pr.rn <= 60
           AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
       ), candidate_source_diverse_works AS (
         SELECT esd.work_key, esd.work_id, esd.next_run_at, esd.last_claimed_at
