@@ -1995,7 +1995,7 @@ export class LiteRepository {
         const buildRunnableTaskFilterSql = (workKeyExpr, sourceFilterSql) => `
       EXISTS (
         SELECT 1 FROM (
-          SELECT rt.work_id, rt.chapter_key
+          SELECT rt.work_id, rt.chapter_key, COALESCE(NULLIF(rt.payload->>'orderKey', ''), rt.chapter_key) AS eff_order_key
           FROM importer_lite_tasks rt
           WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
             AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
@@ -2003,16 +2003,24 @@ export class LiteRepository {
           LIMIT 1
         ) ft_chk
         WHERE NOT EXISTS (
-          SELECT 1 FROM importer_lite_chapter_sources rcs_any
-          WHERE rcs_any.work_id = ft_chk.work_id
-            AND rcs_any.canonical_chapter_key = ft_chk.chapter_key
-            AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
-        ) OR EXISTS (
-          SELECT 1 FROM importer_lite_chapter_sources rcs
-          WHERE rcs.work_id = ft_chk.work_id
-            AND rcs.canonical_chapter_key = ft_chk.chapter_key
-            AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            AND ${sourceFilterSql}
+          SELECT 1 FROM importer_lite_tasks bt
+          WHERE bt.work_key = ${workKeyExpr} AND bt.priority = 2 AND bt.monitoring = false
+            AND bt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+            AND bt.state IN ('RETRY_WAIT', 'RUNNING', 'BLOCKED')
+            AND COALESCE(NULLIF(bt.payload->>'orderKey', ''), bt.chapter_key) < ft_chk.eff_order_key
+        ) AND (
+          NOT EXISTS (
+            SELECT 1 FROM importer_lite_chapter_sources rcs_any
+            WHERE rcs_any.work_id = ft_chk.work_id
+              AND rcs_any.canonical_chapter_key = ft_chk.chapter_key
+              AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
+          ) OR EXISTS (
+            SELECT 1 FROM importer_lite_chapter_sources rcs
+            WHERE rcs.work_id = ft_chk.work_id
+              AND rcs.canonical_chapter_key = ft_chk.chapter_key
+              AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+              AND ${sourceFilterSql}
+          )
         )
       )`;
         const candidatesRes = await metaDb.query(`
@@ -2273,7 +2281,8 @@ export class LiteRepository {
             AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
         ) agg
         CROSS JOIN LATERAL (
-          SELECT t2.chapter_key AS frontier_chapter_key
+          SELECT t2.chapter_key AS frontier_chapter_key,
+                 COALESCE(NULLIF(t2.payload->>'orderKey', ''), t2.chapter_key) AS frontier_eff_order_key
           FROM importer_lite_tasks t2
           WHERE t2.work_key = rpw.work_key
             AND t2.state = 'READY'
@@ -2284,6 +2293,15 @@ export class LiteRepository {
           LIMIT 1
         ) ft
         WHERE agg.remaining_chapters > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM importer_lite_tasks bt
+            WHERE bt.work_key = rpw.work_key
+              AND bt.priority = 2
+              AND bt.monitoring = false
+              AND bt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+              AND bt.state IN ('RETRY_WAIT', 'RUNNING', 'BLOCKED')
+              AND COALESCE(NULLIF(bt.payload->>'orderKey', ''), bt.chapter_key) < ft.frontier_eff_order_key
+          )
       ), pub_stats AS MATERIALIZED (
         SELECT
           ws.work_id,
