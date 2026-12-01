@@ -3099,6 +3099,9 @@ export class LiteRepository {
               ? Math.min(maxSourceCap, Math.max(2, sourceConcurrencyCap))
               : maxSourceCap;
             if (!isEmergencyPass && chosenSourceCount >= softSourceCap) return false;
+            if (isEmergencyPass && sourceConcurrencyCap !== undefined && sourceConcurrencyCap <= 1 && chosenSourceCount >= 2) {
+              return false;
+            }
             const isCappedSlowishFocus =
               (chosen.source === 'manhastro' && chosenSourceCount >= 3)
               || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
