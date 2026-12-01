@@ -2463,7 +2463,7 @@ export class LiteRepository {
           pr.last_claimed_at,
           row_number() OVER (PARTITION BY pr.source, pr.is_adult ORDER BY pr.rn ASC) AS rn2
         FROM pre_ranked_source_diverse pr
-        WHERE pr.rn <= 24
+        WHERE pr.rn <= 120
           AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
       ), candidate_source_diverse_works AS (
         SELECT esd.work_key, esd.work_id, esd.next_run_at, esd.last_claimed_at
