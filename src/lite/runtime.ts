@@ -4116,8 +4116,8 @@ export class ImporterLiteRuntime {
           const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
           const reserveAdultMixed =
             cat === 'NORMAL'
-            && (a1mNow < 13 || a5mRate < 11)
-            && !(n1mNow < 5 && a1mNow >= 10)
+            && (a1mNow < 15 || a5mRate < 12)
+            && !(n1mNow < 5 && a1mNow >= 12)
             && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
           const excl = reserveAdultMixed
             ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
