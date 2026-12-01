@@ -3081,6 +3081,7 @@ export class LiteRepository {
               && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap;
             if (isEmergencyPass && desiredSize >= 20 && (
               (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
+              || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
               || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2)
             )) {
