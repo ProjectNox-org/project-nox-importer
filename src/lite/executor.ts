@@ -1232,8 +1232,7 @@ export class LiteExecutor {
                 AND (
                   c.canonical_chapter_key = $8
                   OR (
-                    $10 = 'chapter'
-                    AND $6::numeric IS NOT NULL
+                    $6::numeric IS NOT NULL
                     AND c.number = $6::numeric
                     AND (
                       c.canonical_chapter_key IS NULL
