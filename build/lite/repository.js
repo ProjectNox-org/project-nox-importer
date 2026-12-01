@@ -5512,7 +5512,7 @@ export class LiteRepository {
           last_error=excluded.last_error,updated_at=now()
         RETURNING cooldown_until`, [source, health, message, String(cooldownSeconds), isChapterContentDefect]).catch(() => ({ rows: [] }));
             const non429Cooldown = hRes.rows[0]?.cooldown_until;
-            if (!isChapterContentDefect && non429Cooldown && new Date(non429Cooldown).getTime() > Date.now()) {
+            if (!isChapterContentDefect && non429Cooldown && new Date(non429Cooldown).getTime() - Date.now() >= 540_000) {
                 await this.deferReadyTasksForCoolingSource(source, non429Cooldown, 'SOURCE_DEGRADED_COOLDOWN');
             }
             return;
