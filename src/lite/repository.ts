@@ -6554,6 +6554,24 @@ export class LiteRepository {
          RETURNING picked.work_key`,
         [Math.min(64, Math.max(16, limit))],
       ) : noUploadOutcomeRecovery;
+      const staleCatalogRankedWorks = (recoverSourceCooldowns && recoverLegacyMaintenance) ? await client.query<Row>(
+        `SELECT rw.work_key
+         FROM importer_lite_ready_works rw
+         WHERE rw.priority IN (2, 3)
+           AND rw.operation_rank = 2
+           AND rw.updated_at < now() - interval '5 minutes'
+           AND EXISTS (
+             SELECT 1 FROM importer_lite_tasks t
+             WHERE t.work_key = rw.work_key
+               AND t.state = 'READY'
+               AND t.priority = 2
+               AND t.monitoring = false
+               AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+           )
+         ORDER BY rw.updated_at ASC
+         LIMIT $1`,
+        [limit],
+      ) : noUploadOutcomeRecovery;
       await this.refreshReadyWorks(
         client,
         [
@@ -6566,6 +6584,7 @@ export class LiteRepository {
           ...repairedPublishes.rows,
           ...disabledBackfillCatalogs.rows,
           ...demotedOutOfSequenceP0.rows,
+          ...staleCatalogRankedWorks.rows,
         ].map((row) => row.work_key),
       );
       await client.query('COMMIT');
