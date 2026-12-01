@@ -2082,13 +2082,13 @@ export class LiteRepository {
               AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 256
+        LIMIT 384
       ), candidate_normal_works AS (
         SELECT rnw.work_key, rnw.work_id, rnw.next_run_at, rnw.last_claimed_at
         FROM raw_normal_works rnw
         CROSS JOIN runnable_source_arr rsa
         WHERE ${buildRunnableTaskFilterSql('rnw.work_key', 'rcs.source = ANY(rsa.arr)')}
-        LIMIT 36
+        LIMIT 72
       ), raw_normal_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2152,7 +2152,7 @@ export class LiteRepository {
         FROM raw_adult_works raw
         CROSS JOIN runnable_source_arr rsa
         WHERE ${buildRunnableTaskFilterSql('raw.work_key', 'rcs.source = ANY(rsa.arr)')}
-        LIMIT 48
+        LIMIT 72
       ), raw_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
