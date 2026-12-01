@@ -5488,13 +5488,13 @@ export class LiteRepository {
         }
         if (!(retryAfter > 0)) {
             const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED)/.test(message)
-                || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 for/.test(message);
+                || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter/i.test(message);
             const healthDb = this.sourceMetadataDb || this.db;
             const hRes = await healthDb.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
-        VALUES($1,$2,NULL,1,$3)
+        VALUES($1,$2,NULL,CASE WHEN $5::boolean THEN 0 ELSE 1 END,$3)
         ON CONFLICT(source) DO UPDATE SET health=excluded.health,
           cooldown_until=CASE
-            WHEN $5::boolean AND importer_lite_source_health.consecutive_failures + 1 < 6 THEN importer_lite_source_health.cooldown_until
+            WHEN $5::boolean THEN importer_lite_source_health.cooldown_until
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 2000 THEN now() + interval '14400 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 1000 THEN now() + interval '7200 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 500 THEN now() + interval '3600 seconds'
@@ -5505,7 +5505,11 @@ export class LiteRepository {
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 3 THEN now()+($4 || ' seconds')::interval
             ELSE importer_lite_source_health.cooldown_until
           END,
-          consecutive_failures=importer_lite_source_health.consecutive_failures+1,last_error=excluded.last_error,updated_at=now()
+          consecutive_failures=CASE
+            WHEN $5::boolean THEN importer_lite_source_health.consecutive_failures
+            ELSE importer_lite_source_health.consecutive_failures+1
+          END,
+          last_error=excluded.last_error,updated_at=now()
         RETURNING cooldown_until`, [source, health, message, String(cooldownSeconds), isChapterContentDefect]).catch(() => ({ rows: [] }));
             const non429Cooldown = hRes.rows[0]?.cooldown_until;
             if (!isChapterContentDefect && non429Cooldown && new Date(non429Cooldown).getTime() > Date.now()) {
