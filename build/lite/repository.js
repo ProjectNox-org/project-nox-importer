@@ -2770,13 +2770,14 @@ export class LiteRepository {
                         continue;
                     if (hasAnyP1ALeft && cand.tier !== 'P1_A' && !catNeedsFill)
                         continue;
-                    const count = sourceCounts.get(cand.source) || 0;
+                    const effSrc = resolveEffectiveSource(cand);
+                    const count = sourceCounts.get(effSrc) || 0;
                     const hasHealthySameCategoryLeft = remainingCandidates.some((c) => isCohortHealthySelectable(c)
                         && c.category === cand.category
                         && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
                     if (cand.isDegraded && (hasHealthySameCategoryLeft || count >= 1))
                         continue;
-                    const isSlow = isSlowCandidate(cand);
+                    const isSlow = isSlowCandidate({ source: effSrc, isDegraded: cand.isDegraded });
                     if (isSlow) {
                         if (!catNeedsFill)
                             continue;
@@ -2785,7 +2786,7 @@ export class LiteRepository {
                             continue;
                     }
                     else {
-                        const relaxedSourceCap = Math.min(Math.max(maxForSource(cand.source), 2), maxCohortSourceCeiling(cand.source, cand.category), Math.max(3, Math.floor(desiredSize / 5)));
+                        const relaxedSourceCap = Math.min(Math.max(maxForSource(effSrc), 2), maxCohortSourceCeiling(effSrc, cand.category), Math.max(3, Math.floor(desiredSize / 5)));
                         if (count >= relaxedSourceCap)
                             continue;
                     }
@@ -2809,6 +2810,7 @@ export class LiteRepository {
                 if (bestIdx === -1)
                     break;
                 const chosen = remainingCandidates.splice(bestIdx, 1)[0];
+                chosen.source = resolveEffectiveSource(chosen);
                 selectedSet.add(chosen.workKey);
                 recordSelectedTaxonomy(chosen);
                 nextFocus.push({
@@ -2973,16 +2975,18 @@ export class LiteRepository {
                                     continue;
                                 if (targetCategory === 'ADULT_18' && (categoryCounts.get('ADULT_18') || 0) >= adultCohortCap)
                                     break;
-                                const configuredMax = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
-                                const srcCap = chosen.source === 'manhastro'
+                                const effSrc = resolveEffectiveSource(chosen);
+                                const configuredMax = SOURCE_CONCURRENCY_LIMITS[effSrc]?.maxChapters;
+                                const srcCap = effSrc === 'manhastro'
                                     ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 5) : 3)
-                                    : chosen.source === 'mrtenzus'
+                                    : effSrc === 'mrtenzus'
                                         ? 1
-                                        : (desiredSize >= 20 && chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
+                                        : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
                                             ? 2
                                             : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
-                                if ((sourceCounts.get(chosen.source) || 0) >= srcCap)
+                                if ((sourceCounts.get(effSrc) || 0) >= srcCap)
                                     continue;
+                                chosen.source = effSrc;
                                 selectedSet.add(chosen.workKey);
                                 recordSelectedTaxonomy(chosen);
                                 nextFocus.push({
