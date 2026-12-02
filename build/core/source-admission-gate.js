@@ -136,7 +136,7 @@ export class SourceAdmissionGate {
                 overallStatus: 'FAIL',
                 stages,
                 recommendedState: 'UPSTREAM_BLOCKED',
-                classification: 'CLOUDFLARE_DATACENTER_BLOCK',
+                classification: 'TEMPORARY_WAF',
                 cfRay,
                 safeRate: 0,
                 isAsnBlock: false,
