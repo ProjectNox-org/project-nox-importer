@@ -2278,7 +2278,15 @@ export class ImporterLiteRuntime {
     if (claimed.rowCount !== 1) return;
 
     try {
-      const report = await this.sourceAdmissionGate.executeProdProbe(adapter);
+      let probeTimer: ReturnType<typeof setTimeout> | undefined;
+      const report = await Promise.race([
+        this.sourceAdmissionGate.executeProdProbe(adapter),
+        new Promise<never>((_, reject) => {
+          probeTimer = setTimeout(() => reject(new Error('SOURCE_ADMISSION_PROBE_TIMEOUT')), 45_000);
+        }),
+      ]).finally(() => {
+        if (probeTimer) clearTimeout(probeTimer);
+      });
       const checkedAt = new Date().toISOString();
       const stages = report.stages.map((stage) => ({ stage: stage.stage, status: stage.status,
         httpStatus: stage.httpStatus ?? null, durationMs: stage.durationMs,
