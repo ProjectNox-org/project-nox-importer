@@ -5940,9 +5940,10 @@ export class LiteRepository {
     this.invalidateSourcePolicyCache(source);
     const detail = error as { retryAfter?: unknown; parameters?: { retry_after?: unknown }; message?: unknown } | undefined;
     const retryAfter = Number(detail?.retryAfter || detail?.parameters?.retry_after || 0);
-    const cooldownSeconds = retryAfter > 0 ? Math.min(3600, retryAfter + 2) : 60;
-    const health = retryAfter > 0 ? 'RATE_LIMITED' : 'DEGRADED';
     const message = String(detail?.message || 'SOURCE_FAILURE').slice(0, 500);
+    const isMaintenance = /^SOURCE_MAINTENANCE_BLOCKED/.test(message);
+    const cooldownSeconds = retryAfter > 0 ? Math.min(3600, retryAfter + 2) : (isMaintenance ? 1800 : 60);
+    const health = retryAfter > 0 ? 'RATE_LIMITED' : 'DEGRADED';
     if (retryAfter > 0) {
       const existingCooling = this.coolingSources.get(source);
       const nextCoolingUntil = Date.now() + cooldownSeconds * 1_000;
@@ -5956,10 +5957,11 @@ export class LiteRepository {
         || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter/i.test(message);
       const healthDb = this.sourceMetadataDb || this.db;
       const hRes = await healthDb.query<Row>(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
-        VALUES($1,$2,NULL,CASE WHEN $5::boolean THEN 0 ELSE 1 END,$3)
+        VALUES($1,$2,CASE WHEN $6::boolean THEN now()+($4 || ' seconds')::interval ELSE NULL END,CASE WHEN $5::boolean THEN 0 ELSE 1 END,$3)
         ON CONFLICT(source) DO UPDATE SET health=excluded.health,
           cooldown_until=CASE
             WHEN $5::boolean THEN importer_lite_source_health.cooldown_until
+            WHEN $6::boolean THEN now()+($4 || ' seconds')::interval
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 2000 THEN now() + interval '14400 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 1000 THEN now() + interval '7200 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 500 THEN now() + interval '3600 seconds'
@@ -5976,10 +5978,10 @@ export class LiteRepository {
           END,
           last_error=excluded.last_error,updated_at=now()
         RETURNING cooldown_until`,
-      [source, health, message, String(cooldownSeconds), isChapterContentDefect]).catch(() => ({ rows: [] as Row[] }));
+      [source, health, message, String(cooldownSeconds), isChapterContentDefect, isMaintenance]).catch(() => ({ rows: [] as Row[] }));
       const non429Cooldown = hRes.rows[0]?.cooldown_until;
-      if (!isChapterContentDefect && non429Cooldown && new Date(non429Cooldown).getTime() - Date.now() >= 3_600_000) {
-        await this.deferReadyTasksForCoolingSource(source, non429Cooldown, 'SOURCE_DEGRADED_COOLDOWN');
+      if (!isChapterContentDefect && non429Cooldown && (isMaintenance || new Date(non429Cooldown).getTime() - Date.now() >= 3_600_000)) {
+        await this.deferReadyTasksForCoolingSource(source, non429Cooldown, isMaintenance ? 'SOURCE_MAINTENANCE_BLOCKED' : 'SOURCE_DEGRADED_COOLDOWN');
       }
       return;
     }
