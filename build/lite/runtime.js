@@ -291,7 +291,7 @@ export class ImporterLiteRuntime {
     // checkout queue that competes with reader traffic.
     sourceMetadataLaneGate = new AsyncSemaphore(1, 'lite_source_metadata_lane');
     sourceMetadataPersistenceGate = new AsyncSemaphore(1, 'lite_source_metadata_persistence');
-    newWorkCatalogGate = new AsyncSemaphore(6, 'lite_new_work_catalog_lane');
+    newWorkCatalogGate = new AsyncSemaphore(3, 'lite_new_work_catalog_lane');
     // P2 has dedicated lanes so aliases, metadata and new works never depend on
     // an empty P1 queue.  Those lanes previously started independently just as
     // a full chapter wave began, however, which let three low-priority catalog
@@ -459,7 +459,7 @@ export class ImporterLiteRuntime {
     p1FocusRefreshInFlight = null;
     lastSourceFairnessRefreshAt = 0;
     idleHistoricalP1CatalogUntil = 0;
-    historicalP1CatalogExecGate = new AsyncSemaphore(4, 'lite_historical_p1_catalog_exec');
+    historicalP1CatalogExecGate = new AsyncSemaphore(2, 'lite_historical_p1_catalog_exec');
     historicalP1CatalogClaimGate = new AsyncSemaphore(1, 'lite_historical_p1_catalog_claim');
     p2SubordinationState = {
         subordinated: false,
@@ -3122,9 +3122,9 @@ export class ImporterLiteRuntime {
                 await this.withCatalogLeaseHeartbeat(task, workerId, () => this.catalog(task, workerId));
                 if (adultOnlyPrefer && !this.stopped && this.isRuntimeLeader && !this.shouldPauseLowPriorityMetadata()) {
                     const timer = setTimeout(() => {
-                        for (let i = 0; i < 4; i++)
+                        for (let i = 0; i < 2; i++)
                             void this.runNewWorkCatalog();
-                    }, 250);
+                    }, 500);
                     timer.unref();
                 }
                 return;
