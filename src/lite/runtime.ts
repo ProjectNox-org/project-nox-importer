@@ -537,7 +537,7 @@ export class ImporterLiteRuntime {
   private p1FocusRefreshInFlight: Promise<void> | null = null;
   private lastSourceFairnessRefreshAt = 0;
   private idleHistoricalP1CatalogUntil = 0;
-  private readonly historicalP1CatalogExecGate = new AsyncSemaphore(2, 'lite_historical_p1_catalog_exec');
+  private readonly historicalP1CatalogExecGate = new AsyncSemaphore(4, 'lite_historical_p1_catalog_exec');
   private readonly historicalP1CatalogClaimGate = new AsyncSemaphore(1, 'lite_historical_p1_catalog_claim');
   private p2SubordinationState: { subordinated: boolean; reason: string | null; checkedAt: string | null } = {
     subordinated: false,
@@ -2101,7 +2101,7 @@ export class ImporterLiteRuntime {
       if (claimed && !this.stopped && this.isRuntimeLeader) {
         void this.refreshSourceFairness(true);
         void this.refreshP1FocusGroupNow();
-        const timer = setTimeout(() => void this.runHistoricalP1CatalogTurn(), 500);
+        const timer = setTimeout(() => void this.runHistoricalP1CatalogTurn(), 150);
         timer.unref();
       }
     }
