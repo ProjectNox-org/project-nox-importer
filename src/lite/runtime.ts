@@ -3213,7 +3213,7 @@ export class ImporterLiteRuntime {
       const adultFocusSnap = typeof (this.queue as any).getP1FocusGroupSnapshot === 'function'
         ? this.queue.getP1FocusGroupSnapshot()
         : null;
-      const adultOnlyPrefer = adultFocusSnap?.refreshedAt && (adultFocusSnap.adultFocusPoolSize ?? 0) < 14
+      const adultOnlyPrefer = adultFocusSnap?.refreshedAt && (adultFocusSnap.adultFocusPoolSize ?? 0) < 18
         ? ['hipercool','instahentai','tankouhentai','zettahq','hentaihome','hentaiseason','hentaiteca','hqdesexo','hqnow','lapkzone','quadrinhosdesexo','brasilhentai','hanamiheaven','universohentai','mundohentai','horahentai']
         : undefined;
       const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
@@ -4145,8 +4145,8 @@ export class ImporterLiteRuntime {
           const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
           const reserveAdultMixed =
             cat === 'NORMAL'
-            && (a1mNow < 8 || a5mRate < 8.0)
-            && n1mNow >= 12
+            && a5mRate < 6.0
+            && n1mNow >= 14
             && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
           const excl = reserveAdultMixed
             ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
