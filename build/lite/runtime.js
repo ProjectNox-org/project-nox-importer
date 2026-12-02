@@ -3116,7 +3116,7 @@ export class ImporterLiteRuntime {
                 : null;
             const adultLagging = this.getCategoryBalancer().ratePerMin('ADULT_18', 300_000) < 8.5;
             const adultOnlyPrefer = (adultFocusSnap?.refreshedAt && (adultFocusSnap.adultFocusPoolSize ?? 0) < 18) || adultLagging
-                ? ['hipercool', 'instahentai', 'tankouhentai', 'zettahq', 'hentaihome', 'hentaiseason', 'hentaiteca', 'hqdesexo', 'hqnow', 'lapkzone', 'quadrinhosdesexo', 'brasilhentai', 'hanamiheaven', 'universohentai', 'mundohentai', 'horahentai']
+                ? ['hipercool', 'instahentai', 'tankouhentai', 'zettahq', 'hentaihome', 'hentaiseason', 'hentaiteca', 'hqdesexo', 'lapkzone', 'quadrinhosdesexo', 'brasilhentai', 'hanamiheaven', 'universohentai', 'mundohentai', 'horahentai']
                 : undefined;
             const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
             if (task) {
