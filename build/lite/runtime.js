@@ -4007,12 +4007,11 @@ export class ImporterLiteRuntime {
                 const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai'];
                 const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
                     const baseExcl = useHardExcluded ? hardExcludedForMemo : excludedSources;
-                    const a1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('ADULT_18', 60_000) : 0;
                     const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
-                    const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
+                    const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
                     const reserveAdultMixed = cat === 'NORMAL'
                         && a5mRate < 8.5
-                        && n1mNow >= 10
+                        && n5mRate >= 8.5
                         && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                     const excl = reserveAdultMixed
                         ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
