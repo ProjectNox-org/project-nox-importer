@@ -3114,7 +3114,8 @@ export class ImporterLiteRuntime {
             const adultFocusSnap = typeof this.queue.getP1FocusGroupSnapshot === 'function'
                 ? this.queue.getP1FocusGroupSnapshot()
                 : null;
-            const adultOnlyPrefer = adultFocusSnap?.refreshedAt && (adultFocusSnap.adultFocusPoolSize ?? 0) < 18
+            const adultLagging = this.getCategoryBalancer().ratePerMin('ADULT_18', 300_000) < 8.5;
+            const adultOnlyPrefer = (adultFocusSnap?.refreshedAt && (adultFocusSnap.adultFocusPoolSize ?? 0) < 18) || adultLagging
                 ? ['hipercool', 'instahentai', 'tankouhentai', 'zettahq', 'hentaihome', 'hentaiseason', 'hentaiteca', 'hqdesexo', 'hqnow', 'lapkzone', 'quadrinhosdesexo', 'brasilhentai', 'hanamiheaven', 'universohentai', 'mundohentai', 'horahentai']
                 : undefined;
             const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
@@ -4003,15 +4004,15 @@ export class ImporterLiteRuntime {
                     : excludedKey;
                 const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
                 const memoMap = (this.emptyTierClaimMemo ??= new Map());
-                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro'];
+                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai'];
                 const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
                     const baseExcl = useHardExcluded ? hardExcludedForMemo : excludedSources;
                     const a1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('ADULT_18', 60_000) : 0;
                     const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
                     const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
                     const reserveAdultMixed = cat === 'NORMAL'
-                        && a5mRate < 6.0
-                        && n1mNow >= 14
+                        && a5mRate < 8.5
+                        && n1mNow >= 10
                         && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                     const excl = reserveAdultMixed
                         ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
