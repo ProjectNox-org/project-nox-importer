@@ -228,7 +228,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     universohentai: { maxChapters: 2, fairMaxChapters: 1, maxPagesPerChapter: 4 },
     hentaifusion: { maxChapters: 4, maxPagesPerChapter: 6 },
     zettahq: { maxChapters: 4, maxPagesPerChapter: 6 },
-    nhentaibr: { maxChapters: 4, maxPagesPerChapter: 6 },
+    nhentaibr: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 4 },
     brasilhentai: { maxChapters: 3, maxPagesPerChapter: 6 },
     // New PT-BR sources (discovery batch 2026-11-29)
     animy: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 6 },
