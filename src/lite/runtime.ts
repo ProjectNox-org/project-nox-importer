@@ -360,7 +360,7 @@ export class ImporterLiteRuntime {
   // checkout queue that competes with reader traffic.
   private readonly sourceMetadataLaneGate = new AsyncSemaphore(1, 'lite_source_metadata_lane');
   private readonly sourceMetadataPersistenceGate = new AsyncSemaphore(1, 'lite_source_metadata_persistence');
-  private readonly newWorkCatalogGate = new AsyncSemaphore(1, 'lite_new_work_catalog_lane');
+  private readonly newWorkCatalogGate = new AsyncSemaphore(3, 'lite_new_work_catalog_lane');
   // P2 has dedicated lanes so aliases, metadata and new works never depend on
   // an empty P1 queue.  Those lanes previously started independently just as
   // a full chapter wave began, however, which let three low-priority catalog
@@ -3220,7 +3220,10 @@ export class ImporterLiteRuntime {
       if (task) {
         await this.withCatalogLeaseHeartbeat(task, workerId, () => this.catalog(task, workerId));
         if (adultOnlyPrefer && !this.stopped && this.isRuntimeLeader && !this.shouldPauseLowPriorityMetadata()) {
-          const timer = setTimeout(() => void this.runNewWorkCatalog(), 1_000);
+          const timer = setTimeout(() => {
+            void this.runNewWorkCatalog();
+            void this.runNewWorkCatalog();
+          }, 500);
           timer.unref();
         }
         return;
