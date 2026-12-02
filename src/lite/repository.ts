@@ -5954,7 +5954,7 @@ export class LiteRepository {
     }
     if (!(retryAfter > 0)) {
       const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED)/.test(message)
-        || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter/i.test(message);
+        || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter|access denied \(/i.test(message);
       const healthDb = this.sourceMetadataDb || this.db;
       const hRes = await healthDb.query<Row>(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
         VALUES($1,$2,CASE WHEN $6::boolean THEN now()+($4 || ' seconds')::interval ELSE NULL END,CASE WHEN $5::boolean THEN 0 ELSE 1 END,$3)
