@@ -3993,7 +3993,7 @@ export class ImporterLiteRuntime {
                     const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
                     const reserveAdultMixed = cat === 'NORMAL'
                         && (a1mNow < 13 || a5mRate < 11)
-                        && (n1mNow >= 8 || a1mNow < n1mNow)
+                        && (n1mNow >= 12 || (a1mNow < n1mNow && n1mNow >= 10))
                         && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                     const excl = reserveAdultMixed
                         ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))

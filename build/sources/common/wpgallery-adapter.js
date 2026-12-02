@@ -356,7 +356,12 @@ export class WpGalleryAdapter {
             return pages;
         }
         catch (err) {
-            this.logger.error(`fetchChapterPages failed for ${sourceChapterId}: ${err.message}`);
+            const msg = String(err?.message || '');
+            if (/\bHTTP (?:404|410)\b/i.test(msg)) {
+                this.logger.warn(`fetchChapterPages terminal 404/410 for ${sourceChapterId}: ${msg}`);
+                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: ${msg}`);
+            }
+            this.logger.error(`fetchChapterPages failed for ${sourceChapterId}: ${msg}`);
             return [];
         }
     }
