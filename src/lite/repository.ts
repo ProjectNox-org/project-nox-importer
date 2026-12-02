@@ -2086,10 +2086,13 @@ export class LiteRepository {
           t.id,
           t.work_key,
           t.payload->>'source' AS source,
-          t.created_at
+          t.created_at,
+          (COALESCE(w.content_rating, 'GENERAL') = 'ADULT_18'
+            OR lower(COALESCE(t.payload->>'source', '')) IN (${ADULT_ONLY_SOURCES_SQL})) AS is_adult_priority
         FROM importer_lite_tasks t
         JOIN importer_sources s ON s.id = t.payload->>'source'
         LEFT JOIN importer_lite_source_health h ON h.source = s.id
+        LEFT JOIN works w ON w.id = t.work_id
         WHERE t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
           AND t.state = 'READY'
           AND t.monitoring = false
@@ -2105,6 +2108,7 @@ export class LiteRepository {
           AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
           AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
         ORDER BY
+          is_adult_priority DESC,
           CASE WHEN (t.payload->>'source') > $3 THEN 0 ELSE 1 END,
           t.payload->>'source',
           t.created_at,
@@ -2115,6 +2119,7 @@ export class LiteRepository {
         FROM runnable_candidates rc
         JOIN importer_lite_tasks locked ON locked.id = rc.id
         ORDER BY
+          rc.is_adult_priority DESC,
           CASE WHEN rc.source > $3 THEN 0 ELSE 1 END,
           rc.source,
           rc.created_at,
@@ -2835,11 +2840,14 @@ export class LiteRepository {
       if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
         continue;
       }
-      const retainedSourceCap = Math.min(
-        4,
-        Math.max(maxForSource(cand.source), prevIsSlow ? maxSlowPerSource : 2),
-        SOURCE_CONCURRENCY_LIMITS[cand.source]?.maxChapters ?? 4,
-      );
+      const retainedAdultBoost = cand.category === 'ADULT_18' && !cand.isDegraded && (cand.source === 'manhastro' || cand.source === 'mangaflix') ? 6 : 0;
+      const retainedSourceCap = (desiredSize >= 20 && cand.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
+        ? 2
+        : Math.min(
+            Math.max(4, retainedAdultBoost),
+            Math.max(maxForSource(cand.source), retainedAdultBoost, prevIsSlow ? maxSlowPerSource : 2),
+            Math.max(retainedAdultBoost, SOURCE_CONCURRENCY_LIMITS[cand.source]?.maxChapters ?? 4),
+          );
       if (prevSrcCount >= retainedSourceCap) {
         continue;
       }
@@ -2864,19 +2872,28 @@ export class LiteRepository {
     const isSlowCandidate = (c: { source: string; isDegraded: boolean }): boolean =>
       Boolean(isSingleLaneOrSlowSource(c.source) || c.isDegraded);
     const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
-    const maxCohortSourceCeiling = (source: string): number => {
+    const maxCohortSourceCeiling = (source: string, category?: PublicationCategory): number => {
+      if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix')) return Math.max(6, maxEmergencySourceCeiling);
       if (desiredSize >= 20 && source === 'manhastro') return 3;
       if (desiredSize >= 20 && source === 'mrtenzus') return 1;
       if (desiredSize >= 28 && (source === 'hentaitokyo' || source === 'nhentaibr')) return 2;
-      if (source === 'mangotoons') return Math.max(4, maxPerSource);
+      if (source === 'mangotoons') return (desiredSize >= 20 && sourceTiers?.get('mangotoons') !== 'FAST') ? 2 : Math.max(4, maxPerSource);
       if (source === 'universohentai') return Math.max(2, maxPerSource);
       return maxEmergencySourceCeiling;
     };
-    const isCohortHealthySelectable = (c: { workKey: string; source: string; isDegraded: boolean }): boolean =>
+    const effectiveSourceCap = (c: { source: string; category: PublicationCategory; isDegraded: boolean }): number => {
+      const base = maxForSource(c.source);
+      const ceiling = maxCohortSourceCeiling(c.source, c.category);
+      if (c.category === 'ADULT_18' && !c.isDegraded && (c.source === 'manhastro' || c.source === 'mangaflix')) {
+        return Math.max(base, ceiling);
+      }
+      return Math.min(base, ceiling);
+    };
+    const isCohortHealthySelectable = (c: { workKey: string; source: string; category: PublicationCategory; isDegraded: boolean }): boolean =>
       !selectedSet.has(c.workKey)
       && !c.isDegraded
       && c.source !== 'unattributed'
-      && (sourceCounts.get(c.source) || 0) < maxCohortSourceCeiling(c.source);
+      && (sourceCounts.get(c.source) || 0) < maxCohortSourceCeiling(c.source, c.category);
     const healthyP1AByCategory: Record<PublicationCategory, boolean> = {
       NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
       ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
@@ -2885,17 +2902,39 @@ export class LiteRepository {
       adultMixedPrioritySources.has(source)
       && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
       && remainingCandidates.some(
-        (c) => !selectedSet.has(c.workKey) && !c.isDegraded && c.category === 'ADULT_18' && c.source === source,
+        (c) => !selectedSet.has(c.workKey) && !c.isDegraded && c.category === 'ADULT_18' && c.source === source
+          && (sourceCounts.get(c.source) || 0) < effectiveSourceCap(c),
       );
     while (nextFocus.length < desiredSize && remainingCandidates.length > 0) {
       const hasAnyP1ALeft = remainingCandidates.some((c) => c.tier === 'P1_A' && isCohortHealthySelectable(c));
       const normalDeficit = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
       const adultDeficit = Math.max(0, adultCohortCap - (categoryCounts.get('ADULT_18') || 0));
+      const canSelectIgnoringBalance = (cand: typeof remainingCandidates[number]): boolean => {
+        if (selectedSet.has(cand.workKey)) return false;
+        const catDeficitNeeded = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
+        const hasSameCategoryP1ALeft = remainingCandidates.some(
+          (c) => c.category === cand.category && c.tier === 'P1_A' && isCohortHealthySelectable(c),
+        );
+        if (hasSameCategoryP1ALeft && cand.tier !== 'P1_A') return false;
+        const isSlow = isSlowCandidate(cand);
+        const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
+        if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded))) return false;
+        const srcCount = sourceCounts.get(cand.source) || 0;
+        if (cand.isDegraded) {
+          const hasHealthySameCategoryLeft = remainingCandidates.some(
+            (c) => isCohortHealthySelectable(c) && c.category === cand.category && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'),
+          );
+          if (hasHealthySameCategoryLeft || srcCount >= 1) return false;
+        }
+        if (srcCount >= effectiveSourceCap(cand)) return false;
+        if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(cand.source)) return false;
+        return true;
+      };
       const normalAvailable = remainingCandidates.some(
-        (c) => !selectedSet.has(c.workKey) && c.category === 'NORMAL' && (!hasAnyP1ALeft || c.tier === 'P1_A'),
+        (c) => c.category === 'NORMAL' && (!hasAnyP1ALeft || c.tier === 'P1_A') && canSelectIgnoringBalance(c),
       );
       const adultAvailable = remainingCandidates.some(
-        (c) => !selectedSet.has(c.workKey) && c.category === 'ADULT_18' && (!hasAnyP1ALeft || c.tier === 'P1_A'),
+        (c) => c.category === 'ADULT_18' && (!hasAnyP1ALeft || c.tier === 'P1_A') && canSelectIgnoringBalance(c),
       );
       const enforceCategoryBalance = (normalDeficit > 0 && normalAvailable) || (adultDeficit > 0 && adultAvailable);
       let bestIdx = -1;
@@ -2923,7 +2962,7 @@ export class LiteRepository {
           );
           if (hasHealthySameCategoryLeft || srcCount >= 1) continue;
         }
-        if (srcCount >= Math.min(maxForSource(cand.source), maxCohortSourceCeiling(cand.source))) continue;
+        if (srcCount >= effectiveSourceCap(cand)) continue;
         if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(cand.source)) continue;
         const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
         const srcDiversityBonus = srcCount === 0 ? 25 : srcCount === 1 ? 10 : 0;
@@ -3021,7 +3060,7 @@ export class LiteRepository {
           } else {
             const relaxedSourceCap = Math.min(
               Math.max(maxForSource(cand.source), 2),
-              maxCohortSourceCeiling(cand.source),
+              maxCohortSourceCeiling(cand.source, cand.category),
               Math.max(3, Math.floor(desiredSize / 5)),
             );
             if (count >= relaxedSourceCap) continue;
@@ -3066,10 +3105,10 @@ export class LiteRepository {
         });
       }
       if (nextFocus.length < desiredSize) {
-        const isHardCappedOut = (c: { source: string }): boolean =>
-          (desiredSize >= 20 && c.source === 'manhastro' && (sourceCounts.get('manhastro') || 0) >= 3)
+        const isHardCappedOut = (c: { source: string; category: PublicationCategory; isDegraded: boolean }): boolean =>
+          (desiredSize >= 20 && c.source === 'manhastro' && (sourceCounts.get('manhastro') || 0) >= (c.category === 'ADULT_18' && !c.isDegraded ? 6 : 3))
           || (desiredSize >= 20 && c.source === 'mrtenzus' && (sourceCounts.get('mrtenzus') || 0) >= 1);
-        const pickableLeft = (c: { workKey: string; source: string }): boolean =>
+        const pickableLeft = (c: { workKey: string; source: string; category: PublicationCategory; isDegraded: boolean }): boolean =>
           !selectedSet.has(c.workKey) && !isHardCappedOut(c);
         const hasAnyP1ALeft = remainingCandidates.some((c) => pickableLeft(c) && c.tier === 'P1_A' && isCohortHealthySelectable(c));
         const hasUnderCappedNonSlowLeft = (category: PublicationCategory, sameCatP1ALeft: boolean, passCap: number) =>
@@ -3079,7 +3118,7 @@ export class LiteRepository {
               && c.category === category
               && !isSlowCandidate(c)
               && (!sameCatP1ALeft || c.tier === 'P1_A')
-              && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source)), maxCohortSourceCeiling(c.source), SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? passCap),
+              && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source)), maxCohortSourceCeiling(c.source, c.category), SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? passCap),
           );
         const baseFallbackCap = Math.max(2, maxPerSource);
         const strictFallbackCap = Math.max(3, maxPerSource);
@@ -3095,6 +3134,9 @@ export class LiteRepository {
           const isPass4StructurallyPickable = (chosen: (typeof remainingCandidates)[number]): boolean => {
             if (!pickableLeft(chosen)) return false;
             const chosenSourceCount = sourceCounts.get(chosen.source) || 0;
+            if (!isEmergencyPass && desiredSize >= 20 && chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST' && chosenSourceCount >= 2) {
+              return false;
+            }
             const sourceConcurrencyCap = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
             const softSourceCap = sourceConcurrencyCap
               ? Math.min(maxSourceCap, Math.max(2, sourceConcurrencyCap))
@@ -3116,6 +3158,7 @@ export class LiteRepository {
             if (isEmergencyPass && desiredSize >= 20 && (
               (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
               || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
+              || (chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST' && chosenSourceCount >= 2)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
               || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2)
             )) {
@@ -3216,7 +3259,9 @@ export class LiteRepository {
                   ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 5) : 3)
                   : chosen.source === 'mrtenzus'
                     ? 1
-                    : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
+                    : (desiredSize >= 20 && chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
+                      ? 2
+                      : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
                 if ((sourceCounts.get(chosen.source) || 0) >= srcCap) continue;
                 selectedSet.add(chosen.workKey);
                 recordSelectedTaxonomy(chosen);

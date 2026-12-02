@@ -396,4 +396,42 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
     expect(snap.focusSources.mangaflix || 0).toBeLessThanOrEqual(1);
     expect(Object.keys(snap.focusSources).length).toBeGreaterThanOrEqual(8);
   });
+
+  it('fills open focus slots with NORMAL when ADULT_18 only has degraded works left, caps non-FAST mangotoons at 2, and boosts healthy ADULT_18 on manhastro', async () => {
+    const tracker = new SourcePerformanceTracker({ useWarmStartPriors: false });
+    const makeWork = (prefix: string, idx: number, source: string, rating: 'GENERAL' | 'ADULT_18', degraded = false) => ({
+      work_key: `work:00000000-0000-4000-8000-${prefix}${String(idx).padStart(8, '0')}`,
+      work_id: `00000000-0000-4000-8000-${prefix}${String(idx).padStart(8, '0')}`,
+      remaining_chapters: 30,
+      oldest_task_at: new Date(Date.now() - 3600_000).toISOString(),
+      content_rating: rating,
+      age_rating: rating === 'ADULT_18' ? 18 : 0,
+      pub_chapter_count: 5,
+      runnable_sources: [source],
+      healthy_runnable_sources: degraded ? [] : [source],
+      has_recorded_routes: true,
+    });
+    const rows = [
+      ...Array.from({ length: 6 }, (_, i) => makeWork('a001', i, 'manhastro', 'ADULT_18')),
+      ...Array.from({ length: 10 }, (_, i) => makeWork('a002', i, 'fleurblanche', 'ADULT_18', true)),
+      ...Array.from({ length: 8 }, (_, i) => makeWork('b001', i, 'mangotoons', 'GENERAL')),
+      ...Array.from({ length: 8 }, (_, i) => makeWork('b002', i, 'pizzariascan', 'GENERAL')),
+      ...Array.from({ length: 8 }, (_, i) => makeWork('b003', i, 'gomangas', 'GENERAL')),
+      ...Array.from({ length: 8 }, (_, i) => makeWork('b004', i, 'reinomanga', 'GENERAL')),
+    ];
+    const mockDb = {
+      query: async (sql: string) => (sql.includes('WITH current_focus_works AS') ? { rows } : { rows: [] }),
+    } as unknown as Pool;
+    const repo = new LiteRepository(mockDb, mockDb);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 24,
+      maxPerSource: 2,
+      categoryCaps: { normal: 12, adult: 12 },
+      sourceTiers: tracker.getTierMap(['manhastro', 'fleurblanche', 'mangotoons', 'pizzariascan', 'gomangas', 'reinomanga']),
+    });
+    expect(snap.focusWorkCount).toBeGreaterThanOrEqual(22);
+    expect(snap.focusSources.mangotoons || 0).toBeLessThanOrEqual(2);
+    expect(snap.focusContentRatings?.ADULT_18 || 0).toBeGreaterThanOrEqual(6);
+    expect((snap.focusSources.pizzariascan || 0) + (snap.focusSources.gomangas || 0) + (snap.focusSources.reinomanga || 0)).toBeGreaterThanOrEqual(6);
+  });
 });
