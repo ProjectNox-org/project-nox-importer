@@ -5324,30 +5324,42 @@ export class ImporterLiteRuntime {
           this.triggerAsyncAliasOnlyEnrichment(resolved.workId);
         }
 
-        const complementaryOutcome = await withTimeout(
-          this.enrichNewWorkFromComplementarySources({
-            workId: resolved.workId, originSource: source, title: snapshot.details.title, slug: snapshot.details.slug,
-            aliases: onboardingAliases, author: snapshot.details.author, artist: snapshot.details.artist,
-            synopsis: sanitizeSynopsis(snapshot.details.synopsis) || undefined, kind: snapshot.details.kind, year: snapshot.details.year,
-            allowFallbackDetailProbe: true,
-          }),
-          45_000,
-          'ONBOARDING_COMPLEMENTARY_TIMEOUT',
-        ).catch((error: any) => {
-          this.logger.warn('Onboarding complementary cross-source pass timed out or failed; deferring to V7 background lane', {
-            workId: resolved.workId, source, error: error?.message,
-          });
-          return {
-            busy: true,
-            incomplete: true,
-            attemptedSources: [] as string[],
-            deferredSources: [] as string[],
-            attached: [] as Array<{ source: string; sourceWorkId: string; aliasesAdded: number; tagsAdded: number }>,
-            sourceProbes: [] as Array<{ source: string; outcome: string; detail?: string }>,
-            discoveredAliases: [] as string[],
-            matchedCovers: [] as Array<{ source: string; coverUrl: string; isBrazilianSource: boolean }>,
-          };
-        });
+        const deferAdultComplementaryToV7 = snapshot.details.contentRating === 'ADULT_18';
+        const complementaryOutcome = deferAdultComplementaryToV7
+          ? {
+              busy: true,
+              incomplete: true,
+              attemptedSources: [] as string[],
+              deferredSources: [] as string[],
+              attached: [] as Array<{ source: string; sourceWorkId: string; aliasesAdded: number; tagsAdded: number }>,
+              sourceProbes: [] as Array<{ source: string; outcome: string; detail?: string }>,
+              discoveredAliases: [] as string[],
+              matchedCovers: [] as Array<{ source: string; coverUrl: string; isBrazilianSource: boolean }>,
+            }
+          : await withTimeout(
+              this.enrichNewWorkFromComplementarySources({
+                workId: resolved.workId, originSource: source, title: snapshot.details.title, slug: snapshot.details.slug,
+                aliases: onboardingAliases, author: snapshot.details.author, artist: snapshot.details.artist,
+                synopsis: sanitizeSynopsis(snapshot.details.synopsis) || undefined, kind: snapshot.details.kind, year: snapshot.details.year,
+                allowFallbackDetailProbe: true,
+              }),
+              10_000,
+              'ONBOARDING_COMPLEMENTARY_TIMEOUT',
+            ).catch((error: any) => {
+              this.logger.warn('Onboarding complementary cross-source pass timed out or failed; deferring to V7 background lane', {
+                workId: resolved.workId, source, error: error?.message,
+              });
+              return {
+                busy: true,
+                incomplete: true,
+                attemptedSources: [] as string[],
+                deferredSources: [] as string[],
+                attached: [] as Array<{ source: string; sourceWorkId: string; aliasesAdded: number; tagsAdded: number }>,
+                sourceProbes: [] as Array<{ source: string; outcome: string; detail?: string }>,
+                discoveredAliases: [] as string[],
+                matchedCovers: [] as Array<{ source: string; coverUrl: string; isBrazilianSource: boolean }>,
+              };
+            });
 
         if (typeof (this.queue as any).recordOnboardingCrossSourceDiscovery === 'function') {
           await (this.queue as any).recordOnboardingCrossSourceDiscovery({

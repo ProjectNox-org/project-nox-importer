@@ -5180,16 +5180,9 @@ export class ImporterLiteRuntime {
                 else {
                     this.triggerAsyncAliasOnlyEnrichment(resolved.workId);
                 }
-                const complementaryOutcome = await withTimeout(this.enrichNewWorkFromComplementarySources({
-                    workId: resolved.workId, originSource: source, title: snapshot.details.title, slug: snapshot.details.slug,
-                    aliases: onboardingAliases, author: snapshot.details.author, artist: snapshot.details.artist,
-                    synopsis: sanitizeSynopsis(snapshot.details.synopsis) || undefined, kind: snapshot.details.kind, year: snapshot.details.year,
-                    allowFallbackDetailProbe: true,
-                }), 45_000, 'ONBOARDING_COMPLEMENTARY_TIMEOUT').catch((error) => {
-                    this.logger.warn('Onboarding complementary cross-source pass timed out or failed; deferring to V7 background lane', {
-                        workId: resolved.workId, source, error: error?.message,
-                    });
-                    return {
+                const deferAdultComplementaryToV7 = snapshot.details.contentRating === 'ADULT_18';
+                const complementaryOutcome = deferAdultComplementaryToV7
+                    ? {
                         busy: true,
                         incomplete: true,
                         attemptedSources: [],
@@ -5198,8 +5191,27 @@ export class ImporterLiteRuntime {
                         sourceProbes: [],
                         discoveredAliases: [],
                         matchedCovers: [],
-                    };
-                });
+                    }
+                    : await withTimeout(this.enrichNewWorkFromComplementarySources({
+                        workId: resolved.workId, originSource: source, title: snapshot.details.title, slug: snapshot.details.slug,
+                        aliases: onboardingAliases, author: snapshot.details.author, artist: snapshot.details.artist,
+                        synopsis: sanitizeSynopsis(snapshot.details.synopsis) || undefined, kind: snapshot.details.kind, year: snapshot.details.year,
+                        allowFallbackDetailProbe: true,
+                    }), 10_000, 'ONBOARDING_COMPLEMENTARY_TIMEOUT').catch((error) => {
+                        this.logger.warn('Onboarding complementary cross-source pass timed out or failed; deferring to V7 background lane', {
+                            workId: resolved.workId, source, error: error?.message,
+                        });
+                        return {
+                            busy: true,
+                            incomplete: true,
+                            attemptedSources: [],
+                            deferredSources: [],
+                            attached: [],
+                            sourceProbes: [],
+                            discoveredAliases: [],
+                            matchedCovers: [],
+                        };
+                    });
                 if (typeof this.queue.recordOnboardingCrossSourceDiscovery === 'function') {
                     await this.queue.recordOnboardingCrossSourceDiscovery({
                         workId: resolved.workId,
