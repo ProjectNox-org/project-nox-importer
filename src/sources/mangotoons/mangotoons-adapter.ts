@@ -138,6 +138,10 @@ export class MangoToonsAdapter implements SourceAdapter {
       const err: any = new Error(`MangoToons HTTP ${res.status} for ${url}`);
       err.status = res.status;
       err.headers = res.headers;
+      if (res.status === 429) {
+        const waitMs = this.rateLimiter.handle429(parsed.host, res.headers?.get?.('retry-after'));
+        err.retryAfter = Math.max(15, Math.min(300, Math.ceil(waitMs / 1000)));
+      }
       throw err;
     }
 
