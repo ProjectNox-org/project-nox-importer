@@ -3219,6 +3219,10 @@ export class ImporterLiteRuntime {
       const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
       if (task) {
         await this.withCatalogLeaseHeartbeat(task, workerId, () => this.catalog(task, workerId));
+        if (adultOnlyPrefer && !this.stopped && this.isRuntimeLeader && !this.shouldPauseLowPriorityMetadata()) {
+          const timer = setTimeout(() => void this.runNewWorkCatalog(), 1_000);
+          timer.unref();
+        }
         return;
       }
       if (
