@@ -4133,7 +4133,7 @@ export class ImporterLiteRuntime {
           : excludedKey;
         const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
         const memoMap = (this.emptyTierClaimMemo ??= new Map());
-        const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans'];
+        const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro'];
         const tryClaimCategoryTier = async (
           cat: 'NORMAL' | 'ADULT_18',
           requireP1A: boolean,
@@ -4145,8 +4145,8 @@ export class ImporterLiteRuntime {
           const n1mNow = typeof balancer.countInWindow === 'function' ? balancer.countInWindow('NORMAL', 60_000) : 0;
           const reserveAdultMixed =
             cat === 'NORMAL'
-            && (a1mNow < 13 || a5mRate < 11)
-            && (n1mNow >= 12 || (a1mNow < n1mNow && n1mNow >= 10))
+            && (a1mNow < 8 || a5mRate < 8.0)
+            && n1mNow >= 12
             && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
           const excl = reserveAdultMixed
             ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
