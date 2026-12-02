@@ -2435,6 +2435,7 @@ export class LiteRepository {
                 workKey: String(row.work_key),
                 workId: String(row.work_id),
                 source,
+                runnableSources: effectivePool,
                 isDegraded,
                 remainingChapters: remaining,
                 oldestTaskMs: oldestMs,
@@ -2604,10 +2605,19 @@ export class LiteRepository {
                 return Math.max(2, maxPerSource);
             return maxEmergencySourceCeiling;
         };
+        const resolveEffectiveSource = (cand) => {
+            const currentCount = sourceCounts.get(cand.source) || 0;
+            if (currentCount < 2 || !cand.runnableSources || cand.runnableSources.length <= 1) {
+                return cand.source;
+            }
+            const underRepresented = cand.runnableSources.find((alt) => alt !== cand.source && (sourceCounts.get(alt) || 0) < currentCount);
+            return underRepresented || cand.source;
+        };
         const effectiveSourceCap = (c) => {
-            const base = maxForSource(c.source);
-            const ceiling = maxCohortSourceCeiling(c.source, c.category);
-            if (c.category === 'ADULT_18' && !c.isDegraded && (c.source === 'manhastro' || c.source === 'mangaflix')) {
+            const effSrc = resolveEffectiveSource(c);
+            const base = maxForSource(effSrc);
+            const ceiling = maxCohortSourceCeiling(effSrc, c.category);
+            if (c.category === 'ADULT_18' && !c.isDegraded && (effSrc === 'manhastro' || effSrc === 'mangaflix')) {
                 return Math.max(base, ceiling);
             }
             return Math.min(base, ceiling);
@@ -2639,7 +2649,8 @@ export class LiteRepository {
                 const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
                 if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
                     return false;
-                const srcCount = sourceCounts.get(cand.source) || 0;
+                const effSrc = resolveEffectiveSource(cand);
+                const srcCount = sourceCounts.get(effSrc) || 0;
                 if (cand.isDegraded) {
                     const hasHealthySameCategoryLeft = remainingCandidates.some((c) => isCohortHealthySelectable(c) && c.category === cand.category && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
                     if (hasHealthySameCategoryLeft || srcCount >= 1)
@@ -2647,7 +2658,7 @@ export class LiteRepository {
                 }
                 if (srcCount >= effectiveSourceCap(cand))
                     return false;
-                if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(cand.source))
+                if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(effSrc))
                     return false;
                 return true;
             };
@@ -2674,7 +2685,8 @@ export class LiteRepository {
                 const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
                 if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
                     continue;
-                const srcCount = sourceCounts.get(cand.source) || 0;
+                const effSrc = resolveEffectiveSource(cand);
+                const srcCount = sourceCounts.get(effSrc) || 0;
                 if (cand.isDegraded) {
                     const hasHealthySameCategoryLeft = remainingCandidates.some((c) => isCohortHealthySelectable(c) && c.category === cand.category && (!hasSameCategoryP1ALeft || c.tier === 'P1_A'));
                     if (hasHealthySameCategoryLeft || srcCount >= 1)
@@ -2682,7 +2694,7 @@ export class LiteRepository {
                 }
                 if (srcCount >= effectiveSourceCap(cand))
                     continue;
-                if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(cand.source))
+                if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(effSrc))
                     continue;
                 const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
                 const srcDiversityBonus = srcCount === 0 ? 25 : srcCount === 1 ? 10 : 0;
@@ -2718,6 +2730,7 @@ export class LiteRepository {
             if (bestIdx === -1)
                 break;
             const chosen = remainingCandidates.splice(bestIdx, 1)[0];
+            chosen.source = resolveEffectiveSource(chosen);
             selectedSet.add(chosen.workKey);
             recordSelectedTaxonomy(chosen);
             nextFocus.push({
