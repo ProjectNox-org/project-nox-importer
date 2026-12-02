@@ -2208,9 +2208,10 @@ export class ImporterLiteRuntime {
                 return;
             }
             const classification = report.classification || 'UNKNOWN_CLOUDFLARE';
-            const longBlock = ['TURNSTILE', 'JS_CHALLENGE', 'DATACENTER_ASN_BLOCK', 'CLOUDFLARE_DATACENTER_BLOCK'].includes(classification);
+            const isTransientNetworkError = !report.cfRay && report.stages.every((s) => s.httpStatus == null);
+            const longBlock = !isTransientNetworkError && ['TURNSTILE', 'JS_CHALLENGE', 'DATACENTER_ASN_BLOCK', 'CLOUDFLARE_DATACENTER_BLOCK'].includes(classification);
             const limited = ['RATE_LIMITED', 'BURST_LIMITED'].includes(classification);
-            const cooldownMs = longBlock ? 6 * 60 * 60_000 : limited ? 60 * 60_000 : 30 * 60_000;
+            const cooldownMs = isTransientNetworkError ? 5 * 60_000 : longBlock ? 6 * 60 * 60_000 : limited ? 60 * 60_000 : 30 * 60_000;
             const nextProbe = new Date(Date.now() + cooldownMs).toISOString();
             const health = limited ? 'RATE_LIMITED' : 'DEGRADED';
             await this.pool.query(`UPDATE importer_sources SET status='COOLDOWN',cooldown_until=$2,
@@ -3787,10 +3788,10 @@ export class ImporterLiteRuntime {
                             await sleep(300 + Math.floor(Math.random() * 200));
                             continue;
                         }
-                        this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 600 + Math.floor(Math.random() * 300));
+                        this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 200 + Math.floor(Math.random() * 150));
                         this.setWorkerLiveness(workerId, 'IDLE');
                         telemetryCollector.setSlotState(slotIndex, 'IDLE');
-                        await sleep(600 + Math.floor(Math.random() * 300));
+                        await sleep(250 + Math.floor(Math.random() * 150));
                         continue;
                     }
                     if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
@@ -4004,7 +4005,7 @@ export class ImporterLiteRuntime {
                     const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
-                    const memoTtlMs = requireP1A ? 4_000 : 2_000;
+                    const memoTtlMs = requireP1A ? 800 : 500;
                     if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
                         return null;
                     }
