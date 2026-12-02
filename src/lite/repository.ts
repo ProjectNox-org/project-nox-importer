@@ -3278,7 +3278,7 @@ export class LiteRepository {
                 const effSrc = resolveEffectiveSource(chosen);
                 const configuredMax = SOURCE_CONCURRENCY_LIMITS[effSrc]?.maxChapters;
                 const srcCap = effSrc === 'manhastro'
-                  ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 5) : 3)
+                  ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 3) : 3)
                   : effSrc === 'mrtenzus'
                     ? 1
                     : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
