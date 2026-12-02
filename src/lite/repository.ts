@@ -2098,7 +2098,7 @@ export class LiteRepository {
           AND t.monitoring = false
           AND t.priority = 2
           AND t.task_type = 'CATALOG'
-          AND t.payload ? 'historicalP1Backfill'
+          AND (t.payload ? 'historicalP1Backfill' OR t.payload ? 'metadataCrossSourceP1Discovery')
           AND t.next_run_at <= now()
           AND s.enabled = true
           AND s.id NOT IN ('mangaball','mangadex','mangafire')
@@ -3690,7 +3690,7 @@ export class LiteRepository {
              AND t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
              AND t.task_type = 'CATALOG'
              AND t.base_priority = 2
-             AND t.payload ? 'historicalP1Backfill'
+             AND (t.payload ? 'historicalP1Backfill' OR t.payload ? 'metadataCrossSourceP1Discovery')
          )
          AND (
            EXISTS (
@@ -3796,7 +3796,7 @@ export class LiteRepository {
               AND t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
               AND t.task_type = 'CATALOG' AND t.base_priority = 2
               AND NOT (t.payload ? 'metadataEnrichment')
-              AND t.payload ? 'historicalP1Backfill')) AS active_p1_cnt,
+              AND (t.payload ? 'historicalP1Backfill' OR t.payload ? 'metadataCrossSourceP1Discovery'))) AS active_p1_cnt,
         (SELECT count(*)::int FROM importer_lite_tasks t
          WHERE t.work_id = $1::uuid AND t.monitoring = false AND t.state = 'BLOCKED'
            AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')) AS blocked_p1_cnt,
@@ -4096,7 +4096,7 @@ export class LiteRepository {
             AND t.monitoring = false
             AND t.priority = 2
             AND t.task_type = 'CATALOG'
-            AND t.payload ? 'historicalP1Backfill'
+            AND (t.payload ? 'historicalP1Backfill' OR t.payload ? 'metadataCrossSourceP1Discovery')
             AND (t.state = 'RUNNING' OR t.attempts < t.max_attempts)
             AND s.enabled = true
             AND s.id NOT IN ('mangaball', 'mangadex', 'mangafire')
@@ -4874,7 +4874,7 @@ export class LiteRepository {
           AND t.monitoring = false
           AND t.priority = 2
           AND t.task_type = 'CATALOG'
-          AND t.payload ? 'historicalP1Backfill'
+          AND (t.payload ? 'historicalP1Backfill' OR t.payload ? 'metadataCrossSourceP1Discovery')
       ), bounded_backfill AS (
         SELECT state, next_run_at, source
         FROM active_backfill
@@ -6519,7 +6519,7 @@ export class LiteRepository {
              AND t.monitoring = false
              AND t.priority = 2
              AND t.task_type = 'CATALOG'
-             AND t.payload ? 'historicalP1Backfill'
+             AND (t.payload ? 'historicalP1Backfill' OR t.payload ? 'metadataCrossSourceP1Discovery')
              AND (
                s.enabled = false
                OR COALESCE(s.status, 'ACTIVE') = 'DISABLED'
