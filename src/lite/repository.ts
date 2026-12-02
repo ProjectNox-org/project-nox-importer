@@ -4254,7 +4254,7 @@ export class LiteRepository {
    * canonical work exists, so a sustained P1 repair reserve cannot make new
    * work onboarding wait forever.
    */
-  async claimNewWorkCatalog(workerId: string, leaseSeconds: number): Promise<LiteTask | null> {
+  async claimNewWorkCatalog(workerId: string, leaseSeconds: number, preferSources?: string[]): Promise<LiteTask | null> {
     // Keep the runnable-source fence in this single atomic statement rather
     // than depending solely on a stored function migration. The native app
     // deploy does not execute migrations, and an old cooled source must not
@@ -4262,6 +4262,7 @@ export class LiteRepository {
     // This remains a short claim-only YSQL operation: no adapter or network
     // work occurs until after the returned lease has committed.
     const metaDb = this.sourceMetadataDb || this.db;
+    const preferred = preferSources?.length ? preferSources : null;
     const result = await metaDb.query<Row>(`
       WITH picked AS (
         SELECT task.id
@@ -4282,6 +4283,7 @@ export class LiteRepository {
           AND NOT (task.payload ? 'metadataEnrichment')
           AND NOT (task.payload ? 'metadataSourceRefresh')
         ORDER BY
+          ($3::text[] IS NOT NULL AND (task.payload->>'source') = ANY($3::text[])) DESC,
           NOT EXISTS (
             SELECT 1 FROM importer_work_mappings iwm
             WHERE iwm.source = source.id AND iwm.work_id IS NOT NULL
@@ -4295,7 +4297,7 @@ export class LiteRepository {
         attempts=task.attempts+1,updated_at=now()
       FROM picked
       WHERE task.id=picked.id
-      RETURNING task.*`, [workerId, `${Math.max(30, leaseSeconds)} seconds`]);
+      RETURNING task.*`, [workerId, `${Math.max(30, leaseSeconds)} seconds`, preferred]);
     return result.rows[0] ? asTask(result.rows[0]) : null;
   }
 

@@ -3056,7 +3056,11 @@ export class ImporterLiteRuntime {
                 const p1Deficit = focusSnap?.refreshedAt
                     ? Math.max(0, (focusSnap.targetSize || 10) - (focusSnap.focusWorkCount || 0))
                     : 0;
-                const allowDeficitReplenishment = p1Backlog.pending && p1Deficit > 0;
+                const adultDeficit = focusSnap?.refreshedAt
+                    ? Math.max(0, 14 - (focusSnap.adultFocusPoolSize ?? 0))
+                    : 0;
+                const effectiveDeficit = Math.max(p1Deficit, adultDeficit);
+                const allowDeficitReplenishment = p1Backlog.pending && effectiveDeficit > 0;
                 const pacedIntervalMs = this.getP2PacedSlotIntervalMs();
                 const lastPaced = this.lastP2PacedSlotAt || 0;
                 allowPacedSlot = Boolean(p1Backlog.pending &&
@@ -3067,7 +3071,7 @@ export class ImporterLiteRuntime {
                 this.p2SubordinationState = {
                     subordinated: p1Backlog.pending && !allowDeficitReplenishment && !allowPacedSlot,
                     reason: allowDeficitReplenishment
-                        ? `P1_DEFICIT_REPLENISHMENT:${p1Deficit}`
+                        ? `P1_DEFICIT_REPLENISHMENT:${effectiveDeficit}`
                         : allowPacedSlot
                             ? 'P2_PACED_SLOT_1_PER_15M'
                             : p1Backlog.reason,
@@ -3107,7 +3111,13 @@ export class ImporterLiteRuntime {
                     }
                 }
             }
-            const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS);
+            const adultFocusSnap = typeof this.queue.getP1FocusGroupSnapshot === 'function'
+                ? this.queue.getP1FocusGroupSnapshot()
+                : null;
+            const adultOnlyPrefer = adultFocusSnap?.refreshedAt && (adultFocusSnap.adultFocusPoolSize ?? 0) < 14
+                ? ['hipercool', 'instahentai', 'tankouhentai', 'zettahq', 'hentaihome', 'hentaiseason', 'hentaiteca', 'hqdesexo', 'hqnow', 'lapkzone', 'quadrinhosdesexo', 'brasilhentai', 'hanamiheaven', 'universohentai', 'mundohentai', 'horahentai']
+                : undefined;
+            const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
             if (task) {
                 await this.withCatalogLeaseHeartbeat(task, workerId, () => this.catalog(task, workerId));
                 return;
@@ -4769,12 +4779,16 @@ export class ImporterLiteRuntime {
             const p1Deficit = focusSnap?.refreshedAt
                 ? Math.max(0, (focusSnap.targetSize || 10) - (focusSnap.focusWorkCount || 0))
                 : 0;
-            const allowDeficitReplenishment = p1Backlog.pending && p1Deficit > 0;
+            const adultDeficit = focusSnap?.refreshedAt
+                ? Math.max(0, 14 - (focusSnap.adultFocusPoolSize ?? 0))
+                : 0;
+            const effectiveDeficit = Math.max(p1Deficit, adultDeficit);
+            const allowDeficitReplenishment = p1Backlog.pending && effectiveDeficit > 0;
             const pacedTurn = Boolean(this.activeP2PacedTurn);
             this.p2SubordinationState = {
                 subordinated: p1Backlog.pending && !allowDeficitReplenishment && !pacedTurn,
                 reason: allowDeficitReplenishment
-                    ? `P1_DEFICIT_REPLENISHMENT:${p1Deficit}`
+                    ? `P1_DEFICIT_REPLENISHMENT:${effectiveDeficit}`
                     : pacedTurn
                         ? 'P2_PACED_SLOT_1_PER_15M'
                         : p1Backlog.reason,
@@ -4783,7 +4797,7 @@ export class ImporterLiteRuntime {
             const catalogInputs = [];
             let newUnmappedEnqueued = 0;
             const maxNewUnmappedPerDeficit = allowDeficitReplenishment
-                ? Math.min(10, p1Deficit)
+                ? Math.min(10, effectiveDeficit)
                 : (pacedTurn ? 1 : 0);
             for (const work of candidateWorks) {
                 const mappedWorkId = existingMappings.get(String(work.sourceWorkId));
