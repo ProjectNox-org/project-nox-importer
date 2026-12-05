@@ -1455,6 +1455,13 @@ export class LiteExecutor {
                     }
                     chapterId = await this.createOrLoadChapter(task, legacy);
                 }
+                // B-122: the canonical identity may resolve to a chapter another origin owns (a Scan draft or a
+                // Scan-published chapter). importer_replace_pages would refuse it only after every page was
+                // downloaded and uploaded, so stop here, before any media work, and do not retry.
+                const owner = await this.db.query('SELECT origin FROM chapters WHERE id=$1::uuid', [chapterId]);
+                if (owner.rows[0] && owner.rows[0].origin !== 'IMPORTER') {
+                    throw new Error(`CHAPTER_OWNED_BY_OTHER_ORIGIN: ${owner.rows[0].origin}`);
+                }
                 dbPreparationMs = performance.now() - dbPreparationStartedAt;
                 let mediaIds;
                 const mediaPipelineStartedAt = performance.now();
@@ -1833,7 +1840,7 @@ export class LiteExecutor {
             }
         }
         const message = String(lastError?.message || 'IMPORT_FAILED');
-        const permanent = /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas|access denied \(LICENSED\)/.test(message)
+        const permanent = /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas|access denied \(LICENSED\)/.test(message)
             || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404)/.test(message) && task.attempts >= 3);
         const retryAfter = Number(lastError?.retryAfter || lastError?.parameters?.retry_after || 0);
         await this.queue.finish(task, workerId, {
