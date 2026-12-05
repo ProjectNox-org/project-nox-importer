@@ -3738,7 +3738,14 @@ export class LiteRepository {
     );
     for (const row of pendingGraduation.rows || []) {
       if (row.work_id) {
-        await this.reconcileP1CohortWorkLifecycle(String(row.work_id)).catch(() => {});
+        const workId = String(row.work_id);
+        const outcome = await this.reconcileP1CohortWorkLifecycle(workId).catch(() => null);
+        // B-097: since #1018 most works graduate here (after the v7 cross-source check), not on focus exit; count them too.
+        if (outcome === 'P1_COMPLETED' && !this.p1CompletedWorkIds.includes(workId)) {
+          this.p1CompletedWorksCount++;
+          this.p1CompletedWorkIds.push(workId);
+          if (this.p1CompletedWorkIds.length > 100) this.p1CompletedWorkIds.shift();
+        }
       }
     }
     const statsRes = await metaDb.query<{

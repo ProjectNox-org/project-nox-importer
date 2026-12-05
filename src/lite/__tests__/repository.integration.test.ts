@@ -6804,10 +6804,11 @@ describe('LiteRepository against the additive Lite migration', () => {
     (runtime as any).dedupe = { resolveWork: async () => ({ workId: ids.p1a, status: 'CONFIRMED_EXISTING' }) };
     await (runtime as any).catalog(watch, 'nano-monitor');
 
-    // Chapter 3 must be incorporated into P1 (priority=2), NOT P0 (priority=1).
+    // B-097: superseded by V3 intra-work frontier (migrations/20261128010000_v3_p0_frontier_jumps_ahead_of_p1.sql):
+    // a fresh chapter observed by the P0 monitor is P0 (priority=0) and never waits behind the older P1 backfill.
     const ch3 = await db.query(`SELECT priority FROM importer_lite_tasks
       WHERE idempotency_key=$1`, [`lite:chapter:${ids.p1a}:pt-br|default|chapter|3|-`]);
-    expect(ch3.rows[0].priority).toBe(2);
+    expect(ch3.rows[0].priority).toBe(0);
 
     // Even if source-a enters a transient 60s health cooldown, chapter 2 must NOT be skipped to claim chapter 3!
     await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures)
@@ -6815,11 +6816,12 @@ describe('LiteRepository against the additive Lite migration', () => {
       ON CONFLICT(source) DO UPDATE SET health='RATE_LIMITED', cooldown_until=excluded.cooldown_until`);
     expect(await repo.claim('cooldown-barrier-worker', 120)).toBeNull();
 
-    // Clear cooldown and complete chapters 2 and 3; next P0 release (chapter 4) must resume P0 fast-lane (priority=1)!
+    // Clear cooldown and complete chapters 2 and 3; next P0 release (chapter 4) must resume P0 fast-lane (priority=0)!
     await db.query(`DELETE FROM importer_lite_source_health WHERE source='source-a'`);
     await db.query(`UPDATE importer_lite_ready_works SET next_run_at=now() WHERE work_key=$1`, [`work:${ids.p1a}`]);
-    const claimedCh2 = await repo.claim('drain-worker', 120);
-    expect(claimedCh2?.chapterKey).toBe('pt-br|default|chapter|2|-');
+    // B-097: V3 frontier (20261128010000): the P0 chapter 3 is claimed ahead of the P1 chapter 2.
+    const claimedFirst = await repo.claim('drain-worker', 120);
+    expect(claimedFirst).toMatchObject({ chapterKey: 'pt-br|default|chapter|3|-', priority: 'P0' });
     await db.query(`UPDATE importer_lite_tasks SET state='DONE', lease_owner=NULL, lease_until=NULL
       WHERE work_id=$1 AND task_type='IMPORT_CHAPTER'`, [ids.p1a]);
     await db.query(`INSERT INTO chapters(id,work_id,number,display_number,canonical_chapter_key,published_at) VALUES
@@ -6858,7 +6860,7 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     const ch4 = await db.query(`SELECT priority FROM importer_lite_tasks
       WHERE idempotency_key=$1`, [`lite:chapter:${ids.p1a}:pt-br|default|chapter|4|-`]);
-    expect(ch4.rows[0].priority).toBe(1);
+    expect(ch4.rows[0].priority).toBe(0); // B-097: P0=0 (types.ts LITE_PRIORITY_RANK, 205904ac)
   });
 
   it('prioritizes P1 focus group works with secondary spillover, excluded-source skipping, and completion tracking', async () => {
@@ -6915,6 +6917,18 @@ describe('LiteRepository against the additive Lite migration', () => {
     // Track focus group refresh & completion accounting once focusWork finishes its backlog.
     await db.query(`UPDATE importer_lite_tasks SET state='READY', lease_owner=NULL, lease_until=NULL WHERE id IN ($1,$2)`, [firstClaim!.id, spilloverClaim!.id]);
     await db.query(`SELECT public.importer_lite_refresh_ready_work($1), public.importer_lite_refresh_ready_work($2)`, [`work:${focusWork}`, `work:${secondaryWork}`]);
+    // B-097 seed: the focus cohort only admits works with a published chapter and a mapping to a runnable
+    // source (b1dfe477, 3dbfa1fe, 2026-11-29/30); this test predates those filters.
+    await db.query(`INSERT INTO chapters(id,work_id,number,display_number,canonical_chapter_key,published_at) VALUES
+      ('00000000-0000-4000-8000-000000000801',$1,0,'0','pt-br|default|chapter|0|-',now()),
+      ('00000000-0000-4000-8000-000000000802',$2,0,'0','pt-br|default|chapter|0|-',now())`, [focusWork, secondaryWork]);
+    await db.query(`INSERT INTO importer_work_mappings(source,source_work_id,work_id,source_slug,source_title) VALUES
+      ('source-a','focus',$1::uuid,'focus','focus'),('source-b','sec',$2::uuid,'sec','sec')`, [focusWork, secondaryWork]);
+    // Completion also verifies every published chapter has pages (reconcileP1CohortWorkLifecycle).
+    await db.query(`INSERT INTO media(id,mime,width,height,bytes,sha256,storage_ready,status) VALUES
+      ('00000000-0000-4000-8000-000000000803','image/jpeg',800,1200,3000,'focus-0',true,'ACTIVE')`);
+    await db.query(`INSERT INTO pages(chapter_id,position,media_id,width,height) VALUES
+      ('00000000-0000-4000-8000-000000000801',1,'00000000-0000-4000-8000-000000000803',800,1200)`);
     const initialSnap = await repo.refreshP1FocusGroup({ targetSize: 15, maxPerSource: 3 });
     expect(initialSnap.focusWorkCount).toBe(2);
 
@@ -6923,9 +6937,23 @@ describe('LiteRepository against the additive Lite migration', () => {
       VALUES($1,'focus-ch-1',$2,'1','n|000001')`, [focusWork, ids.chapter]);
     await db.query(`SELECT public.importer_lite_refresh_ready_work($1)`, [`work:${focusWork}`]);
 
+    const afterBacklog = await repo.refreshP1FocusGroup({ targetSize: 15, maxPerSource: 3 });
+    expect(afterBacklog.focusWorkCount).toBe(1);
+    // B-097: durable P2->P1->P0 lifecycle (e8ee26ec, #1018): a drained backlog only graduates after the
+    // v7 cross-source verification is DONE with complete probes; until then it is not counted.
+    expect(afterBacklog.completedWorksSinceBoot).toBe(0);
+    const verification = await db.query(`SELECT state FROM importer_lite_tasks
+      WHERE idempotency_key=$1`, [`lite:metadata:cross-source:v7:${focusWork}`]);
+    expect(verification.rows[0]?.state).toBe('READY');
+    await db.query(`UPDATE importer_lite_tasks SET state='DONE',checkpoint=$2::jsonb WHERE idempotency_key=$1`,
+      [`lite:metadata:cross-source:v7:${focusWork}`,
+        JSON.stringify({ coverage: 'CROSS_SOURCE_PROBES_COMPLETE', checkedSources: ['source-a', 'source-b'], deferredSources: [] })]);
+    (repo as any).lastLifecycleGraduationSweepAt = 0; // the graduation sweep runs at most every 20 s
+
     const afterCompletion = await repo.refreshP1FocusGroup({ targetSize: 15, maxPerSource: 3 });
     expect(afterCompletion.focusWorkCount).toBe(1);
     expect(afterCompletion.completedWorksSinceBoot).toBe(1);
+    expect((await db.query(`SELECT p1_completed FROM importer_work_lifecycle WHERE work_id=$1`, [focusWork])).rows[0].p1_completed).toBe(true);
   });
 
   it('publishes inline atomically on the worker hot path without creating an intermediate PUBLISH task', async () => {
