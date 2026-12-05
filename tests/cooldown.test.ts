@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ImporterEngine } from '../src/core/engine.js';
@@ -26,7 +27,7 @@ describe('Source Status Lifecycle & Persistent COOLDOWN', () => {
   const botUserId = '00000000-0000-0000-0000-000000000001';
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -62,7 +63,7 @@ describe('Source Status Lifecycle & Persistent COOLDOWN', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const migrationFiles = readdirSync(mangaMigrationsDir).filter((f) => f.endsWith('.sql')).sort();
     for (const f of migrationFiles) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8')
@@ -74,7 +75,7 @@ describe('Source Status Lifecycle & Persistent COOLDOWN', () => {
     await db.exec(readFileSync(resolve('migrations/002_importer_sources_status.sql'), 'utf8'));
     await db.exec(readFileSync(resolve('migrations/003_importer_sort_key_and_concurrency.sql'), 'utf8'));
 
-    await db.query(`insert into auth.users (id, email, email_confirmed_at) values ($1, 'bot@projectnox.com', now())`, [botUserId]);
+    await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'bot@projectnox.com', now(), '{"username":"importer_test_bot"}'::jsonb)`, [botUserId]);
     await db.query(`update public.access_roles set role = 'ADMIN' where user_id = $1`, [botUserId]);
     await db.query(`insert into public.settings (key, value) values ('catalog_discovery_enabled', 'ENABLED') on conflict (key) do update set value = 'ENABLED'`);
 

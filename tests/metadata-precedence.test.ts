@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DeduplicationEngine } from '../src/core/deduplication.js';
@@ -15,7 +16,7 @@ describe('Metadata Precedence & Field-Level Provenance', () => {
   const memberUserId = '30000000-0000-4000-8000-000000000003';
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -33,7 +34,7 @@ describe('Metadata Precedence & Field-Level Provenance', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter((f) => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8').replace('create extension if not exists pgcrypto;', '')
@@ -47,13 +48,13 @@ describe('Metadata Precedence & Field-Level Provenance', () => {
     await db.exec(readFileSync(resolve('migrations/005_importer_page_provider_column.sql'), 'utf8'));
 
     // Create users with distinct roles
-    await db.query(`insert into auth.users (id, email, email_confirmed_at) values ($1, 'admin@projectnox.com', now())`, [adminUserId]);
+    await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'admin@projectnox.com', now(), '{"username":"importer_test_admin"}'::jsonb)`, [adminUserId]);
     await db.query(`insert into public.access_roles (user_id, role) values ($1, 'ADMIN') on conflict (user_id) do update set role = 'ADMIN'`, [adminUserId]);
 
-    await db.query(`insert into auth.users (id, email, email_confirmed_at) values ($1, 'editor@projectnox.com', now())`, [editorUserId]);
+    await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'editor@projectnox.com', now(), '{"username":"importer_test_editor"}'::jsonb)`, [editorUserId]);
     await db.query(`insert into public.access_roles (user_id, role) values ($1, 'EDITOR') on conflict (user_id) do update set role = 'EDITOR'`, [editorUserId]);
 
-    await db.query(`insert into auth.users (id, email, email_confirmed_at) values ($1, 'member@projectnox.com', now())`, [memberUserId]);
+    await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'member@projectnox.com', now(), '{"username":"importer_test_member"}'::jsonb)`, [memberUserId]);
     await db.query(`insert into public.access_roles (user_id, role) values ($1, 'USER') on conflict (user_id) do update set role = 'USER'`, [memberUserId]);
 
     // Construct mock Supabase client wrapping PGlite

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'fs';
 import { resolve } from 'path';
 import { PublicationBarrier } from '../src/core/publication.js';
@@ -10,7 +11,7 @@ describe('Project Nox — Definitive Releases Rule (Casos A a G)', () => {
   const botUserId = '732fbe87-5040-41fb-9983-0aedb2af44c8';
 
   beforeEach(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -28,7 +29,7 @@ describe('Project Nox — Definitive Releases Rule (Casos A a G)', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter(f => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8')
@@ -52,7 +53,7 @@ describe('Project Nox — Definitive Releases Rule (Casos A a G)', () => {
         await db.exec(`ALTER TABLE public.chapters ADD COLUMN IF NOT EXISTS is_fresh_release boolean DEFAULT false;`);
     await db.exec(readFileSync(resolve('migrations/20260921133000_fix_releases_and_triggers.sql'), 'utf8'));
 
-    await db.query(`insert into auth.users (id, email, email_confirmed_at) values ($1, 'bot@projectnox.com', now())`, [botUserId]);
+    await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'bot@projectnox.com', now(), '{"username":"importer_test_bot"}'::jsonb)`, [botUserId]);
     await db.query(`insert into public.access_roles (user_id, role) values ($1, 'ADMIN') on conflict (user_id) do update set role = 'ADMIN'`, [botUserId]);
   });
 

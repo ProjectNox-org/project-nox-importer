@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DeduplicationEngine, ADULT_SOURCES } from '../src/core/deduplication.js';
@@ -11,7 +12,7 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
   let engine: DeduplicationEngine;
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -29,7 +30,7 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter(f => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8')
@@ -52,15 +53,16 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
       on conflict (id) do nothing;
     `);
 
-    // Insert canonical tags
+    // Insert canonical tags. B-097: '+18'/'Adulto' are aliases that the site trigger
+    // (20261001010000_taxonomy_adult_canonicalization) folds into 'Adulto (+18)', and that trigger
+    // rejects a second term with an existing name, so seed only terms the site migrations lack.
     await db.exec(`
-      insert into public.tags (id, name, slug, kind) values
-        (gen_random_uuid(), '+18', '18', 'TAG'),
-        (gen_random_uuid(), 'Adulto', 'adulto', 'GENRE'),
-        (gen_random_uuid(), 'Adulto (+18)', 'adulto-18', 'GENRE'),
-        (gen_random_uuid(), 'Pornhwa', 'pornhwa', 'TAG'),
-        (gen_random_uuid(), 'Romance', 'romance', 'GENRE')
-      on conflict do nothing;
+      insert into public.tags (id, name, slug, kind)
+      select gen_random_uuid(), v.name, v.slug, v.kind from (values
+        ('Adulto (+18)', 'adulto-18', 'GENRE'),
+        ('Pornhwa', 'pornhwa', 'TAG'),
+        ('Romance', 'romance', 'GENRE')) as v(name, slug, kind)
+      where not exists (select 1 from public.tags t where lower(t.name) = lower(v.name) or t.slug = v.slug);
     `);
 
     supabaseMock = {
