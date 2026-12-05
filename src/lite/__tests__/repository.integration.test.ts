@@ -2582,7 +2582,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_chapter_sources`)).rows[0].count).toBe(0);
   });
 
-  it('claims strict STAFF > P0 > P1 > P2 priority immediately after a panel request', async () => {
+  it('claims strict P0 > STAFF > P1 > P2 priority immediately after a panel request', async () => { // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.p1a, workKey: `work:${ids.p1a}`, priority: 'P1', idempotencyKey: 'p1' });
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.p0, workKey: `work:${ids.p0}`, priority: 'P0', idempotencyKey: 'p0' });
     await repo.enqueue({ taskType: 'DISCOVER', workKey: 'source:source-a:page:1', priority: 'P2', idempotencyKey: 'p2' });
@@ -2590,12 +2590,12 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.staff]);
 
     const first = await repo.claim('worker-a', 120);
-    expect(first?.idempotencyKey).toBe('staff');
-    expect(first?.priority).toBe('STAFF');
+    expect(first?.idempotencyKey).toBe('p0'); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await repo.finish(first!, 'worker-a', { state: 'DONE' });
 
     const second = await repo.claim('worker-a', 120);
-    expect(second?.idempotencyKey).toBe('p0');
+    expect(second?.idempotencyKey).toBe('staff');
+    expect(second?.priority).toBe('STAFF'); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await repo.finish(second!, 'worker-a', { state: 'DONE' });
     const third = await repo.claim('worker-a', 120);
     expect(third?.idempotencyKey).toBe('p1');
@@ -2637,7 +2637,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`UPDATE importer_staff_requests SET status='CANCELLED' WHERE work_id=$1 AND status='QUEUED'`, [ids.staff]);
     // One active row remains, so finishing a running STAFF task must retain it.
     await repo.finish(staff!, 'staff-worker', { state: 'RETRY_WAIT' });
-    expect((await db.query(`SELECT priority FROM importer_lite_tasks WHERE id=$1`, [staff!.id])).rows[0].priority).toBe(0);
+    expect((await db.query(`SELECT priority FROM importer_lite_tasks WHERE id=$1`, [staff!.id])).rows[0].priority).toBe(1); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await db.query(`UPDATE importer_staff_requests SET status='CANCELLED' WHERE work_id=$1`, [ids.staff]);
     expect((await db.query(`SELECT priority,base_priority FROM importer_lite_tasks WHERE id=$1`, [staff!.id])).rows[0])
       .toEqual({ priority: 2, base_priority: 2 });
@@ -2766,7 +2766,7 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     expect((await db.query(`SELECT priority,base_priority FROM importer_lite_tasks
       WHERE idempotency_key='lite:chapter:' || $1 || ':pt-br|default|chapter|2|-'`, [ids.p1a])).rows[0])
-      .toEqual({ priority: 1, base_priority: 1 });
+      .toEqual({ priority: 0, base_priority: 0 }); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     expect((await db.query(`SELECT monitoring,state FROM importer_lite_tasks WHERE id=$1`, [watch!.id])).rows[0])
       .toMatchObject({ monitoring: true, state: 'RETRY_WAIT' });
   });
@@ -4091,7 +4091,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     const publish = await db.query(`SELECT priority,base_priority,payload->>'importTaskId' AS import_task_id,
       payload->>'source' AS source,payload->>'chapterId' AS chapter_id,payload->'mediaIds' AS media_ids
       FROM importer_lite_tasks WHERE idempotency_key=$1`, [`lite:publish:${ids.p1a}:${key}`]);
-    expect(publish.rows).toEqual([expect.objectContaining({ priority: 0, base_priority: 2, import_task_id: task!.id,
+    expect(publish.rows).toEqual([expect.objectContaining({ priority: 1, base_priority: 2, import_task_id: task!.id, // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
       source: 'source-a', chapter_id: ids.chapter, media_ids: [ids.page] })]);
     expect((await db.query(`SELECT health,consecutive_failures FROM importer_lite_source_health WHERE source='source-a'`)).rows[0])
       .toMatchObject({ health: 'HEALTHY', consecutive_failures: 0 });
@@ -4595,7 +4595,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     (runtime as any).dedupe = { resolveWork: async () => ({ workId: ids.p1a, status: 'CONFIRMED_EXISTING' }) };
     await (runtime as any).catalog(task, 'monitor');
     const created = await db.query(`SELECT priority,base_priority FROM importer_lite_tasks WHERE idempotency_key='lite:chapter:' || $1 || ':pt-br|default|chapter|2|-'`, [ids.p1a]);
-    expect(created.rows[0]).toEqual({ priority: 1, base_priority: 1 });
+    expect(created.rows[0]).toEqual({ priority: 0, base_priority: 0 }); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
   });
 
   it('repairs only manifest-proven historical gaps and preserves textual chapter identities', async () => {
@@ -4835,7 +4835,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     await (runtime as any).catalog(watch, 'p0-monitor');
     expect((await db.query(`SELECT priority,base_priority FROM importer_lite_tasks
       WHERE idempotency_key='lite:chapter:' || $1 || ':pt-br|default|chapter|11|-'`, [ids.p1a])).rows[0])
-      .toEqual({ priority: 1, base_priority: 1 });
+      .toEqual({ priority: 0, base_priority: 0 }); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     expect((await db.query(`SELECT state,priority,base_priority,monitoring,checkpoint->>'lastNewReleaseCount' AS releases
       FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0])
       .toEqual({ state: 'RETRY_WAIT', priority: 3, base_priority: 3, monitoring: true, releases: '1' });
@@ -4880,7 +4880,7 @@ describe('LiteRepository against the additive Lite migration', () => {
         'lite:chapter:' || $1 || ':pt-br|default|chapter|101|-') ORDER BY display_number`, [ids.p1a]);
     expect(priorities.rows).toEqual([
       { display_number: '10', priority: 2, base_priority: 2 },
-      { display_number: '101', priority: 1, base_priority: 1 },
+      { display_number: '101', priority: 0, base_priority: 0 }, // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     ]);
   });
 
