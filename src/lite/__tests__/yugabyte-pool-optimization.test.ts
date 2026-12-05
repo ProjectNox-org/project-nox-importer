@@ -228,7 +228,10 @@ describe('YugabyteDB pool & query optimization invariants', () => {
     });
 
     const retries = queries.find((sql) => sql.includes("monitoring=false AND next_run_at<=now()"));
-    expect(retries).toContain('IndexScan(importer_lite_tasks importer_lite_tasks_generic_retry_due_idx)');
+    // B-097: #1077 (15c0b5a4) promotes due retries by priority first; the (monitoring,next_run_at)
+    // index hint was removed on purpose because it cannot serve that order.
+    expect(retries).toContain('ORDER BY priority ASC, next_run_at ASC');
+    expect(retries).not.toContain('IndexScan(importer_lite_tasks importer_lite_tasks_generic_retry_due_idx)');
 
     const dueMonitors = queries.find((sql) => sql.includes('WITH blocked_sources AS MATERIALIZED'));
     expect(dueMonitors).toContain('IndexScan(t importer_lite_tasks_generic_retry_due_idx)');
