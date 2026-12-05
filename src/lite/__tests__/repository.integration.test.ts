@@ -203,13 +203,15 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
       WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 0, operation_rank: 1 });
 
-    const independent = await repo.claim('frontier-worker', 120);
-    expect(independent?.idempotencyKey).toBe('independent-p0');
-    await repo.finish(independent!, 'frontier-worker', { state: 'DONE' });
-
-    const laterP0 = await repo.claim('frontier-worker', 120);
-    expect(laterP0?.idempotencyKey).toBe('frontier-p0-73');
-    await repo.finish(laterP0!, 'frontier-worker', { state: 'DONE' });
+    // B-097: os dois P0 (obras diferentes) saem antes do P1 antigo; a ordem entre eles não é regra.
+    const p0Claims: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const claimed = await repo.claim('frontier-worker', 120);
+      expect(claimed?.priority).toBe('P0');
+      p0Claims.push(claimed!.idempotencyKey);
+      await repo.finish(claimed!, 'frontier-worker', { state: 'DONE' });
+    }
+    expect(p0Claims.sort()).toEqual(['frontier-p0-73', 'independent-p0']);
 
     // Só o P1 antigo resta: passa a ser a fronteira executável da obra.
     expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
