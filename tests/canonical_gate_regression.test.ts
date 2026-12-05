@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { matchWorkCandidate } from '../src/core/matching.js';
@@ -12,7 +13,7 @@ describe('Canonical Gate Regression Suite (Section 35 Mandatory Cases)', () => {
   let engine: DeduplicationEngine;
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -30,7 +31,7 @@ describe('Canonical Gate Regression Suite (Section 35 Mandatory Cases)', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter(f => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8')

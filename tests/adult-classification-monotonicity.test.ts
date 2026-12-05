@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DeduplicationEngine, ADULT_SOURCES } from '../src/core/deduplication.js';
@@ -11,7 +12,7 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
   let engine: DeduplicationEngine;
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -29,7 +30,7 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter(f => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8')
@@ -52,15 +53,16 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
       on conflict (id) do nothing;
     `);
 
-    // Insert canonical tags
+    // Insert canonical tags. B-097: '+18'/'Adulto' are aliases that the site trigger
+    // (20261001010000_taxonomy_adult_canonicalization) folds into 'Adulto (+18)', and that trigger
+    // rejects a second term with an existing name, so seed only terms the site migrations lack.
     await db.exec(`
-      insert into public.tags (id, name, slug, kind) values
-        (gen_random_uuid(), '+18', '18', 'TAG'),
-        (gen_random_uuid(), 'Adulto', 'adulto', 'GENRE'),
-        (gen_random_uuid(), 'Adulto (+18)', 'adulto-18', 'GENRE'),
-        (gen_random_uuid(), 'Pornhwa', 'pornhwa', 'TAG'),
-        (gen_random_uuid(), 'Romance', 'romance', 'GENRE')
-      on conflict do nothing;
+      insert into public.tags (id, name, slug, kind)
+      select gen_random_uuid(), v.name, v.slug, v.kind from (values
+        ('Adulto (+18)', 'adulto-18', 'GENRE'),
+        ('Pornhwa', 'pornhwa', 'TAG'),
+        ('Romance', 'romance', 'GENRE')) as v(name, slug, kind)
+      where not exists (select 1 from public.tags t where lower(t.name) = lower(v.name) or t.slug = v.slug);
     `);
 
     supabaseMock = {
@@ -222,7 +224,8 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
     for (const src of required) {
       expect(ADULT_SOURCES.has(src)).toBe(true);
     }
-    expect(ADULT_SOURCES.size).toBe(4);
+    // B-097: ADULT_SOURCES é alias de ADULT_ONLY_SOURCES (20 itens) (58d23a59 sem PR)
+    expect(ADULT_SOURCES.size).toBe(20);
   });
 
   it('automatically classifies works from adult sources as ADULT_18 with age_rating >= 18 and provenance', async () => {
@@ -252,15 +255,16 @@ describe('Adult Classification & Monotonicity Guarantee', () => {
     expect(mapping.metadata.adult_source).toBe(true);
     expect(mapping.metadata.adult_source_id).toBe('hanamiheaven');
 
-    // Confirm canonical tags attached
+    // Confirm tags are NOT inferred from source/kind (only explicit provider genres)
     const dbWorkTags = await db.query(`
       select t.slug, t.name from public.work_tags wt
       join public.tags t on wt.tag_id = t.id
       where wt.work_id = $1
     `, [res.workId]);
     const tagSlugs = dbWorkTags.rows.map((r: any) => r.slug);
-    expect(tagSlugs).toContain('adulto-18');
-    expect(tagSlugs).toContain('pornhwa'); // Because kind is MANHWA
+    // B-097: tags só vêm de gêneros explícitos do provedor; nunca inferidas por fonte/kind (18244343 1f3de029 sem PR)
+    expect(tagSlugs).not.toContain('adulto-18');
+    expect(tagSlugs).not.toContain('pornhwa');
     expect(tagSlugs).not.toContain('18');
     expect(tagSlugs).not.toContain('adulto');
   });

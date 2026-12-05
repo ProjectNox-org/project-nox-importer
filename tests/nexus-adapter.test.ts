@@ -1,18 +1,20 @@
 import { describe, it, expect } from 'vitest';
 import { NexusAdapter } from '../src/sources/nexus/nexus-adapter.js';
 import { HostRateLimiter } from '../src/core/rate-limiter.js';
+// B-097: nexus-adapter.ts:226/321 exige work id UUID (c8eac216 #1023)
+const WORK_ID = '6f1c2a4e-1b2d-4c3e-9f80-123456789abc';
 
 describe('NexusAdapter', () => {
   it('parses work details and maps types and statuses', async () => {
     const mockTransport: typeof fetch = async (url, init) => {
       const urlStr = url.toString();
-      if (urlStr.includes('/works?id=eq.nx-1')) {
+      if (urlStr.includes('/works?id=eq.'+WORK_ID)) {
         return {
           ok: true,
           status: 200,
           json: async () => [
             {
-              id: 'nx-1',
+              id: WORK_ID,
               title: 'Super Returner',
               slug: 'super-returner',
               cover_url: 'https://cdn.nexusmangas.com/works/nx-1/cover.webp',
@@ -33,7 +35,7 @@ describe('NexusAdapter', () => {
     };
 
     const adapter = new NexusAdapter(new HostRateLimiter(100), mockTransport);
-    const details = await adapter.fetchWorkDetails('nx-1');
+    const details = await adapter.fetchWorkDetails(WORK_ID);
 
     expect(details.title).toBe('Super Returner');
     expect(details.kind).toBe('MANHWA');
@@ -45,7 +47,7 @@ describe('NexusAdapter', () => {
 
   it('fetches chapter list and parses chapter numbers', async () => {
     const mockTransport: typeof fetch = async (url) => {
-      if (url.toString().includes('/chapters?work_id=eq.nx-1')) {
+      if (url.toString().includes('/chapters?work_id=eq.'+WORK_ID)) {
         return {
           ok: true,
           status: 200,
@@ -59,7 +61,7 @@ describe('NexusAdapter', () => {
     };
 
     const adapter = new NexusAdapter(new HostRateLimiter(100), mockTransport);
-    const chapters = await adapter.fetchChapters('nx-1');
+    const chapters = await adapter.fetchChapters(WORK_ID);
 
     expect(chapters.length).toBe(2);
     expect(chapters[0].number).toBe(1);

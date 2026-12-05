@@ -638,7 +638,8 @@ export class LiteExecutor {
     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
     const idleWorkers = Math.max(0, this.effectiveChapterAdmissionCap - totalActive);
     if (idleWorkers < 2) return baseCap;
-    return Math.min(fairCap, baseCap + Math.min(3, idleWorkers - 1));
+    // B-097: a expansão nunca passa do teto efetivo de admissão (uma fonte não tem mais assentos que o total).
+    return Math.min(fairCap, this.effectiveChapterAdmissionCap, baseCap + Math.min(3, idleWorkers - 1));
   }
 
   public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {

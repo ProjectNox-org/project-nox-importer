@@ -42,7 +42,8 @@ function createP2SlotRuntime(claimSpy: ReturnType<typeof vi.fn>, enqueueSpy: Ret
     logger: new Logger('TestP2PacedSlot'),
     queue: {
       hasExecutableOrRecoverableP1Backlog: async () => ({ pending: true, reason: 'P1_RUNNING' }),
-      getP1FocusGroupSnapshot: () => ({ refreshedAt: new Date().toISOString(), targetSize: 10, focusWorkCount: 10 }),
+      // B-097: a full focus group includes the adult pool (14), else runtime sees an adult deficit (17a204a6 #1111).
+      getP1FocusGroupSnapshot: () => ({ refreshedAt: new Date().toISOString(), targetSize: 10, focusWorkCount: 10, adultFocusPoolSize: 14 }),
       sourcePolicy: async () => ({ runnable: true, catalogDiscoveryEnabled: true, syncIntervalMs: 300_000, status: 'ACTIVE', cooldownUntil: null }),
       claimNewWorkCatalog: claimSpy,
       claimDueDiscovery: vi.fn().mockResolvedValue({

@@ -298,7 +298,8 @@ describe('Segment 01/24 Remediation Regressions', () => {
   });
 
   it('never admits P1-B adult works into focus ahead of available P1-A slow adult works', async () => {
-    const p1aSlowAdult = ['mangotoons', 'mangaflix', 'hipercool'].flatMap((src, sIdx) =>
+    // B-097: hanamiheaven replaces mangotoons, which is capped at 2 seats since f87f0868 (#1112) and would no longer be "available P1-A".
+    const p1aSlowAdult = ['hanamiheaven', 'mangaflix', 'hipercool'].flatMap((src, sIdx) =>
       Array.from({ length: 4 }, (_, idx) => ({
         work_key: `work:00000000-0000-4000-8000-00000000b${sIdx}${idx}0`,
         work_id: `00000000-0000-4000-8000-00000000b${sIdx}${idx}0`,
@@ -351,7 +352,7 @@ describe('Segment 01/24 Remediation Regressions', () => {
       targetSize: 24,
       maxPerSource: 2,
       categoryCaps: { normal: 12, adult: 12 },
-      sourceTiers: new Map([['mangotoons', 'SLOW'], ['mangaflix', 'SLOW'], ['hipercool', 'SLOW']]),
+      sourceTiers: new Map([['hanamiheaven', 'SLOW'], ['mangaflix', 'SLOW'], ['hipercool', 'SLOW']]),
     });
     expect(snap.focusSources.nhentaibr || 0).toBe(0);
     expect(snap.focusContentRatings.ADULT_18).toBe(12);
@@ -421,7 +422,8 @@ describe('Segment 01/24 Remediation Regressions', () => {
   });
 
   it('excludes degraded adult sources in Pass 3 and never overflows normal above cap while healthy adult works remain', async () => {
-    const healthyAdult = ['mangotoons', 'mangaflix', 'pizzariascan', 'imperiodabritannia'].flatMap((src, sIdx) =>
+    // B-097: hipercool replaces mangotoons (capped at 2 seats since f87f0868 #1112) so 12 healthy adult works stay selectable.
+    const healthyAdult = ['hipercool', 'mangaflix', 'pizzariascan', 'imperiodabritannia'].flatMap((src, sIdx) =>
       Array.from({ length: 3 }, (_, idx) => ({
         work_key: `work:00000000-0000-4000-8000-000000001${sIdx}${idx}0`,
         work_id: `00000000-0000-4000-8000-000000001${sIdx}${idx}0`,
@@ -476,7 +478,7 @@ describe('Segment 01/24 Remediation Regressions', () => {
       targetSize: 24,
       maxPerSource: 2,
       categoryCaps: { normal: 12, adult: 12 },
-      sourceTiers: new Map([['mangotoons', 'SLOW'], ['mangaflix', 'SLOW']]),
+      sourceTiers: new Map([['hipercool', 'SLOW'], ['mangaflix', 'SLOW']]),
     });
     expect(snap.focusSources.littletyrant || 0).toBe(0);
     expect(snap.focusSources.nocturnesummer || 0).toBe(0);
@@ -804,7 +806,8 @@ describe('Segment 01/24 Remediation Regressions', () => {
     });
     expect(coldSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
     expect(coldSnap.focusSources.mangaflix || 0).toBeGreaterThanOrEqual(4);
-    expect(coldSnap.focusSources.mangotoons || 0).toBeGreaterThanOrEqual(4);
+    // B-097: rate-limited mangotoons is capped at 2 focus seats (f87f0868 #1112).
+    expect(coldSnap.focusSources.mangotoons || 0).toBe(2);
 
     // Reproduce exact production bug: 20 manhastro ADULT + 30 NORMAL works when ADULT supply < 18 after manhastro<=3 cap.
     // Pass 4 must NOT freeze focusWorkCount at 21 due to phantom capped manhastro in oppHasHealthyNow!
@@ -821,7 +824,8 @@ describe('Segment 01/24 Remediation Regressions', () => {
         healthy_runnable_sources: ['manhastro'],
         has_recorded_routes: true,
       })),
-      ...['covenscan', 'mangotoons', 'mangaflix', 'imperiodabritannia', 'nexus'].flatMap((src, sIdx) =>
+      // B-097: taimumangas replaces mangotoons (2-seat rate-limit cap since f87f0868 #1112) so admissible supply still reaches 36.
+      ...['covenscan', 'taimumangas', 'mangaflix', 'imperiodabritannia', 'nexus'].flatMap((src, sIdx) =>
         Array.from({ length: 7 }, (_, idx) => ({
           work_key: `work:00000000-0000-4000-d000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
           work_id: `00000000-0000-4000-d000-${String(sIdx * 10 + idx).padStart(12, '0')}`,
@@ -846,7 +850,8 @@ describe('Segment 01/24 Remediation Regressions', () => {
       maxPerSource: 2,
       categoryCaps: { normal: 18, adult: 18 },
     });
-    expect(phantomSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
+    // B-097: healthy ADULT_18 manhastro ceiling is max(6, ceil(36*0.22)) = 8 since f87f0868 (#1112, adult P1 catalog priority).
+    expect(phantomSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(8);
     expect(phantomSnap.focusWorkCount).toBe(36);
   });
 

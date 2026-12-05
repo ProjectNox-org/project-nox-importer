@@ -52,7 +52,7 @@ describe('Importer Database Schema & Atomic Lease Locks', () => {
     `);
 
     // Load base manga schema migrations from project-nox-manga
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const migrationFiles = readdirSync(mangaMigrationsDir)
       .filter(f => f.endsWith('.sql'))
       .sort();

@@ -28,6 +28,24 @@ jobs:
           YUGABYTE_PASSWORD: test-ci-placeholder-password
         run: npx vitest run tests/auto-heal-watchdog.test.ts
 
+      # Schema suites apply the site's Supabase migrations before the Importer's (B-097).
+      - name: Checkout site migrations
+        uses: actions/checkout@v4
+        with:
+          repository: ProjectNox-org/project-nox-manga
+          path: .ci/project-nox-manga
+          sparse-checkout: supabase/migrations
+
+      # cover-vision-inspector.test.ts roda OCR real (por+eng).
+      - name: Install tesseract
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-por tesseract-ocr-eng
+
+      - name: Run full test suite
+        env:
+          YUGABYTE_PASSWORD: test-ci-placeholder-password
+          NOX_MANGA_MIGRATIONS_DIR: .ci/project-nox-manga/supabase/migrations
+        run: npm test
+
       - name: Check for stale build artifacts
         run: |
           if [ -n "$(git status --porcelain build/ ':!build/BUILD_ID')" ]; then

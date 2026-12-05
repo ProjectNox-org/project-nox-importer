@@ -423,12 +423,14 @@ describe('V7 Metadata & Lockstep Auditor Definitive Suite', () => {
     // The Lite media path cannot issue more than 24 global page downloads,
     // and metadata remains bounded. Eight workers retain DNS/file capacity
     // without the observed retained native RSS in 512 MiB.
-    expect(discloudCfg).toContain('UV_THREADPOOL_SIZE=8');
+    // B-097: discloud.config fixa UV_THREADPOOL_SIZE=6 (9abbe05d #1007)
+    expect(discloudCfg).toContain('UV_THREADPOOL_SIZE=6');
     expect(discloudCfg).toContain('MALLOC_ARENA_MAX=1');
     // Discloud may run the package start script for a Node build. Keep it
     // equivalent to START so a valid deployment never silently loses the
     // allocator/GC guardrails that bound media RSS.
-    expect(packageJson.scripts.start).toContain('UV_THREADPOOL_SIZE=8');
+    // B-097: package.json start também usa UV_THREADPOOL_SIZE=6 (9abbe05d #1007)
+    expect(packageJson.scripts.start).toContain('UV_THREADPOOL_SIZE=6');
     expect(packageJson.scripts.start).toContain('MALLOC_ARENA_MAX=1');
     expect(packageJson.scripts.start).toContain('--expose-gc');
 
@@ -451,8 +453,9 @@ describe('V7 Metadata & Lockstep Auditor Definitive Suite', () => {
     const repoSrc = readFileSync(resolve(__dirname, '../src/lite/repository.ts'), 'utf-8');
     expect(repoSrc).toContain('isMetadataTask');
     expect(repoSrc).toContain('task.payload?.metadataEnrichmentVersion === 7');
-    expect(repoSrc).toContain('isMetadataTask ? this.sourceMetadataDb : this.db');
-    expect(repoSrc).toContain('if (result.rowCount === 1 && !isMetadataTask)');
+    // B-097: finish() agora usa useIsolatedFastFinish (repository.ts:5833-5836,5868; 929cdf8a sem PR)
+    expect(repoSrc).toContain('const dbToUse = useIsolatedFastFinish ? (this.sourceMetadataDb || this.db) : this.db;');
+    expect(repoSrc).toContain('if (result.rowCount === 1 && !useIsolatedFastFinish)');
   });
 
   it('22. pool balancing and RETRY_WAIT head-of-queue priority prevent pool starvation and task backlog', () => {
@@ -462,7 +465,8 @@ describe('V7 Metadata & Lockstep Auditor Definitive Suite', () => {
 
     const runtimeSrc = readFileSync(resolve(__dirname, '../src/lite/runtime.ts'), 'utf-8');
     expect(runtimeSrc).toContain('getAvailablePool');
-    expect(runtimeSrc).toContain('Date.now() - 3600_000');
+    // B-097: cross-source discovery resumes in durable bounded turns, not by back-dating to the queue head (cdc22fc1).
+    expect(runtimeSrc).toContain('nextRunAt: new Date(Date.now() + CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS)');
     expect(runtimeSrc).toContain('Math.min(next.persistenceCapacity ?? 4, 4)');
   });
 });

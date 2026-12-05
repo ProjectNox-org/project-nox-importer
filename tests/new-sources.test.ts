@@ -41,6 +41,19 @@ describe('New PT-BR Sources Registration & Concurrency', () => {
   });
 
   it('defines valid concurrency limits for all new sources', () => {
+    // B-097: maxChapters exatos vigentes em src/core/concurrency.ts (88a7aab4 e demais limites ramp, sem PR)
+    const expectedMaxChapters: Record<string, number> = {
+      taimumangas: 10,
+      euphoriascan: 2,
+      fleurblanche: 5,
+      littletyrant: 2,
+      mangalivreto: 3,
+      montetai: 3,
+      nebulosascan: 2,
+      nocturnesummer: 5,
+      tankouhentai: 6,
+      cafecomyaoi: 2,
+    };
     const expectedNewSources = [
       'taimumangas',
       'euphoriascan',
@@ -58,7 +71,7 @@ describe('New PT-BR Sources Registration & Concurrency', () => {
       const limit = SOURCE_CONCURRENCY_LIMITS[sourceId];
       expect(limit).toBeDefined();
       expect(limit.maxChapters).toBeGreaterThanOrEqual(1);
-      expect(limit.maxChapters).toBeLessThanOrEqual(4);
+      expect(limit.maxChapters).toBe(expectedMaxChapters[sourceId]);
       expect(limit.maxPagesPerChapter).toBeGreaterThanOrEqual(4);
     }
   });

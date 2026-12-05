@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { RetryPolicy } from '../src/core/retry-policy.js';
@@ -11,7 +12,7 @@ describe('Persistent Jobs & Absolute Priority Guarantees', () => {
   const editorId = '00000000-0000-0000-0000-000000000001';
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
     await db.exec(`
       create role anon;
       create role authenticated;
@@ -26,7 +27,7 @@ describe('Persistent Jobs & Absolute Priority Guarantees', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter((f) => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8')
@@ -41,8 +42,8 @@ describe('Persistent Jobs & Absolute Priority Guarantees', () => {
 
     // Set up editor user in auth and access_roles
     await db.query(`
-      insert into auth.users (id, email, email_confirmed_at)
-      values ($1, 'editor@nox.test', now())
+      insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data)
+      values ($1, 'editor@nox.test', now(), '{"username":"importer_test_editor"}'::jsonb)
       on conflict (id) do update set email_confirmed_at = now()
     `, [editorId]);
 
