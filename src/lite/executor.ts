@@ -1494,7 +1494,7 @@ export class LiteExecutor {
         // B-122: the canonical identity may resolve to a chapter another origin owns (a Scan draft or a
         // Scan-published chapter). importer_replace_pages would refuse it only after every page was
         // downloaded and uploaded, so stop here, before any media work, and do not retry.
-        const owner = await this.db.query<{ origin: string | null }>('SELECT origin FROM chapters WHERE id=$1::uuid', [chapterId]);
+        const owner = await this.db.query<{ origin: string | null }>('SELECT upper(origin) AS origin FROM chapters WHERE id=$1::uuid', [chapterId]);
         if (owner.rows[0] && owner.rows[0].origin !== 'IMPORTER') {
           throw new Error(`CHAPTER_OWNED_BY_OTHER_ORIGIN: ${owner.rows[0].origin}`);
         }
