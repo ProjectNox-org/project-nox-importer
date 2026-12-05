@@ -14,42 +14,9 @@ import { DUPLICATE_CANONICAL_BATCH_REASON, LiteRepository } from '../repository.
 import type { SourceRegistry } from '../../sources/registry.js';
 import type { StorageProvider } from '../../storage/provider.js';
 
-const migration = readFileSync(resolve(process.cwd(), 'migrations/20261010090000_importer_lite_v2.sql'), 'utf8');
-const readerMigration = readFileSync(resolve(process.cwd(), 'migrations/20260914171000_atomic_reader_repair.sql'), 'utf8');
-const fairHistoricalP1Migration = readFileSync(resolve(process.cwd(), 'migrations/20261012083000_lite_fair_historical_p1_catalog.sql'), 'utf8');
-const deferHealthyP1CatalogMigration = readFileSync(resolve(process.cwd(), 'migrations/20261013040000_lite_defer_healthy_p1_catalog.sql'), 'utf8');
-const manifestGapRepairIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014031500_lite_manifest_gap_repair_index.sql'), 'utf8');
-const orderedManifestClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014090000_lite_claim_manifest_chapters_in_order.sql'), 'utf8');
-const manifestOrderBeforeRetryMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014091500_lite_claim_manifest_order_before_retry.sql'), 'utf8');
-const sameWorkGapPriorityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014190000_lite_prioritize_recoverable_same_work_gaps.sql'), 'utf8');
-const sourceMetadataRefetchMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014180000_metadata_source_refetch.sql'), 'utf8');
-const sourceMetadataRefetchIndexesMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014181500_metadata_source_refetch_indexes.sql'), 'utf8');
-const sourceMetadataRefetchClaimIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261016221500_metadata_refetch_claim_idx.sql'), 'utf8');
-const sourceMetadataExpiredLeaseClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261019110000_claim_expired_source_metadata_lease.sql'), 'utf8');
-const metadataProductMetricsMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015043000_metadata_product_activation_metrics.sql'), 'utf8');
-const sourceMetadataProbeCursorMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015060000_metadata_source_probe_cursor.sql'), 'utf8');
-const publicPresentationAdmissionMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015194000_lite_public_presentation_admission.sql'), 'utf8');
-const zeroDecimalChapterIdentityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015223000_canonical_zero_decimal_chapters.sql'), 'utf8');
-const presentableUnpublishedAdmissionMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015230000_lite_admit_presentable_unpublished_work.sql'), 'utf8');
-const newWorkCatalogLaneMigration = readFileSync(resolve(process.cwd(), 'migrations/20261016070000_lite_new_work_catalog_lane.sql'), 'utf8');
-const runnableNewWorkCatalogLaneMigration = readFileSync(resolve(process.cwd(), 'migrations/20261016074500_lite_new_work_catalog_runnable_source.sql'), 'utf8');
-const fairReadyWorkClaimIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261018213000_lite_ready_work_fair_claim_idx.sql'), 'utf8');
-const v4ActiveWorkIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261019021500_lite_v4_active_work_index.sql'), 'utf8');
-const multiWorkClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025044500_multi_work_claim_loop_and_concurrency_unblock.sql'), 'utf8');
-const boundedClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025063000_bound_claim_probe_and_metadata_pool.sql'), 'utf8');
-const sourceCooldownDueIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025070000_lite_source_cooldown_due_index.sql'), 'utf8');
-const progressSnapshotIndexesMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025073000_lite_progress_snapshot_indexes.sql'), 'utf8');
-const earliestPendingChapterClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261026053000_lite_claim_earliest_pending_chapter.sql'), 'utf8');
-const readyWorkCanonicalFrontierMigration = readFileSync(resolve(process.cwd(), 'migrations/20261028043000_lite_ready_work_canonical_frontier.sql'), 'utf8');
-const p1FocusGroupsAndFrontierFixMigration = readFileSync(resolve(process.cwd(), 'migrations/20261028190000_lite_p1_focus_groups_and_frontier_fix.sql'), 'utf8');
-const claimFastChapterPassMigration = readFileSync(resolve(process.cwd(), 'migrations/20261028202000_lite_claim_fast_chapter_pass.sql'), 'utf8');
-const directPublishStoredProcedureMigration = readFileSync(resolve(process.cwd(), 'migrations/20261029170000_lite_direct_publish_stored_procedure.sql'), 'utf8');
-const optimizeYsqlCpuAndP0MonitorMigration = readFileSync(resolve(process.cwd(), 'migrations/20261031053000_optimize_ysql_cpu_and_p0_monitor.sql'), 'utf8');
-const extremeYsqlCpuAndIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261031163000_extreme_ysql_cpu_and_index_optimization.sql'), 'utf8');
-const fixReadyWorkPublishPriorityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261031210000_fix_ready_work_publish_priority.sql'), 'utf8');
-const progressUnpublishedIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261101010000_lite_progress_unpublished_index.sql'), 'utf8');
-const dropRedundantDoneTasksIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261101020000_drop_redundant_done_tasks_index.sql'), 'utf8');
-const optimizeSourceHealthConflictFilterMigration = readFileSync(resolve(process.cwd(), 'migrations/20261101030000_optimize_source_health_conflict_filter.sql'), 'utf8');
+
+// Schema real (PGlite) gerado por scripts/gen-test-schema.sh a partir de nox_prodclone (B-097).
+const schemaV3 = readFileSync(resolve(process.cwd(), 'src/lite/__tests__/fixtures/schema-v3.sql'), 'utf8');
 
 const ids = {
   staff: '00000000-0000-4000-8000-000000000001',
@@ -76,116 +43,23 @@ function poolFor(db: PGlite): Pick<Pool, 'query' | 'connect'> {
 
 async function createSchema(db: PGlite, options: { optionalRoles?: boolean } = {}): Promise<void> {
   const optionalRoles = options.optionalRoles ?? true;
+  await db.exec(`${optionalRoles ? 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;' : ''}`);
+  await db.exec(schemaV3);
   await db.exec(`
-    ${optionalRoles ? 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;' : ''}
-    CREATE TABLE works (
-      id uuid PRIMARY KEY, title text, slug text, cover_id uuid,
-      published boolean NOT NULL DEFAULT false, latest_chapter_published_at timestamptz,
-      status text NOT NULL DEFAULT 'ONGOING',
-      aliases text[] NOT NULL DEFAULT ARRAY[]::text[], views_total integer NOT NULL DEFAULT 0,
-      author text, artist text, synopsis text, description text, kind text, year integer,
-      updated_at timestamptz
-    );
-    CREATE TABLE chapters (
-      id uuid PRIMARY KEY, work_id uuid NOT NULL REFERENCES works(id), number numeric,
-      display_number text, canonical_chapter_key text, chapter_order_key text,
-      chapter_kind text, edition text, language text,
-      title text, origin text NOT NULL DEFAULT 'IMPORTER', published_at timestamptz,
-      is_fresh_release boolean NOT NULL DEFAULT false
-    );
-    CREATE UNIQUE INDEX chapters_work_canonical_chapter_key_uq
-      ON chapters(work_id,canonical_chapter_key) WHERE canonical_chapter_key IS NOT NULL;
-    CREATE TABLE media (
-      id uuid PRIMARY KEY, provider text, provider_key text, bot_reference text,
-      storage_shard_id uuid, mime text, width integer, height integer, bytes integer,
-      sha256 text, created_by uuid, storage_ready boolean NOT NULL DEFAULT false,
-      status text NOT NULL DEFAULT 'ACTIVE', purpose text, created_at timestamptz NOT NULL DEFAULT now()
-    );
-    CREATE TABLE pages (
-      chapter_id uuid NOT NULL REFERENCES chapters(id), position integer NOT NULL,
-      media_id uuid NOT NULL REFERENCES media(id), width integer, height integer,
-      UNIQUE(chapter_id, position)
-    );
-    CREATE TABLE importer_sources (
-      id text PRIMARY KEY, enabled boolean NOT NULL DEFAULT true,
-      status text NOT NULL DEFAULT 'ACTIVE', sync_interval_minutes integer NOT NULL DEFAULT 30,
-      cooldown_until timestamptz NULL,
-      catalog_discovery_enabled boolean NOT NULL DEFAULT true,
-      chapter_ingestion_enabled boolean NOT NULL DEFAULT true,
-      blocked_reason text NULL,
-      blocked_details jsonb NULL
-    );
-    CREATE TABLE importer_staff_requests (work_id uuid NOT NULL REFERENCES works(id), status text NOT NULL);
-    CREATE TABLE importer_chapter_mappings (
-      source text NOT NULL, source_chapter_id text NOT NULL, chapter_id uuid NULL REFERENCES chapters(id),
-      PRIMARY KEY(source,source_chapter_id)
-    );
-    CREATE TABLE importer_work_mappings (
-      id uuid PRIMARY KEY, source text NOT NULL, source_work_id text NOT NULL, work_id uuid,
-      source_slug text NOT NULL DEFAULT '', source_title text NOT NULL DEFAULT '',
-      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
-      sync_status text NOT NULL DEFAULT 'WAITING_ADMISSION', last_synced_at timestamptz NULL,
-      updated_at timestamptz NOT NULL DEFAULT now(),
-      UNIQUE(source,source_work_id)
-    );
-    CREATE TABLE tags (id uuid PRIMARY KEY DEFAULT '00000000-0000-4000-8000-000000000399', name text NOT NULL UNIQUE, slug text NOT NULL UNIQUE, kind text NOT NULL DEFAULT 'GENRE');
-    CREATE TABLE work_tags (work_id uuid NOT NULL, tag_id uuid NOT NULL, system_generated boolean NOT NULL DEFAULT true, UNIQUE(work_id,tag_id));
-    CREATE TABLE settings (key text PRIMARY KEY, value text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
-    CREATE TABLE importer_publication_events (
-      chapter_id uuid PRIMARY KEY, transition_at timestamptz NOT NULL, recorded_at timestamptz NOT NULL,
-      bucket_minute timestamptz NOT NULL, is_fresh_release boolean NOT NULL
-    );
-    INSERT INTO importer_sources (id) VALUES ('source-a'), ('source-b');
+    INSERT INTO importer_sources (id,name,base_url) VALUES ('source-a','source-a','https://source-a.test'), ('source-b','source-b','https://source-b.test');
     INSERT INTO works(id,title,slug) VALUES
       ('${ids.staff}','Staff','staff'), ('${ids.p0}','P0','p0'),
       ('${ids.p1a}','P1 A','p1-a'), ('${ids.p1b}','P1 B','p1-b'),
       ('${ids.publish}','Publish','publish');
     INSERT INTO chapters(id,work_id,number,title) VALUES
       ('${ids.chapter}','${ids.publish}',1,'Chapter 1');
-    INSERT INTO media(id,mime,width,height,bytes,sha256,storage_ready,status) VALUES
-      ('${ids.cover}','image/jpeg',600,900,2000,'cover-sha',true,'ACTIVE'),
-      ('${ids.page}','image/jpeg',800,1200,3000,'page-sha',true,'ACTIVE');
+    INSERT INTO media(id,provider,provider_key,mime,width,height,bytes,sha256,created_by,storage_ready,status) VALUES
+      ('${ids.cover}','test','cover','image/jpeg',600,900,2000,'cover-sha','${ids.staff}',true,'ACTIVE'),
+      ('${ids.page}','test','page','image/jpeg',800,1200,3000,'page-sha','${ids.staff}',true,'ACTIVE');
     -- Most catalog scenarios model already-presentable existing works. Tests
     -- for the catalog admission gate explicitly clear a cover instead.
     UPDATE works SET cover_id='${ids.cover}';
   `);
-  if (optionalRoles) await db.exec(readerMigration);
-  await db.exec(migration);
-  await db.exec(fairHistoricalP1Migration);
-  await db.exec(deferHealthyP1CatalogMigration);
-  await db.exec(manifestGapRepairIndexMigration);
-  await db.exec(orderedManifestClaimMigration);
-  await db.exec(manifestOrderBeforeRetryMigration);
-  await db.exec(sameWorkGapPriorityMigration);
-  await db.exec(sourceMetadataRefetchMigration);
-  await db.exec(sourceMetadataRefetchIndexesMigration);
-  await db.exec(sourceMetadataRefetchClaimIndexMigration);
-  await db.exec(sourceMetadataExpiredLeaseClaimMigration);
-  await db.exec(metadataProductMetricsMigration);
-  await db.exec(sourceMetadataProbeCursorMigration);
-  await db.exec(publicPresentationAdmissionMigration);
-  await db.exec(zeroDecimalChapterIdentityMigration);
-  await db.exec(presentableUnpublishedAdmissionMigration);
-  await db.exec(newWorkCatalogLaneMigration);
-  await db.exec(runnableNewWorkCatalogLaneMigration);
-  await db.exec(fairReadyWorkClaimIndexMigration);
-  await db.exec(v4ActiveWorkIndexMigration);
-  await db.exec(sourceCooldownDueIndexMigration);
-  await db.exec(progressSnapshotIndexesMigration);
-  await db.exec(earliestPendingChapterClaimMigration);
-  await db.exec(readyWorkCanonicalFrontierMigration);
-  await db.exec(p1FocusGroupsAndFrontierFixMigration);
-  await db.exec(claimFastChapterPassMigration);
-  await db.exec(directPublishStoredProcedureMigration);
-  await db.exec(optimizeYsqlCpuAndP0MonitorMigration);
-  // PGlite cannot implement Yugabyte's ybgin access method. Preserve the
-  // production migration and omit only that index in this local fixture.
-  await db.exec('ALTER TABLE works ADD COLUMN IF NOT EXISTS search_text text');
-  await db.exec(extremeYsqlCpuAndIndexMigration.replace(/CREATE INDEX IF NOT EXISTS idx_works_search_text_trgm\s+ON public\.works USING ybgin \(search_text gin_trgm_ops\)\s+WHERE published = true;/, ''));
-  await db.exec(fixReadyWorkPublishPriorityMigration);
-  await db.exec(progressUnpublishedIndexMigration);
-  await db.exec(dropRedundantDoneTasksIndexMigration);
-  await db.exec(optimizeSourceHealthConflictFilterMigration);
 }
 
 describe('LiteRepository against the additive Lite migration', () => {
