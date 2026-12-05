@@ -3404,6 +3404,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('rolls back Reader writes if publication loses its fence before task settlement', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`, chapterKey: 'chapter:lost-during-publish', priority: 'P1', idempotencyKey: 'lost-during-publish' });
     const task = await repo.claim('publisher', 120);
     const basePool = poolFor(db) as Pool;
@@ -3813,6 +3815,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('repairs a legacy exhausted publication with repeated valid page media exactly once', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     const key = 'pt-br|default|chapter|duplicate-pages|-';
     await db.query(`INSERT INTO importer_lite_chapters(work_id,canonical_chapter_key,chapter_id,display_number,order_key,edition,language)
       VALUES($1,$2,$3,'1','n|000000000001','default','pt-BR')`, [ids.publish, key, ids.chapter]);
@@ -4040,6 +4044,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('publishes only after durable media validation and leaves a Reader-compatible page manifest', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`, chapterKey: 'chapter:1', priority: 'P1', idempotencyKey: 'publish' });
     const task = await repo.claim('publisher', 120);
     const published = await repo.publish({ task: task!, workerId: 'publisher', chapterId: ids.chapter, workId: ids.publish, mediaIds: [ids.page], fresh: true });
@@ -4054,6 +4060,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('keeps the chapter non-public when the atomic page replacement rejects an incomplete manifest', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`,
       chapterKey: 'chapter:incomplete-media', priority: 'P1', idempotencyKey: 'publish-incomplete-media' });
     const task = await repo.claim('publisher', 120);
@@ -4156,6 +4164,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('settles the originating import after publication so bounded recovery does not rematerialize it', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.publish, workKey: `work:${ids.publish}`, chapterKey: 'chapter:1', priority: 'P1', idempotencyKey: 'origin-import' });
     const imported = await repo.claim('importer', 120);
     await repo.finish(imported!, 'importer', { state: 'DONE', checkpoint: { chapterId: ids.chapter, mediaIds: [ids.page] } });
