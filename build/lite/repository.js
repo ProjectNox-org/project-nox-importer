@@ -275,7 +275,7 @@ export class LiteRepository {
         (task_type,work_id,work_key,priority,base_priority,idempotency_key,next_run_at,max_attempts,payload,checkpoint,monitoring)
       SELECT 'CATALOG', e.work_id, 'work:'||e.work_id::text,
         CASE WHEN EXISTS (SELECT 1 FROM importer_staff_requests r WHERE r.work_id=e.work_id
-          AND r.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE')) THEN 0 ELSE 3 END,
+          AND r.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE')) THEN 1 ELSE 3 END,
         3, 'lite:p0-monitor:'||e.source||':'||e.source_work_id,
         now()+interval '1 minute',32,
         jsonb_build_object('source',e.source,'sourceWorkId',e.source_work_id,'p0MonitorCoverage',true),
@@ -3398,7 +3398,15 @@ export class LiteRepository {
        LIMIT 24`, [METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX]);
         for (const row of pendingGraduation.rows || []) {
             if (row.work_id) {
-                await this.reconcileP1CohortWorkLifecycle(String(row.work_id)).catch(() => { });
+                const workId = String(row.work_id);
+                const outcome = await this.reconcileP1CohortWorkLifecycle(workId).catch(() => null);
+                // B-097: since #1018 most works graduate here (after the v7 cross-source check), not on focus exit; count them too.
+                if (outcome === 'P1_COMPLETED' && !this.p1CompletedWorkIds.includes(workId)) {
+                    this.p1CompletedWorksCount++;
+                    this.p1CompletedWorkIds.push(workId);
+                    if (this.p1CompletedWorkIds.length > 100)
+                        this.p1CompletedWorkIds.shift();
+                }
             }
         }
         const statsRes = await metaDb.query(`
@@ -4307,7 +4315,7 @@ export class LiteRepository {
       FROM import_routes routes
       JOIN lane ON (
         routes.priority=lane.priority
-        OR (lane.priority=1 AND routes.priority=2)
+        OR (lane.priority=0 AND routes.priority=2) -- B-097: P0=0/P1=2 desde 205904ac
       )
       ORDER BY routes.id, routes.source_rank, routes.created_at, routes.source`, params);
         return result.rows.map((row) => String(row.source));
@@ -5362,7 +5370,7 @@ export class LiteRepository {
         state='RETRY_WAIT', reason=NULL, next_run_at=i.next_run_at, base_priority=3,
         priority=CASE WHEN EXISTS (SELECT 1 FROM importer_staff_requests s
           WHERE s.work_id=COALESCE(i.work_id,t.work_id) AND s.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE'))
-          THEN 0 ELSE 3 END,
+          THEN 1 ELSE 3 END,
         checkpoint=t.checkpoint || i.checkpoint, monitoring=true, work_id=COALESCE(i.work_id,t.work_id),
         attempts=0, lease_owner=NULL, lease_until=NULL, updated_at=now()
       FROM input i WHERE t.id=i.id AND t.state='RUNNING' AND t.lease_owner=i.owner AND t.lease_until>now()
@@ -5402,7 +5410,7 @@ export class LiteRepository {
                   SELECT 1 FROM importer_staff_requests s
                   WHERE s.work_id=COALESCE($9::uuid,importer_lite_tasks.work_id)
                     AND s.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE')
-                ) THEN 0 ELSE COALESCE($7::smallint,base_priority) END,
+                ) THEN LEAST(COALESCE($7::smallint,base_priority),1) ELSE COALESCE($7::smallint,base_priority) END,
                 checkpoint=checkpoint || $6::jsonb,
                 monitoring=COALESCE($8::boolean,monitoring),
                 work_id=COALESCE($9::uuid,work_id),
@@ -5876,12 +5884,19 @@ export class LiteRepository {
            WHERE t.id=la.id
            RETURNING t.id
          ), runnable_due AS MATERIALIZED (
+           -- B-097: per-work cap before the global LIMIT, so one giant work cannot fill the head and starve the others.
            SELECT dw.id,dw.work_key,dw.work_id,dw.chapter_key,dw.payload,dw.next_run_at,
              dw.created_at,dw.updated_at
-           FROM due_window dw
-           WHERE EXISTS (
-             SELECT 1 FROM window_routes wr WHERE wr.task_id=dw.id AND wr.is_runnable=true
-           )
+           FROM (
+             SELECT dw.*, row_number() OVER (PARTITION BY dw.work_key
+               ORDER BY NULLIF(dw.payload->>'orderKey','') NULLS LAST,
+                 dw.next_run_at,dw.created_at,dw.id) AS per_work
+             FROM due_window dw
+             WHERE EXISTS (
+               SELECT 1 FROM window_routes wr WHERE wr.task_id=dw.id AND wr.is_runnable=true
+             )
+           ) dw
+           WHERE dw.per_work<=$4
            ORDER BY dw.next_run_at ASC, dw.work_key ASC, dw.created_at ASC, dw.id ASC
            LIMIT 64
          ), due_candidates AS MATERIALIZED (
