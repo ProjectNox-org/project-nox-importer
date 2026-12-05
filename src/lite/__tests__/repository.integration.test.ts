@@ -3880,7 +3880,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('persists discovery failure health and clears it after a confirmed healthy source operation', async () => {
-    const adapter = { id: 'source-a', fetchUpdatedWorks: vi.fn(async () => { throw new Error('SOURCE_A_TIMEOUT'); }) };
+    // B-097: descoberta só registra falha de fonte em 429 (#1047, 43ee5629)
+    const adapter = { id: 'source-a', fetchUpdatedWorks: vi.fn(async () => { throw new Error('HTTP 429 Too Many Requests'); }) };
     const runtime = new ImporterLiteRuntime(
       poolFor(db) as Pool, {}, { get: () => adapter } as unknown as SourceRegistry,
       { upload: async () => 'unused', healthCheck: async () => true, getProviderKey: () => 'telegram' },
@@ -3895,6 +3896,14 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT state FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0].state).toBe('RETRY_WAIT');
 
     await repo.recordSourceSuccess('source-a');
+    expect((await db.query(`SELECT health,cooldown_until,consecutive_failures,last_error FROM importer_lite_source_health WHERE source='source-a'`)).rows[0])
+      .toMatchObject({ health: 'HEALTHY', cooldown_until: null, consecutive_failures: 0, last_error: null });
+
+    // Falha que não é 429 não toca a saúde da fonte (#1047).
+    adapter.fetchUpdatedWorks.mockImplementationOnce(async () => { throw new Error('ECONNRESET'); });
+    await repo.enqueue({ taskType: 'DISCOVER', workKey: 'source:source-a', priority: 'P2', idempotencyKey: 'reset-discovery', payload: { source: 'source-a' } });
+    const resetTask = await repo.claim('discover-reset', 30);
+    await (runtime as any).handle(resetTask, 'discover-reset');
     expect((await db.query(`SELECT health,cooldown_until,consecutive_failures,last_error FROM importer_lite_source_health WHERE source='source-a'`)).rows[0])
       .toMatchObject({ health: 'HEALTHY', cooldown_until: null, consecutive_failures: 0, last_error: null });
   });
@@ -4104,6 +4113,9 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('atomically settles stored media and materializes exactly one staff-aware publish task', async () => {
+    // B-097: sucesso só cura linha existente (#959, 3457e9e2)
+    await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
+      VALUES('source-a','DEGRADED',NULL,2,'seed')`);
     const key = 'pt-br|default|chapter|atomic-completion|-';
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
       chapterKey: key, priority: 'P1', idempotencyKey: 'atomic-completion' });
@@ -6310,6 +6322,9 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('starts a fresh origin timeout after a page waits for the shared download gate', async () => {
+    // B-097: sucesso só cura linha existente (#959, 3457e9e2)
+    await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
+      VALUES('source-a','DEGRADED',NULL,2,'seed')`);
     const key = 'pt-br|default|chapter|6-admission-before-transfer|-';
     await db.query(`INSERT INTO importer_lite_chapter_sources(work_id,canonical_chapter_key,source,source_chapter_id,language,edition,confirmed)
       VALUES ($1,$2,'source-a','a-6-admission-before-transfer','pt-BR','default',true)`, [ids.p1a, key]);
