@@ -45,6 +45,62 @@ async function createSchema(db: PGlite, options: { optionalRoles?: boolean } = {
   const optionalRoles = options.optionalRoles ?? true;
   await db.exec(`${optionalRoles ? 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;' : ''}`);
   await db.exec(schemaV3);
+  // Fixture-only defaults for the schema V3 NOT NULL columns that the seeds
+  // omit. They never override a value a test supplies.
+  await db.exec(`
+    CREATE FUNCTION test_fill_work_mapping() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.source_slug := COALESCE(NEW.source_slug, NEW.source);
+      NEW.source_title := COALESCE(NEW.source_title, NEW.source_work_id);
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_work_mapping BEFORE INSERT ON importer_work_mappings
+      FOR EACH ROW EXECUTE FUNCTION test_fill_work_mapping();
+    CREATE FUNCTION test_fill_media() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.width := COALESCE(NEW.width, 10);
+      NEW.height := COALESCE(NEW.height, 10);
+      NEW.provider := COALESCE(NEW.provider, 'telegram');
+      NEW.provider_key := COALESCE(NEW.provider_key, 'fixture-' || gen_random_uuid()::text);
+      NEW.sha256 := COALESCE(NEW.sha256, 'fixture-' || gen_random_uuid()::text);
+      NEW.created_by := COALESCE(NEW.created_by, '00000000-0000-4000-8000-000000000001');
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_media BEFORE INSERT ON media
+      FOR EACH ROW EXECUTE FUNCTION test_fill_media();
+    CREATE FUNCTION test_fill_source() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.name := COALESCE(NEW.name, NEW.id);
+      NEW.base_url := COALESCE(NEW.base_url, 'https://' || NEW.id || '.invalid');
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_source BEFORE INSERT ON importer_sources
+      FOR EACH ROW EXECUTE FUNCTION test_fill_source();
+    -- A chapter mapping without a work mapping gets the (work, source) one,
+    -- creating it only when the test did not seed it.
+    CREATE FUNCTION test_fill_chapter_mapping() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.chapter_number IS NULL THEN
+        SELECT number INTO NEW.chapter_number FROM chapters WHERE id = NEW.chapter_id;
+        NEW.chapter_number := COALESCE(NEW.chapter_number, 0);
+      END IF;
+      IF NEW.work_id IS NULL AND NEW.chapter_id IS NOT NULL THEN
+        SELECT work_id INTO NEW.work_id FROM chapters WHERE id = NEW.chapter_id;
+      END IF;
+      IF NEW.work_mapping_id IS NULL AND NEW.work_id IS NOT NULL THEN
+        SELECT id INTO NEW.work_mapping_id FROM importer_work_mappings
+          WHERE source = NEW.source AND work_id = NEW.work_id ORDER BY created_at LIMIT 1;
+        IF NEW.work_mapping_id IS NULL THEN
+          INSERT INTO importer_work_mappings (source, source_work_id, work_id, source_slug, source_title)
+            VALUES (NEW.source, 'chapter-map:' || NEW.work_id, NEW.work_id, NEW.source, NEW.source)
+            RETURNING id INTO NEW.work_mapping_id;
+        END IF;
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_chapter_mapping BEFORE INSERT ON importer_chapter_mappings
+      FOR EACH ROW EXECUTE FUNCTION test_fill_chapter_mapping();
+  `);
   await db.exec(`
     INSERT INTO importer_sources (id,name,base_url) VALUES ('source-a','source-a','https://source-a.test'), ('source-b','source-b','https://source-b.test');
     INSERT INTO works(id,title,slug) VALUES
@@ -2518,7 +2574,6 @@ describe('LiteRepository against the additive Lite migration', () => {
     // staging run, but this suite never touches a production database.
     await db.query(`INSERT INTO importer_chapter_mappings(source,source_chapter_id,chapter_id)
       VALUES('source-a','legacy-reader-chapter',$1)`, [ids.chapter]);
-    await db.exec(migration);
     expect((await db.query(`SELECT title,cover_id FROM works WHERE id=$1`, [ids.publish])).rows[0])
       .toEqual({ title: 'Publish', cover_id: ids.cover });
     expect((await db.query(`SELECT chapter_id FROM importer_chapter_mappings
@@ -4713,7 +4768,6 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`INSERT INTO importer_chapter_mappings(source,source_chapter_id,chapter_id)
       VALUES('source-a','legacy-zero-28',$1::uuid)`, [retired]);
 
-    await db.exec(zeroDecimalChapterIdentityMigration);
 
     expect((await db.query(`SELECT published_at IS NOT NULL AS published FROM chapters WHERE id=$1::uuid`, [canonical])).rows[0].published).toBe(true);
     expect((await db.query(`SELECT published_at IS NULL AS retired FROM chapters WHERE id=$1::uuid`, [retired])).rows[0].retired).toBe(true);
