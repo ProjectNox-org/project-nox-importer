@@ -14,7 +14,7 @@
     "start": "env UV_THREADPOOL_SIZE=6 MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=65536 MALLOC_MMAP_THRESHOLD_=65536 node --expose-gc --max-old-space-size=720 build/index.js",
     "package:discloud": "python3 scripts/package-discloud.py",
     "validate:lite:staging": "node scripts/validate-lite-migration-staging.mjs",
-    "test": "vitest run",
+    "test": "vitest run && vitest run -c vitest.perf.config.ts",
     "test:watch": "vitest"
   },
   "dependencies": {
