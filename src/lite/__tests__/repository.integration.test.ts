@@ -1745,11 +1745,15 @@ describe('LiteRepository against the additive Lite migration', () => {
   it('keeps a four-source historical P1 producer lane while a hot import reserve is healthy', async () => {
     await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 8; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a001-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a001-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `hot-${index}`, priority: 'P1', idempotencyKey: `hot-${index}` });
       await db.query(`INSERT INTO importer_lite_chapter_sources
         (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
-        VALUES($1,$2,'source-a','hot-a',$3,'pt-BR','default',$2,10,true)`, [ids.p1a, `hot-${index}`, `hot-source-${index}`]);
+        VALUES($1,$2,'source-a','hot-a',$3,'pt-BR','default',$2,10,true)`, [hotWorkId, `hot-${index}`, `hot-source-${index}`]);
     }
     const mappings = [
       ['00000000-0000-4000-8000-000000000111', 'source-a', 'a-hot', ids.p1a],
@@ -1875,11 +1879,15 @@ describe('LiteRepository against the additive Lite migration', () => {
 
   it('keeps one deferred historical P1 producer turn while an abundant import reserve is healthy', async () => {
     for (let index = 0; index < 64; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a002-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a002-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `abundant-${index}`, priority: 'P1', idempotencyKey: `abundant-${index}` });
       await db.query(`INSERT INTO importer_lite_chapter_sources
         (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
-        VALUES($1,$2,'source-a','abundant-a',$3,'pt-BR','default',$2,10,true)`, [ids.p1a, `abundant-${index}`, `abundant-source-${index}`]);
+        VALUES($1,$2,'source-a','abundant-a',$3,'pt-BR','default',$2,10,true)`, [hotWorkId, `abundant-${index}`, `abundant-source-${index}`]);
     }
     await db.query(`INSERT INTO importer_work_mappings(id,source,source_work_id,work_id,sync_status)
       VALUES('00000000-0000-4000-8000-000000000125'::uuid,'source-b','abundant-b',$1::uuid,'WAITING_ADMISSION')`, [ids.p1a]);
@@ -1898,7 +1906,11 @@ describe('LiteRepository against the additive Lite migration', () => {
   it('rotates the historical P1 producer past a hot source instead of cutting candidates by global recency', async () => {
     await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 64; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a003-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a003-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `recent-hot-${index}`, priority: 'P1', idempotencyKey: `recent-hot-${index}` });
     }
     for (let index = 0; index < 128; index++) {
@@ -1952,11 +1964,15 @@ describe('LiteRepository against the additive Lite migration', () => {
   it('replaces duplicate pending source seats with distinct healthy P1 catalog sources', async () => {
     await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 4; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a004-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a004-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `reserve-diverse-${index}`, priority: 'P1', idempotencyKey: `reserve-diverse-${index}` });
       await db.query(`INSERT INTO importer_lite_chapter_sources
         (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
-        VALUES($1,$2,'source-a','reserve-a',$3,'pt-BR','default',$2,10,true)`, [ids.p1a, `reserve-diverse-${index}`, `reserve-source-${index}`]);
+        VALUES($1,$2,'source-a','reserve-a',$3,'pt-BR','default',$2,10,true)`, [hotWorkId, `reserve-diverse-${index}`, `reserve-source-${index}`]);
     }
     // These emulate durable retries from a previously unhealthy source. They
     // remain intact, but must count as one active source seat, not three.
