@@ -134,7 +134,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     // Case E: a first catalog pass must retain the whole observed manifest;
     // it may not jump from the first chapter directly to its newest release.
     { name: 'Case E: new work, source manifest 1–100', existing: [1], manifest: Array.from({ length: 100 }, (_, i) => i + 1) },
-  ])('materializes old confirmed chapters and claims the earliest P1 before the new P0 ($name)', async ({ existing, manifest }) => {
+  ])('materializes old confirmed chapters and claims the new P0 first, then the earliest P1 ($name)', async ({ existing, manifest }) => {
     const workId = ids.p1a;
     await db.query(`UPDATE works SET published=true WHERE id=$1`, [workId]);
     for (const number of existing) {
@@ -159,13 +159,18 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     const expectedRepairs = manifest.length - existing.length - 1;
     expect(await repo.materializeConfirmedMissingP1Tasks(100)).toBe(expectedRepairs);
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    const newestClaim = await repo.claim('same-work-gap-test', 120);
+    expect(newestClaim?.chapterKey).toBe(newestKey);
+    expect(newestClaim?.priority).toBe('P0');
+    await repo.finish(newestClaim!, 'same-work-gap-test', { state: 'DONE' });
     const claimed = await repo.claim('same-work-gap-test', 120);
     const firstMissing = existing.at(-1)! + 1;
     expect(claimed?.chapterKey).toBe(`pt-br|default|chapter|${firstMissing}|-`);
     expect(claimed?.priority).toBe('P1');
   });
 
-  it('projects a work at its executable P1 frontier until its later P0 release can legally advance', async () => {
+  it('projects a later P0 ahead of an older P1 frontier in the same work', async () => {
     const workId = ids.p1a;
     const predecessorKey = 'pt-br|default|chapter|71|-';
     const laterP0Key = 'pt-br|default|chapter|73|-';
@@ -185,27 +190,25 @@ describe('LiteRepository against the additive Lite migration', () => {
       payload: { orderKey: 'n|000000000001|000000000000|||' },
     });
 
-    // A P0 chapter behind a confirmed P1 predecessor must not make the whole
-    // work look P0-ready to the bounded fair probe.  The real frontier is P1.
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
     expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
-      WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 2, operation_rank: 1 });
+      WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 0, operation_rank: 1 });
 
     const independent = await repo.claim('frontier-worker', 120);
     expect(independent?.idempotencyKey).toBe('independent-p0');
     await repo.finish(independent!, 'frontier-worker', { state: 'DONE' });
 
-    const predecessor = await repo.claim('frontier-worker', 120);
-    expect(predecessor?.idempotencyKey).toBe('frontier-p1-71');
-    await repo.finish(predecessor!, 'frontier-worker', { state: 'DONE' });
+    const laterP0 = await repo.claim('frontier-worker', 120);
+    expect(laterP0?.idempotencyKey).toBe('frontier-p0-73');
+    await repo.finish(laterP0!, 'frontier-worker', { state: 'DONE' });
 
-    // Once the dependency finishes, the actual P0 release immediately gains
-    // normal P0 precedence rather than being demoted with its old barrier.
+    // Só o P1 antigo resta: passa a ser a fronteira executável da obra.
     expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
-      WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 1, operation_rank: 1 });
-    expect((await repo.claim('frontier-worker', 120))?.idempotencyKey).toBe('frontier-p0-73');
+      WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 2, operation_rank: 1 });
+    expect((await repo.claim('frontier-worker', 120))?.idempotencyKey).toBe('frontier-p1-71');
   });
 
-  it('keeps a retrying canonical predecessor as the ready-work boundary', async () => {
+  it('lets a fresh P0 pass a retrying canonical P1 predecessor in the ready-work boundary', async () => {
     const workId = ids.p1a;
     await repo.enqueue({
       taskType: 'IMPORT_CHAPTER', workId, workKey: `work:${workId}`,
@@ -223,8 +226,9 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     const projection = (await db.query(`SELECT priority,next_run_at>now() AS deferred
       FROM importer_lite_ready_works WHERE work_key=$1`, [`work:${workId}`])).rows[0];
-    expect(projection).toEqual({ priority: 2, deferred: true });
-    expect(await repo.claim('retry-frontier-worker', 120)).toBeNull();
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    expect(projection).toEqual({ priority: 0, deferred: false });
+    expect((await repo.claim('retry-frontier-worker', 120))?.idempotencyKey).toBe('retry-frontier-p0');
   });
 
   it('does not invent numeric gaps when the source confirms only chapters 1 and 37', async () => {
@@ -249,7 +253,7 @@ describe('LiteRepository against the additive Lite migration', () => {
       .toBe(`lite:chapter:${workId}:pt-br|default|chapter|37|-`);
   });
 
-  it('claims an old confirmed gap before newer same-work chapters and does not rematerialize it after import', async () => {
+  it('claims the newer P0 first, then the old confirmed gap, and does not rematerialize it after import', async () => {
     const workId = ids.p1a;
     await db.query(`UPDATE works SET published=true WHERE id=$1`, [workId]);
     for (const number of [5, 7]) {
@@ -284,6 +288,11 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(inserted).toBe(1);
     expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_tasks
       WHERE work_id=$1::uuid AND chapter_key IN ('pt-br|default|chapter|5.2|-','pt-br|default|special|6|extra')`,[workId])).rows[0].count).toBe(0);
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    const newerP0 = await repo.claim('gap-before-continuation',120);
+    expect(newerP0?.chapterKey).toBe('pt-br|default|chapter|21|-');
+    expect(newerP0?.priority).toBe('P0');
+    await repo.finish(newerP0!, 'gap-before-continuation', {state:'DONE'});
     const first = await repo.claim('gap-before-continuation',120);
     expect(first?.chapterKey).toBe('pt-br|default|chapter|6|-');
 
@@ -6695,10 +6704,10 @@ describe('LiteRepository against the additive Lite migration', () => {
     (runtime as any).dedupe = { resolveWork: async () => ({ workId: ids.p1a, status: 'CONFIRMED_EXISTING' }) };
     await (runtime as any).catalog(watch, 'nano-monitor');
 
-    // Chapter 3 must be incorporated into P1 (priority=2), NOT P0 (priority=1).
+    // B-097: capítulo novo observado pelo monitor P0 entra como P0 (priority=0) e passa à frente do P1 (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
     const ch3 = await db.query(`SELECT priority FROM importer_lite_tasks
       WHERE idempotency_key=$1`, [`lite:chapter:${ids.p1a}:pt-br|default|chapter|3|-`]);
-    expect(ch3.rows[0].priority).toBe(2);
+    expect(ch3.rows[0].priority).toBe(0);
 
     // Even if source-a enters a transient 60s health cooldown, chapter 2 must NOT be skipped to claim chapter 3!
     await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures)
@@ -6709,8 +6718,10 @@ describe('LiteRepository against the additive Lite migration', () => {
     // Clear cooldown and complete chapters 2 and 3; next P0 release (chapter 4) must resume P0 fast-lane (priority=1)!
     await db.query(`DELETE FROM importer_lite_source_health WHERE source='source-a'`);
     await db.query(`UPDATE importer_lite_ready_works SET next_run_at=now() WHERE work_key=$1`, [`work:${ids.p1a}`]);
-    const claimedCh2 = await repo.claim('drain-worker', 120);
-    expect(claimedCh2?.chapterKey).toBe('pt-br|default|chapter|2|-');
+    // B-097: após o cooldown, o P0 (capítulo 3) passa à frente do P1 pendente (capítulo 2)
+    const claimedCh3 = await repo.claim('drain-worker', 120);
+    expect(claimedCh3?.chapterKey).toBe('pt-br|default|chapter|3|-');
+    expect(claimedCh3?.priority).toBe('P0');
     await db.query(`UPDATE importer_lite_tasks SET state='DONE', lease_owner=NULL, lease_until=NULL
       WHERE work_id=$1 AND task_type='IMPORT_CHAPTER'`, [ids.p1a]);
     await db.query(`INSERT INTO chapters(id,work_id,number,display_number,canonical_chapter_key,published_at) VALUES
