@@ -386,7 +386,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('prioritizes a source proven to add aliases over a never-queried source', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-rich'),('source-new')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-rich','source-rich','https://source-rich.invalid'),('source-new','source-new','https://source-new.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2)`, [ids.p1a,ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -404,7 +404,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('prioritizes a work with no aliases over a rich-source mapping that can only complement an aliasful work', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-rich'),('source-new')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-rich','source-rich','https://source-rich.invalid'),('source-new','source-new','https://source-new.invalid')`);
     await db.query(`UPDATE works SET published=true WHERE id IN ($1,$2)`, [ids.p1a,ids.p1b]);
     await db.query(`UPDATE works SET aliases=ARRAY['Already has an alias']::text[] WHERE id=$1`, [ids.p1a]);
     await db.query(`INSERT INTO importer_work_mappings
@@ -424,7 +424,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('prioritizes a published work with no explicit tags after alias-first work', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-tag-rich'),('source-tagged')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-tag-rich','source-tag-rich','https://source-tag-rich.invalid'),('source-tagged','source-tagged','https://source-tagged.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases=ARRAY['Existing alias']::text[] WHERE id IN ($1,$2)`,
       [ids.p1a,ids.p1b]);
     await db.query(`INSERT INTO work_tags(work_id,tag_id,system_generated)
@@ -447,7 +447,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('does not prefer a provider whose fetched aliases were all duplicates over an untried source', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-duplicate'),('source-untried')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-duplicate','source-duplicate','https://source-duplicate.invalid'),('source-untried','source-untried','https://source-untried.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases=ARRAY['Existing alias']::text[] WHERE id IN ($1,$2)`,[ids.p1a,ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -466,7 +466,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('resumes each metadata source after its last mapping and wraps without skipping earlier mappings', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('cursor-after'),('cursor-wrap')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('cursor-after','cursor-after','https://cursor-after.invalid'),('cursor-wrap','cursor-wrap','https://cursor-wrap.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2,$3)`, [ids.p1a,ids.p1b,ids.p0]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -522,7 +522,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('uses a two-source constrained refetch horizon without revisiting an exhausted source', async () => {
-    await db.exec(`INSERT INTO importer_sources(id) VALUES('000-metadata-stalled'),('001-metadata-live')`);
+    await db.exec(`INSERT INTO importer_sources(id,name,base_url) VALUES ('000-metadata-stalled','000-metadata-stalled','https://000-metadata-stalled.invalid'),('001-metadata-live','001-metadata-live','https://001-metadata-live.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2)`, [ids.p1a, ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -656,7 +656,7 @@ describe('LiteRepository against the additive Lite migration', () => {
 
   it('persists small spaced cross-source discovery batches instead of probing every source at once', async () => {
     await db.query(`UPDATE works SET published=true WHERE id=$1`,[ids.p1a]);
-    await db.query(`INSERT INTO importer_sources(id) VALUES ('source-c'),('source-d') ON CONFLICT DO NOTHING`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid') ON CONFLICT DO NOTHING`);
     await repo.enqueue({taskType:'CATALOG',workId:ids.p1a,workKey:`work:${ids.p1a}`,priority:'P2',
       idempotencyKey:`lite:metadata:cross-source:v7:${ids.p1a}`,payload:{metadataCrossSourceDiscovery:true,metadataEnrichmentVersion:7}});
     const task=await repo.claim('cross-source-worker',120);
@@ -765,7 +765,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('briefly reuses a productive source without losing the durable cursor frontier', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('sticky-metadata-source')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('sticky-metadata-source','sticky-metadata-source','https://sticky-metadata-source.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2)`, [ids.p1a, ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -1373,7 +1373,7 @@ describe('LiteRepository against the additive Lite migration', () => {
 
   it('gates the v4 multifonte replay and schedules one durable, throttled P2 mapping', async () => {
     await db.query(`UPDATE works SET published=true WHERE id=$1::uuid`, [ids.p1a]);
-    await db.query(`INSERT INTO importer_sources (id) VALUES ('source-c')`);
+    await db.query(`INSERT INTO importer_sources (id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid')`);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
       VALUES
@@ -1431,7 +1431,6 @@ describe('LiteRepository against the additive Lite migration', () => {
   it('does not turn a source slug fallback into a historical alias candidate', async () => {
     // Production's legacy settings table deliberately has no updated_at
     // column; replay cursors must remain compatible with it.
-    await db.query(`ALTER TABLE settings DROP COLUMN updated_at`);
     await db.query(`UPDATE works SET published=true WHERE id=$1::uuid`, [ids.p1a]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
@@ -1522,13 +1521,13 @@ describe('LiteRepository against the additive Lite migration', () => {
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
       VALUES ('00000000-0000-4000-8000-000000000137','source-c','same-work',$1::uuid,'p1-a','P1 A',$2::jsonb,'SYNCED')`,
       [ids.p1b, JSON.stringify({ tags: ['Fantasia'] })]);
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid')`);
     expect(await repo.refillStoredMetadataEnrichmentV4(2, 500)).toBe(0);
   });
 
   it('admits four exclusive V4 tasks only for four distinct canonical works', async () => {
     await db.query(`UPDATE works SET published=true WHERE id IN ($1::uuid,$2::uuid,$3::uuid,$4::uuid)`, [ids.staff, ids.p1a, ids.p1b, ids.publish]);
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid')`);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
       VALUES
@@ -1598,7 +1597,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('refills a low P1 reserve from durable historical mappings without inventing numeric gaps or letting one source monopolize', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid')`);
     const mappings = [
       ['00000000-0000-4000-8000-000000000101', 'source-a', 'a-1', ids.p1a],
       ['00000000-0000-4000-8000-000000000102', 'source-a', 'a-2', ids.p1a],
@@ -1642,7 +1641,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('keeps a four-source historical P1 producer lane while a hot import reserve is healthy', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 8; index++) {
       await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
         chapterKey: `hot-${index}`, priority: 'P1', idempotencyKey: `hot-${index}` });
@@ -1795,7 +1794,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('rotates the historical P1 producer past a hot source instead of cutting candidates by global recency', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 64; index++) {
       await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
         chapterKey: `recent-hot-${index}`, priority: 'P1', idempotencyKey: `recent-hot-${index}` });
@@ -1849,7 +1848,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('replaces duplicate pending source seats with distinct healthy P1 catalog sources', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 4; index++) {
       await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
         chapterKey: `reserve-diverse-${index}`, priority: 'P1', idempotencyKey: `reserve-diverse-${index}` });
@@ -1887,7 +1886,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('does not let delayed source cooldown checks occupy the healthy historical P1 producer lane', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e'),('source-f')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid'),('source-f','source-f','https://source-f.invalid')`);
     for (let index = 0; index < 4; index++) {
       await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
         chapterKey: `reserve-${index}`, priority: 'P1', idempotencyKey: `reserve-${index}` });
@@ -2533,7 +2532,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.p0, workKey: `work:${ids.p0}`, priority: 'P0', idempotencyKey: 'p0' });
     await repo.enqueue({ taskType: 'DISCOVER', workKey: 'source:source-a:page:1', priority: 'P2', idempotencyKey: 'p2' });
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.staff, workKey: `work:${ids.staff}`, priority: 'P1', idempotencyKey: 'staff' });
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.staff]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.staff]);
 
     const first = await repo.claim('worker-a', 120);
     expect(first?.idempotencyKey).toBe('staff');
@@ -2570,7 +2569,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.staff, workKey: `work:${ids.staff}`, priority: 'P1', idempotencyKey: 'staff-overlay' });
     // A double-click creates two panel rows in this minimal fixture. It must
     // still produce one durable task and retain STAFF until both are released.
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'QUEUED'),($1,'ACTIVE')`, [ids.staff]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','QUEUED'),($1,'ACTIVE')`, [ids.staff]);
     await Promise.all([
       repo.finish(running[0]!, 'p0-worker', { state: 'DONE' }),
       repo.finish(running[1]!, 'p1-worker', { state: 'DONE' }),
@@ -2590,7 +2589,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('keeps an active STAFF work monitorable without turning its check into a normal claim loop', async () => {
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.staff]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.staff]);
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.staff, workKey: `work:${ids.staff}`, priority: 'P1',
       idempotencyKey: 'staff-recurring-catalog', payload: { source: 'source-a', sourceWorkId: 'staff-work' } });
     const catalog = await repo.claim('staff-worker', 120);
@@ -2657,7 +2656,6 @@ describe('LiteRepository against the additive Lite migration', () => {
     // The shared production settings table has no updated_at column.  The
     // P0 coverage cursor is durable state, so this legacy schema must remain
     // fully supported instead of failing the background monitor refill.
-    await db.query(`ALTER TABLE settings DROP COLUMN updated_at`);
     const workIds = Array.from({ length: 9 }, (_, index) =>
       `00000000-0000-4000-8000-${String(1200 + index).padStart(12, '0')}`,
     );
@@ -2798,7 +2796,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('rotates the one-seat P0 monitor lane across due sources instead of draining a hot source first', async () => {
-    await db.query(`INSERT INTO importer_sources (id) VALUES ('source-c') ON CONFLICT DO NOTHING`);
+    await db.query(`INSERT INTO importer_sources (id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid') ON CONFLICT DO NOTHING`);
     await repo.enqueueMany([
       ...Array.from({ length: 12 }, (_, index) => ({
         taskType: 'CATALOG' as const, workKey: `source:source-a:watch:${index}`, priority: 'P2' as const,
@@ -2992,9 +2990,6 @@ describe('LiteRepository against the additive Lite migration', () => {
   it('skips in-flight works before the bounded fair-claim probe and reaches another ready work', async () => {
     // Keep the broad historical fixture on its original migration boundary;
     // this test alone verifies the production claim replacement chain.
-    await db.exec(multiWorkClaimMigration);
-    await db.exec(boundedClaimMigration);
-    await db.exec(earliestPendingChapterClaimMigration);
     const activeWorkIds = Array.from({ length: 5 }, (_, index) =>
       `00000000-0000-4000-8000-${String(700 + index).padStart(12, '0')}`,
     );
@@ -4022,7 +4017,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(task).toBeTruthy();
     // A panel request can arrive after the import claim. Its overlay must be
     // applied to the newly-created PUBLISH task without another round trip.
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.p1a]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.p1a]);
     expect(await repo.completeImportAndEnqueuePublish(task!, 'importer', {
       chapterId: ids.chapter, mediaIds: [ids.page], pageCount: 1,
       selectedSource: 'source-a', mediaStoredAt: new Date().toISOString(),
@@ -4783,7 +4778,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     // Discovery created this catalog task before there was a canonical work.
     // Catalog must attach that identity so a later panel action can wake it.
     expect((await db.query(`SELECT work_id FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0].work_id).toBe(ids.p1a);
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.p1a]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.p1a]);
     expect((await db.query(`SELECT state,priority,monitoring FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0])
       .toEqual({ state: 'READY', priority: 0, monitoring: false });
     expect((await db.query(`SELECT priority FROM importer_lite_ready_works WHERE work_key='source:source-a:monitored-work'`)).rows[0])
@@ -6860,7 +6855,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     const coverId = '00000000-0000-4000-8000-000000001846';
     const workKey = `work:${workId}`;
 
-    await db.query(`INSERT INTO importer_sources(id, enabled, status) VALUES('nexus', true, 'ACTIVE') ON CONFLICT (id) DO NOTHING`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url,enabled,status) VALUES('nexus','nexus','https://nexus.invalid', true, 'ACTIVE') ON CONFLICT (id) DO NOTHING`);
     await db.query(
       `INSERT INTO media(id, storage_ready, bytes, mime, purpose, provider, provider_key)
        VALUES($1, true, 4096, 'image/webp', 'COVER', 'telegram', 'cover-846')`,
