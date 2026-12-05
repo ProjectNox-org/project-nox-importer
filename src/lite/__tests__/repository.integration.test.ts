@@ -9,7 +9,7 @@ import { telemetryCollector } from '../../core/telemetry-collector.js';
 import { ImporterEngine } from '../../core/engine.js';
 import { DURABLE_RECEIPT_BATCH_JOIN_MS, DURABLE_RESERVATION_BATCH_JOIN_MS, LiteExecutor, UploadReceiptBatcher, UploadReservationBatcher } from '../executor.js';
 import { PageByteBudget } from '../page-byte-budget.js';
-import { ImporterLiteRuntime } from '../runtime.js';
+import { CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN, CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS, ImporterLiteRuntime } from '../runtime.js';
 import { DUPLICATE_CANONICAL_BATCH_REASON, LiteRepository } from '../repository.js';
 import type { SourceRegistry } from '../../sources/registry.js';
 import type { StorageProvider } from '../../storage/provider.js';
@@ -49,6 +49,8 @@ async function createSchema(db: PGlite, options: { optionalRoles?: boolean } = {
   await db.exec(`${optionalRoles ? 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;' : ''}`);
   await db.exec(schemaV3);
   for (const migration of postFixtureMigrations) await db.exec(migration);
+  // B-097: linha de dados da migração 20261015060000 (o schema-v3.sql é só schema).
+  await db.exec(`INSERT INTO importer_lite_metadata_source_cursor(cursor_name,last_source) VALUES ('source_refetch',NULL) ON CONFLICT DO NOTHING`);
   // Fixture-only defaults for the schema V3 NOT NULL columns that the seeds
   // omit. They never override a value a test supplies.
   await db.exec(`
@@ -723,22 +725,25 @@ describe('LiteRepository against the additive Lite migration', () => {
     const runtime=new ImporterLiteRuntime(poolFor(db) as Pool,{}, {get:()=>adapter} as unknown as SourceRegistry,
       {upload:async()=>'unused',healthCheck:async()=>true,getProviderKey:()=> 'telegram'},
       {IMPORTER_USER_ID:'00000000-0000-4000-8000-000000000009',DOWNLOAD_INFLIGHT_CONCURRENCY:1,BATCH_PAGE_DOWNLOAD_CONCURRENCY:1} as any);
-    vi.spyOn((runtime as any).queue,'complementaryCatalogSources').mockResolvedValue(['source-a','source-b','source-c','source-d']);
+    // B-097: política vigente f9178d28 — CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN=8; mais fontes que o lote para provar o limite.
+    const allSources=Array.from({length:CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN+2},(_,i)=>`source-${i}`);
+    vi.spyOn((runtime as any).queue,'complementaryCatalogSources').mockResolvedValue(allSources);
     const outcome=await (runtime as any).enrichNewWorkFromComplementarySources({workId:ids.p1a,originSource:'origin',title:'Specific Work',slug:'specific-work',aliases:[]});
     expect(outcome.incomplete).toBe(true);
-    expect(outcome.attemptedSources).toHaveLength(2);
+    expect(outcome.attemptedSources).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN);
     await repo.recordOnboardingCrossSourceDiscovery({workId:ids.p1a,originSource:'origin',busy:false,incomplete:outcome.incomplete,
       attemptedSources:outcome.attemptedSources,deferredSources:[],attached:[]});
     const row=(await db.query(`SELECT state,checkpoint FROM importer_lite_tasks WHERE idempotency_key=$1`,[`lite:metadata:cross-source:v7:${ids.p1a}`])).rows[0] as any;
     expect(row.state).toBe('RETRY_WAIT');
     expect(row.checkpoint.coverage).toBe('CROSS_SOURCE_IN_PROGRESS');
-    expect(row.checkpoint.checkedSources).toHaveLength(3);
+    expect(row.checkpoint.checkedSources).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN+1);
     expect(row.checkpoint.completedAt).toBeUndefined();
   });
 
   it('persists small spaced cross-source discovery batches instead of probing every source at once', async () => {
     await db.query(`UPDATE works SET published=true WHERE id=$1`,[ids.p1a]);
-    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid') ON CONFLICT DO NOTHING`);
+    // B-097: política vigente f9178d28 — lote de CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN fontes; semeia mais fontes que o lote.
+    for (let i=0;i<CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN+2;i++) await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ($1,$1,'https://'||$1||'.invalid') ON CONFLICT DO NOTHING`,[`source-x${i}`]);
     await repo.enqueue({taskType:'CATALOG',workId:ids.p1a,workKey:`work:${ids.p1a}`,priority:'P2',
       idempotencyKey:`lite:metadata:cross-source:v7:${ids.p1a}`,payload:{metadataCrossSourceDiscovery:true,metadataEnrichmentVersion:7}});
     const task=await repo.claim('cross-source-worker',120);
@@ -751,11 +756,13 @@ describe('LiteRepository against the additive Lite migration', () => {
     const before=Date.now();
     await (runtime as any).catalog(task,'cross-source-worker');
     expect(enrich).toHaveBeenCalledTimes(1);
-    expect(enrich.mock.calls[0][0].sourceIds).toHaveLength(2);
+    expect(enrich.mock.calls[0][0].sourceIds).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN);
     const row=(await db.query(`SELECT state,next_run_at,checkpoint FROM importer_lite_tasks WHERE id=$1`,[task!.id])).rows[0] as any;
     expect(row.state).toBe('RETRY_WAIT');
-    expect(row.checkpoint.checkedSources).toHaveLength(2);
-    expect(new Date(row.next_run_at).getTime()).toBeGreaterThanOrEqual(before+29_000);
+    expect(row.checkpoint.checkedSources).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN);
+    // B-097: política vigente f9178d28 — próximo lote após CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS (era 30 s).
+    expect(new Date(row.next_run_at).getTime()).toBeGreaterThanOrEqual(before+CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS-1_000);
+    expect(new Date(row.next_run_at).getTime()).toBeLessThanOrEqual(Date.now()+CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS);
   });
 
   it('attaches only detail-confirmed cross-source metadata and persists its alias delta', async () => {
@@ -1061,9 +1068,19 @@ describe('LiteRepository against the additive Lite migration', () => {
         BATCH_PAGE_DOWNLOAD_CONCURRENCY:1, QUEUE_LEASE_DURATION_SECONDS:60, SOURCE_OPERATION_TIMEOUT_MS:5_000 } as any,
     );
     (runtime as any).isRuntimeLeader = true;
+    // B-097: política vigente dd6e4731 (#1031) — sem pressão, DISCOVER vem primeiro nos turnos pares; posiciona no turno de descoberta.
+    (runtime as any).newWorkTurnCounter = 1;
+    // B-097: subordinação P2 (20261128000000) — com P1 executável o P2 só anda pelo slot cadenciado (1 por intervalo).
+    vi.stubEnv('V3_P2_PACED_SLOT_INTERVAL_MS', '900000');
 
     // P2 has a dedicated bounded lane and must not consume the queued P1 task.
     await (runtime as any).runNewWorkCatalog();
+    expect(adapter.fetchUpdatedWorks).toHaveBeenCalledTimes(1);
+    expect((runtime as any).p2SubordinationState.reason).toBe('P2_PACED_SLOT_1_PER_15M');
+    // Bounded: a second immediate turn stays subordinated to the queued P1.
+    (runtime as any).newWorkTurnCounter = 1;
+    await (runtime as any).runNewWorkCatalog();
+    vi.unstubAllEnvs();
     expect(adapter.fetchUpdatedWorks).toHaveBeenCalledTimes(1);
     expect((await db.query(`SELECT state,priority FROM importer_lite_tasks WHERE idempotency_key='chapter-p1-busy'`)).rows[0])
       .toEqual({state:'READY',priority:2});
