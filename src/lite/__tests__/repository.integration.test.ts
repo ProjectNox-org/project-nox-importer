@@ -4927,13 +4927,15 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT work_id FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0].work_id).toBe(ids.p1a);
     await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.p1a]);
     expect((await db.query(`SELECT state,priority,monitoring FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0])
-      .toEqual({ state: 'READY', priority: 0, monitoring: false });
+      .toEqual({ state: 'READY', priority: 1, monitoring: false }); // B-097: pedido do Staff = rank STAFF 1, abaixo de P0 0 (205904ac, 5022d076)
     expect((await db.query(`SELECT priority FROM importer_lite_ready_works WHERE work_key='source:source-a:monitored-work'`)).rows[0])
-      .toEqual({ priority: 0 });
+      .toEqual({ priority: 1 }); // B-097: idem
     // The newly materialised chapter is also STAFF, so either work may win
     // fair selection; the essential property is that the awakened monitor no
     // longer hides behind a null work id or delays the panel request.
-    expect(await repo.claim('staff-panel-worker', 120)).toMatchObject({ priority: 'STAFF' });
+    // B-097: P0>STAFF (205904ac): the new P0 chapter is claimed first, then the awakened STAFF watch.
+    expect(await repo.claim('staff-panel-worker', 120)).toMatchObject({ priority: 'P0' });
+    expect(await repo.claim('staff-panel-worker-2', 120)).toMatchObject({ priority: 'STAFF', idempotencyKey: 'p0-lane-watch' });
   });
 
   it('keeps a newly revealed historical chapter as P1 while P0 monitors a newer release', async () => {
