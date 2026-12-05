@@ -465,7 +465,8 @@ describe('V7 Metadata & Lockstep Auditor Definitive Suite', () => {
 
     const runtimeSrc = readFileSync(resolve(__dirname, '../src/lite/runtime.ts'), 'utf-8');
     expect(runtimeSrc).toContain('getAvailablePool');
-    expect(runtimeSrc).toContain('Date.now() - 3600_000');
+    // B-097: cross-source discovery resumes in durable bounded turns, not by back-dating to the queue head (cdc22fc1).
+    expect(runtimeSrc).toContain('nextRunAt: new Date(Date.now() + CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS)');
     expect(runtimeSrc).toContain('Math.min(next.persistenceCapacity ?? 4, 4)');
   });
 });

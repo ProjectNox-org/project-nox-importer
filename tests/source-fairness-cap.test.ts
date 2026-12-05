@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { AdaptiveAutotuner } from '../src/core/concurrency.js';
 
+// B-097: mundohentai's ceiling dropped to 1 (3a64b7c2 #1048), which hides the fairness cap;
+// hentaihome keeps the former profile (maxChapters 4, no fairMaxChapters).
 describe('source fair-share chapter capacity', () => {
   it('keeps a slow source from consuming a small global importer when alternatives are healthy', () => {
     const autotuner = new AdaptiveAutotuner({
@@ -11,9 +13,9 @@ describe('source fair-share chapter capacity', () => {
     });
 
     autotuner.setEligibleSourceCountForFairness(4);
-    // B-097: mundohentai maxChapters = 1 (concurrency.ts:240, 3a64b7c2 #1048)
-    const slowSource = autotuner.getSourceSemaphore('mundohentai');
-    expect(slowSource.capacity).toBe(1);
+    const slowSource = autotuner.getSourceSemaphore('hentaihome');
+    expect(slowSource.capacity).toBe(2);
+    expect(slowSource.tryAcquire()).toBe(true);
     expect(slowSource.tryAcquire()).toBe(true);
     expect(slowSource.tryAcquire()).toBe(false);
 
@@ -32,12 +34,11 @@ describe('source fair-share chapter capacity', () => {
     });
 
     autotuner.setEligibleSourceCountForFairness(3);
-    const source = autotuner.getSourceSemaphore('mundohentai');
-    // B-097: teto da fonte mundohentai = 1 (concurrency.ts:240, 3a64b7c2 #1048)
-    expect(source.capacity).toBe(1);
+    const source = autotuner.getSourceSemaphore('hentaihome');
+    expect(source.capacity).toBe(2);
 
     autotuner.setEligibleSourceCountForFairness(1);
-    expect(source.capacity).toBe(1); // provider's configured ceiling
+    expect(source.capacity).toBe(4); // provider's configured ceiling
   });
 
   it('rebalances source capacity when the autotuner reduces global pressure', () => {
@@ -48,9 +49,8 @@ describe('source fair-share chapter capacity', () => {
       maxConcurrency: 5,
     });
     autotuner.setEligibleSourceCountForFairness(3);
-    const source = autotuner.getSourceSemaphore('mundohentai');
-    // B-097: teto da fonte mundohentai = 1 (concurrency.ts:240, 3a64b7c2 #1048)
-    expect(source.capacity).toBe(1);
+    const source = autotuner.getSourceSemaphore('hentaihome');
+    expect(source.capacity).toBe(2);
 
     autotuner.setCapacity(3, 'RUNNING_THROTTLED', 'test pressure');
     expect(source.capacity).toBe(1);
