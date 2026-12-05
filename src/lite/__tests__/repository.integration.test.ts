@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Pool } from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AsyncSemaphore } from '../../core/concurrency.js';
+import { AsyncSemaphore, SOURCE_CONCURRENCY_LIMITS } from '../../core/concurrency.js';
 import { HostRateLimiter } from '../../core/rate-limiter.js';
 import { telemetryCollector } from '../../core/telemetry-collector.js';
 import { ImporterEngine } from '../../core/engine.js';
@@ -2152,20 +2152,22 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(await repo.readyImportSourceDemand()).toEqual(new Map([['source-a', 1], ['source-b', 1]]));
   });
 
-  it('caps one source only while other ready sources can use a chapter slot', () => {
+  it('expands one source into idle seats while other ready sources keep their shares', () => {
     const executor = new LiteExecutor({} as Pool, repo, {} as SourceRegistry, {} as StorageProvider, ids.staff,
       new AsyncSemaphore(24, 'fair-downloads'), 4, new AsyncSemaphore(48, 'fair-buffers'), new HostRateLimiter(2), 5);
     const mangaFlix = (executor as any).sourceSlot('mangaflix') as AsyncSemaphore;
-    expect(mangaFlix.capacity).toBe(8);
+    // B-097: política vigente 70b46dbf (#1053) e 165a387a (#1012)
+    expect(mangaFlix.capacity).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxChapters);
     executor.setFairSourceDemandCounts(new Map([['mangaflix',1],['source-b',1],['source-c',1],['source-d',1],['source-e',1]]));
-    expect(mangaFlix.capacity).toBe(1);
+    // Base 1 + min(3, ociosos-1) com 5 assentos ociosos = 4, nunca acima do fairMax (6).
+    expect(mangaFlix.capacity).toBe(4);
     // A selected fallback is folded into the current bounded set rather than
     // bypassing source fairness until the next periodic sample.
     const fallback = (executor as any).sourceSlot('fallback') as AsyncSemaphore;
     expect(fallback.capacity).toBe(1);
   });
 
-  it('uses executable source demand without reserving idle chapter shares', () => {
+  it('bounds work-conserving source shares by demand, fair max and global cap', () => {
     const executor = new LiteExecutor({} as Pool, repo, {} as SourceRegistry, {} as StorageProvider, ids.staff,
       new AsyncSemaphore(24, 'demand-aware-downloads'), 4,
       new AsyncSemaphore(48, 'demand-aware-buffers'), new HostRateLimiter(2), 12);
@@ -2174,12 +2176,15 @@ describe('LiteRepository against the additive Lite migration', () => {
     ]));
     const demand = { manhastro:44, mangaflix:4, taimumangas:4, nexus:2, mangotoons:1 };
     const capacities = Object.fromEntries(Object.keys(demand).map(source => [source, (executor as any).sourceSlot(source).capacity]));
+    // B-097: política vigente 165a387a (#1012): base + min(3, ociosos-1), limitada ao fairMax.
     for (const [source, count] of Object.entries(demand)) {
+      const limits = SOURCE_CONCURRENCY_LIMITS[source];
+      const fairCap = Math.min(limits.maxChapters, limits.fairMaxChapters ?? limits.maxChapters);
       expect(capacities[source]).toBeGreaterThanOrEqual(1);
-      expect(capacities[source]).toBeLessThanOrEqual(count);
+      expect(capacities[source]).toBeLessThanOrEqual(Math.min(count + 3, fairCap));
+      expect(capacities[source]).toBeLessThanOrEqual(12);
     }
-    expect(Object.values(capacities).reduce((sum: number, count: any) => sum + Number(count), 0)).toBeLessThanOrEqual(12);
-    expect(capacities.mangotoons).toBe(1);
+    expect(capacities.mangotoons).toBe(2);
   });
 
   it('re-samples a stale singleton source before it can take a long-source burst', async () => {
@@ -2296,7 +2301,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     mangaFlix.release();
   });
 
-  it('keeps Nexus at one seat only while an alternative ready source can publish', () => {
+  it('expands Nexus beyond one seat into idle capacity while an alternative ready source publishes', () => {
     const executor = new LiteExecutor({} as Pool, repo, {} as SourceRegistry, {} as StorageProvider, ids.staff,
       new AsyncSemaphore(24, 'nexus-fair-downloads'), 4, new AsyncSemaphore(48, 'nexus-fair-buffers'), new HostRateLimiter(2), 6);
     const nexus = (executor as any).sourceSlot('nexus') as AsyncSemaphore;
@@ -2304,10 +2309,8 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(nexus.capacity).toBe(22);
 
     executor.setFairSourceDemandCounts(new Map([['nexus',1], ['mangaflix',100]]));
-    // The cap-six ramp published ten Nexus chapters from two works in one
-    // minute while MangaFlix was ready. Its fair seat leaves concurrent room
-    // for the alternative without widening global media limits.
-    expect(nexus.capacity).toBe(1);
+    // B-097: política vigente 165a387a (#1012): base 1 + min(3, ociosos-1) = 4.
+    expect(nexus.capacity).toBe(4);
 
     executor.setFairSourceDemandCounts(new Map([['nexus',1]]));
     expect(nexus.capacity).toBe(22);
@@ -6101,24 +6104,26 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((runtime as any).lastSiteProbe).toMatchObject({ state: 'HEALTHY' });
   });
 
-  it('uses the measured three-chapter Hanami fence instead of serializing a healthy source', () => {
+  it('uses the measured Hanami chapter fence instead of serializing a healthy source', () => {
     const runtime = new ImporterLiteRuntime(
       poolFor(db) as Pool, {}, { get: () => undefined } as unknown as SourceRegistry,
       { upload: async () => 'unused', healthCheck: async () => true, getProviderKey: () => 'telegram' },
       { IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009', DOWNLOAD_INFLIGHT_CONCURRENCY: 1,
         BUFFERED_PAGE_CONCURRENCY: 1, BATCH_PAGE_DOWNLOAD_CONCURRENCY: 1, QUEUE_LEASE_DURATION_SECONDS: 30 } as any,
     );
-    expect((runtime as any).executor.sourceSlot('hanamiheaven').capacity).toBe(3);
+    // B-097: política vigente 0326116e (#1002): maxChapters 4 (fairMax 3 em concurrency.ts).
+    expect((runtime as any).executor.sourceSlot('hanamiheaven').capacity).toBe(SOURCE_CONCURRENCY_LIMITS.hanamiheaven.maxChapters);
   });
 
-  it('lets an eighth producer fill MangaFlix page-wave gaps without widening the global page fence', () => {
+  it('lets MangaFlix fill page-wave gaps up to its six-chapter cap without widening the global page fence', () => {
     const runtime = new ImporterLiteRuntime(
       poolFor(db) as Pool, {}, { get: () => undefined } as unknown as SourceRegistry,
       { upload: async () => 'unused', healthCheck: async () => true, getProviderKey: () => 'telegram' },
       { IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009', DOWNLOAD_INFLIGHT_CONCURRENCY: 1,
         BUFFERED_PAGE_CONCURRENCY: 1, BATCH_PAGE_DOWNLOAD_CONCURRENCY: 1, QUEUE_LEASE_DURATION_SECONDS: 30 } as any,
     );
-    expect((runtime as any).executor.sourceSlot('mangaflix').capacity).toBe(8);
+    // B-097: política vigente 70b46dbf (#1053): maxChapters 6.
+    expect((runtime as any).executor.sourceSlot('mangaflix').capacity).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxChapters);
   });
 
   it('bounds per-source page waves under the configured global fences', () => {
@@ -6131,9 +6136,11 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((runtime as any).downloads.capacity).toBe(24);
     // The buffer and download semaphores remain independent global fences.
     expect((runtime as any).bufferedPages.capacity).toBe(48);
-    expect((runtime as any).executor.perChapterPageConcurrency).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(10);
+    // B-097: política vigente 0326116e (#1002): onda global min(12, BATCH=16) = 12.
+    expect((runtime as any).executor.perChapterPageConcurrency).toBe(12);
+    // B-097: política vigente 70b46dbf (#1053) e maxPagesPerChapter de concurrency.ts.
+    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxPagesPerChapter);
+    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(SOURCE_CONCURRENCY_LIMITS.manhastro.maxPagesPerChapter);
     expect((runtime as any).executor.getPageConcurrencyForSource('unlisted-source')).toBe(6);
   });
 
@@ -6149,9 +6156,10 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((runtime as any).chapterWorkerCapacity).toBe(8);
     expect((runtime as any).downloads.capacity).toBe(24);
     expect((runtime as any).bufferedPages.capacity).toBe(48);
-    expect((runtime as any).executor.perChapterPageConcurrency).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(10);
+    // B-097: política vigente 0326116e (#1002) e 70b46dbf (#1053).
+    expect((runtime as any).executor.perChapterPageConcurrency).toBe(12);
+    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxPagesPerChapter);
+    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(SOURCE_CONCURRENCY_LIMITS.manhastro.maxPagesPerChapter);
   });
 
   it('reports an anonymous bounded source-rate summary for production diagnosis', () => {
@@ -6942,14 +6950,20 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`INSERT INTO settings(key,value) VALUES('importer_chapter_admission_cap','12')`);
     await (runtime as any).refreshManualProtectiveStop();
     expect((runtime as any).chapterAdmissionGate.capacity).toBe(12);
+    // B-097: política vigente 9accc5ff (#1006): memória saudável stubada (RSS do vitest não controla o ramp).
+    const guard = (runtime as any).memoryPressureGuard;
+    const realSnapshot = guard.snapshot();
+    vi.spyOn(guard, 'snapshot').mockReturnValue({ ...realSnapshot, state: 'NORMAL', rssMiB: 128, normalRssMiB: 450, criticalRssMiB: 505 });
 
     // Simulate elevated Reader DB latency (>5000ms): steps down immediately (12 -> 9).
     (runtime as any).lastSiteProbe = { state: 'HEALTHY', checkedAt: new Date().toISOString(), latencyMs: 5_200 };
     (runtime as any).updateAdaptiveAdmissionControl();
     expect((runtime as any).chapterAdmissionGate.capacity).toBe(9);
 
-    // Healthy probe (<4000ms) steps up +3 (9 -> 12).
+    // Healthy probe (<4000ms) with RSS <= normal-60 steps up +2 (9 -> 11), then restores the ceiling (11 -> 12).
     (runtime as any).lastSiteProbe = { state: 'HEALTHY', checkedAt: new Date().toISOString(), latencyMs: 220 };
+    (runtime as any).updateAdaptiveAdmissionControl();
+    expect((runtime as any).chapterAdmissionGate.capacity).toBe(11);
     (runtime as any).updateAdaptiveAdmissionControl();
     expect((runtime as any).chapterAdmissionGate.capacity).toBe(12);
 
