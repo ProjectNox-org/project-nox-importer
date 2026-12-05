@@ -6,4 +6,4 @@ export const PERF_FILES = [
   'tests/v3-dynamic-diversity-guarantees.test.ts',
 ];
 
-export default defineConfig({ test: { exclude: [...configDefaults.exclude, ...PERF_FILES] } });
+export default defineConfig({ test: { exclude: [...configDefaults.exclude, '.ci/**', ...PERF_FILES] } });
