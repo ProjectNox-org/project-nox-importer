@@ -804,7 +804,8 @@ describe('Segment 01/24 Remediation Regressions', () => {
     });
     expect(coldSnap.focusSources.manhastro || 0).toBeLessThanOrEqual(3);
     expect(coldSnap.focusSources.mangaflix || 0).toBeGreaterThanOrEqual(4);
-    expect(coldSnap.focusSources.mangotoons || 0).toBeGreaterThanOrEqual(4);
+    // B-097: rate-limited mangotoons is capped at 2 focus seats (f87f0868 #1112).
+    expect(coldSnap.focusSources.mangotoons || 0).toBe(2);
 
     // Reproduce exact production bug: 20 manhastro ADULT + 30 NORMAL works when ADULT supply < 18 after manhastro<=3 cap.
     // Pass 4 must NOT freeze focusWorkCount at 21 due to phantom capped manhastro in oppHasHealthyNow!

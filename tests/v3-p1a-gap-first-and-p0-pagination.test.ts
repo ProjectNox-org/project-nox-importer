@@ -140,7 +140,8 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     const firstTask = await rt.claimNext('worker-1', false);
     expect(firstTask?.id).toBe('t-gap-3');
     expect(claimedCalls).toHaveLength(1);
-    expect(claimedCalls[0].strictFocus).toBe(true);
+    // B-097: one non-strict focus claim roundtrip; P1-A ordering comes from focusWorkKeys (f181a188 #1057).
+    expect(claimedCalls[0].strictFocus).toBe(false);
     expect(claimedCalls[0].focusWorkKeys).not.toContain('work:empty-n-0');
     expect(repo.getP1FocusGroupSnapshot().p1AClaims).toBe(1);
     expect(repo.getP1FocusGroupSnapshot().p1BClaims).toBe(0);

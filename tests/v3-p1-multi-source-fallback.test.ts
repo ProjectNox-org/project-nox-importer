@@ -244,7 +244,8 @@ describe('P1 multi-source automatic fallback & equivalent P1 -> P0 completion', 
       };
 
       await exec.importChapter(task, 'w1');
-      expect(onRecordFailure.mock.calls.map((c) => c[0])).toEqual(['nexus', 'maidscan']);
+      // B-097: INVALID_PAGE_MANIFEST is a content defect and no longer cools the source; only nexus' 403 does (43ee5629).
+      expect(onRecordFailure.mock.calls.map((c) => c[0])).toEqual(['nexus']);
       expect(onComplete).toHaveBeenCalledTimes(1);
       expect(onComplete.mock.calls[0][2].selectedSource).toBe('hipercool');
     } finally {
