@@ -663,7 +663,8 @@ describe('bounded admission snapshot', () => {
     const state={getConfig:()=>({enabled:true,shadowMode:false,maxActiveBackfillWorks:1,maxActiveNewWorks:1,slidingWindowMin:4,slidingWindowSize:8}),getActiveWorks:()=>Array.from(active.values()),getActiveWork:(id:string)=>active.get(id),setActiveWork:(w:any)=>active.set(w.workId,w),removeActiveWork:(id:string)=>active.delete(id)} as any;
     const sentinel={isProtectiveStopActive:async()=>false} as any;
     const pool={query:async(sql:string,params:any[])=> {
-      if (sql.includes('queued_cnt') && sql.includes('retry_cnt')) return {rows:[{work_id:work.workId,queued_cnt:'0',importing_cnt:'0',paused_cnt:'6',retry_cnt:'1',min_sort_key:'3',pub_cnt:'1',max_pub:'1',staged_cnt:'0',min_staged:null,unimported_cnt:'7',source_status:'ACTIVE',cooldown_until:null}]};
+      // B-097: contiguous frontier (max_pub 1 -> next 2); min_sort_key 3 would be an unconfirmed gap that the reconcile gap rule (2a828670) correctly BLOCKs.
+      if (sql.includes('queued_cnt') && sql.includes('retry_cnt')) return {rows:[{work_id:work.workId,queued_cnt:'0',importing_cnt:'0',paused_cnt:'6',retry_cnt:'1',min_sort_key:'2',pub_cnt:'1',max_pub:'1',staged_cnt:'0',min_staged:null,unimported_cnt:'7',source_status:'ACTIVE',cooldown_until:null}]};
       if (sql.includes('SET priority = 75')) return {rows:[]};
       if (sql.includes("status = 'IMPORTING'")) return {rows:[{cnt:'1'}]};
       return {rows:[]};
