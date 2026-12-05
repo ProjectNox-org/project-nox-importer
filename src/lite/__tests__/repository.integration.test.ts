@@ -18,6 +18,9 @@ import type { StorageProvider } from '../../storage/provider.js';
 // Schema real (PGlite) gerado por scripts/gen-test-schema.sh a partir de nox_prodclone (B-097).
 const schemaV3 = readFileSync(resolve(process.cwd(), 'src/lite/__tests__/fixtures/schema-v3.sql'), 'utf8');
 // Migrações posteriores ao fixture gerado de produção (idempotentes; somem ao regenerar o fixture).
+// B-097: migrações reexecutadas por testes de idempotência/merge (removidas por engano em 35cb4653).
+const migration = readFileSync(resolve(process.cwd(), 'migrations/20261010090000_importer_lite_v2.sql'), 'utf8');
+const zeroDecimalChapterIdentityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015223000_canonical_zero_decimal_chapters.sql'), 'utf8');
 const postFixtureMigrations = ['20261205090000_v3_staff_overlay_rank_and_p2_due_probe.sql']
   .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 
@@ -2630,6 +2633,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     // staging run, but this suite never touches a production database.
     await db.query(`INSERT INTO importer_chapter_mappings(source,source_chapter_id,chapter_id)
       VALUES('source-a','legacy-reader-chapter',$1)`, [ids.chapter]);
+    await db.exec(migration);
     expect((await db.query(`SELECT title,cover_id FROM works WHERE id=$1`, [ids.publish])).rows[0])
       .toEqual({ title: 'Publish', cover_id: ids.cover });
     expect((await db.query(`SELECT chapter_id FROM importer_chapter_mappings
@@ -4856,6 +4860,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`INSERT INTO importer_chapter_mappings(source,source_chapter_id,chapter_id)
       VALUES('source-a','legacy-zero-28',$1::uuid)`, [retired]);
 
+    await db.exec(zeroDecimalChapterIdentityMigration);
 
     expect((await db.query(`SELECT published_at IS NOT NULL AS published FROM chapters WHERE id=$1::uuid`, [canonical])).rows[0].published).toBe(true);
     expect((await db.query(`SELECT published_at IS NULL AS retired FROM chapters WHERE id=$1::uuid`, [retired])).rows[0].retired).toBe(true);
