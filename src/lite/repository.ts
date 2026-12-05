@@ -4703,7 +4703,7 @@ export class LiteRepository {
       FROM import_routes routes
       JOIN lane ON (
         routes.priority=lane.priority
-        OR (lane.priority=1 AND routes.priority=2)
+        OR (lane.priority=0 AND routes.priority=2) -- B-097: P0=0/P1=2 desde 205904ac
       )
       ORDER BY routes.id, routes.source_rank, routes.created_at, routes.source`, params);
     return result.rows.map((row) => String(row.source));
@@ -6356,12 +6356,19 @@ export class LiteRepository {
            WHERE t.id=la.id
            RETURNING t.id
          ), runnable_due AS MATERIALIZED (
+           -- B-097: per-work cap before the global LIMIT, so one giant work cannot fill the head and starve the others.
            SELECT dw.id,dw.work_key,dw.work_id,dw.chapter_key,dw.payload,dw.next_run_at,
              dw.created_at,dw.updated_at
-           FROM due_window dw
-           WHERE EXISTS (
-             SELECT 1 FROM window_routes wr WHERE wr.task_id=dw.id AND wr.is_runnable=true
-           )
+           FROM (
+             SELECT dw.*, row_number() OVER (PARTITION BY dw.work_key
+               ORDER BY NULLIF(dw.payload->>'orderKey','') NULLS LAST,
+                 dw.next_run_at,dw.created_at,dw.id) AS per_work
+             FROM due_window dw
+             WHERE EXISTS (
+               SELECT 1 FROM window_routes wr WHERE wr.task_id=dw.id AND wr.is_runnable=true
+             )
+           ) dw
+           WHERE dw.per_work<=$4
            ORDER BY dw.next_run_at ASC, dw.work_key ASC, dw.created_at ASC, dw.id ASC
            LIMIT 64
          ), due_candidates AS MATERIALIZED (

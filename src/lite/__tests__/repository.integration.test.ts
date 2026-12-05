@@ -2181,7 +2181,8 @@ describe('LiteRepository against the additive Lite migration', () => {
     // A selected fallback is folded into the current bounded set rather than
     // bypassing source fairness until the next periodic sample.
     const fallback = (executor as any).sourceSlot('fallback') as AsyncSemaphore;
-    expect(fallback.capacity).toBe(1);
+    // B-097: entra no conjunto justo com demanda 1 e recebe a mesma expansão work-conserving (165a387a, #1012), limitada ao maxChapters padrão (2).
+    expect(fallback.capacity).toBe(2);
   });
 
   it('bounds work-conserving source shares by demand, fair max and global cap', () => {
@@ -2355,8 +2356,11 @@ describe('LiteRepository against the additive Lite migration', () => {
       (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
       VALUES($1::uuid,'cooling-source','source-a','a','cooling-source','pt-BR','default','n|000001|000000|0',10,true)`, [ids.p1a]);
     await repo.enqueue({ taskType: 'CATALOG', workKey: 'source:still-executable', priority: 'P2', idempotencyKey: 'still-executable' });
+    // B-097 seed: o adiamento só considera obras vinculadas à fonte (importer_work_mappings); varredura só p/ cooldown >= 120 s (061e6e49, #1097).
+    await db.query(`INSERT INTO importer_work_mappings (source,source_work_id,work_id,source_slug,source_title)
+      VALUES('source-a','a',$1::uuid,'a','a')`, [ids.p1a]);
 
-    await repo.recordSourceFailure('source-a', { retryAfter: 30, message: 'PAGE_HTTP_429' });
+    await repo.recordSourceFailure('source-a', { retryAfter: 120, message: 'PAGE_HTTP_429' });
 
     const deferred = await db.query(`SELECT state,attempts,reason,next_run_at>now() AS delayed
       FROM importer_lite_tasks WHERE idempotency_key='cooling-source'`);
@@ -2391,8 +2395,11 @@ describe('LiteRepository against the additive Lite migration', () => {
           VALUES($1::uuid,$2,'source-a','a',$2,'pt-BR','default',$3,10,true)`,
         [workId, chapterKey, `n|${String(chapterIndex).padStart(6, '0')}`]);
       }
+      // B-097 seed: o adiamento só considera obras vinculadas à fonte (importer_work_mappings); varredura só p/ cooldown >= 120 s (061e6e49, #1097).
+      await db.query(`INSERT INTO importer_work_mappings (source,source_work_id,work_id,source_slug,source_title)
+        VALUES('source-a',$2,$1::uuid,$2,$2)`, [workId, `a-${workIndex}`]);
     }
-    await repo.recordSourceFailure('source-a', { retryAfter: 30, message: 'PAGE_HTTP_429' });
+    await repo.recordSourceFailure('source-a', { retryAfter: 120, message: 'PAGE_HTTP_429' });
     await db.query(`UPDATE importer_lite_source_health SET cooldown_until=now()-interval '1 second' WHERE source='source-a'`);
     await db.query(`UPDATE importer_lite_tasks SET next_run_at=now()-interval '1 second',updated_at=now()-interval '1 minute'
       WHERE idempotency_key LIKE 'cooldown-recovery-%'`);
@@ -2410,21 +2417,22 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`UPDATE importer_sources SET blocked_reason=NULL WHERE id='source-a'`);
 
     const recovered = await repo.reconcile(1);
-    expect(recovered.sourceCooldownRecoveries).toBe(8);
+    // B-097: limites de recuperação 4 por obra / 24 por fonte (9e25554d, #1095) → 5 obras × 4.
+    expect(recovered.sourceCooldownRecoveries).toBe(20);
     const ready = await db.query(`SELECT work_id,count(*)::int AS count,
         array_agg(payload->>'orderKey' ORDER BY payload->>'orderKey') AS order_keys
       FROM importer_lite_tasks WHERE idempotency_key LIKE 'cooldown-recovery-%' AND state='READY'
       GROUP BY work_id ORDER BY work_id`);
     expect(ready.rows.length).toBeGreaterThanOrEqual(4);
-    expect(ready.rows.reduce((sum, row) => sum + Number(row.count), 0)).toBe(8);
-    expect(Math.max(...ready.rows.map((row) => Number(row.count)))).toBeLessThanOrEqual(2);
+    expect(ready.rows.reduce((sum, row) => sum + Number(row.count), 0)).toBe(20);
+    expect(Math.max(...ready.rows.map((row) => Number(row.count)))).toBeLessThanOrEqual(4);
     for (const row of ready.rows) {
       expect(row.order_keys[0]).toBe('n|000001');
       expect(row.order_keys).toEqual([...row.order_keys].sort());
     }
     const remaining = await db.query(`SELECT count(*)::int AS count FROM importer_lite_tasks
       WHERE idempotency_key LIKE 'cooldown-recovery-%' AND state='RETRY_WAIT' AND reason='SOURCE_RATE_LIMITED'`);
-    expect(remaining.rows[0].count).toBe(88);
+    expect(remaining.rows[0].count).toBe(76);
   });
 
   it('does not let an unrouteable cooldown head hide a later healthy gap', async () => {
@@ -4003,7 +4011,8 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT state,reason FROM importer_lite_tasks WHERE id=$1`, [discovery!.id])).rows[0])
       .toMatchObject({ state: 'RETRY_WAIT', reason: 'SOURCE_NOT_READY:PAUSED' });
     expect((await db.query(`SELECT state,reason FROM importer_lite_tasks WHERE id=$1`, [catalog!.id])).rows[0])
-      .toMatchObject({ state: 'RETRY_WAIT', reason: 'SOURCE_NOT_READY:PAUSED' });
+      // B-097: catálogo informa também a saúde da fonte (0385f750, #1010).
+      .toMatchObject({ state: 'RETRY_WAIT', reason: 'SOURCE_NOT_READY:PAUSED:HEALTHY' });
 
     // These controls are optional in older schemas. The Lite query reads them
     // safely when present without requiring them for migration compatibility.
@@ -4193,6 +4202,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('publishes an atomic completion payload without rereading its import checkpoint', async () => {
+    // B-097 seed: importer_replace_pages só aceita capítulo com origin='IMPORTER' (20260914171000).
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`,
       chapterKey: 'chapter:payload', priority: 'P1', idempotencyKey: 'publish-payload',
       payload: { importTaskId: '00000000-0000-4000-8000-000000000099', source: 'source-a',
@@ -4212,6 +4223,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('keeps the checkpoint lookup for a legacy recovery publish task', async () => {
+    // B-097 seed: importer_replace_pages só aceita capítulo com origin='IMPORTER' (20260914171000).
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.publish, workKey: `work:${ids.publish}`,
       chapterKey: 'chapter:legacy-publish', priority: 'P1', idempotencyKey: 'legacy-publish-origin' });
     const imported = await repo.claim('legacy-importer', 120);
