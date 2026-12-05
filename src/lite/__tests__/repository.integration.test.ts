@@ -17,6 +17,9 @@ import type { StorageProvider } from '../../storage/provider.js';
 
 // Schema real (PGlite) gerado por scripts/gen-test-schema.sh a partir de nox_prodclone (B-097).
 const schemaV3 = readFileSync(resolve(process.cwd(), 'src/lite/__tests__/fixtures/schema-v3.sql'), 'utf8');
+// Migrações posteriores ao fixture gerado de produção (idempotentes; somem ao regenerar o fixture).
+const postFixtureMigrations = ['20261205090000_v3_staff_overlay_rank_and_p2_due_probe.sql']
+  .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 
 const ids = {
   staff: '00000000-0000-4000-8000-000000000001',
@@ -45,6 +48,7 @@ async function createSchema(db: PGlite, options: { optionalRoles?: boolean } = {
   const optionalRoles = options.optionalRoles ?? true;
   await db.exec(`${optionalRoles ? 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;' : ''}`);
   await db.exec(schemaV3);
+  for (const migration of postFixtureMigrations) await db.exec(migration);
   // Fixture-only defaults for the schema V3 NOT NULL columns that the seeds
   // omit. They never override a value a test supplies.
   await db.exec(`
@@ -2637,17 +2641,18 @@ describe('LiteRepository against the additive Lite migration', () => {
     // it must not create a priority lock around their durable finalization.
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p0, workKey: `work:${ids.p0}`, chapterKey: 'p0-running', priority: 'P0', idempotencyKey: 'p0-running' });
     await confirmChapterRoute(ids.p0, 'p0-running'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
-    await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`, chapterKey: 'p1-running', priority: 'P1', idempotencyKey: 'p1-running' });
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.p1b, workKey: `work:${ids.p1b}`, chapterKey: 'p2-running', priority: 'P2', idempotencyKey: 'p2-running' });
-    const running = [
-      await repo.claim('p0-worker', 120), await repo.claim('p1-worker', 120), await repo.claim('p2-worker', 120),
-    ];
+    // B-097: P2 subordination — P2 só sai sem P1 executável (20261128000000)
+    const p0Claim = await repo.claim('p0-worker', 120);
+    const p2Claim = await repo.claim('p2-worker', 120);
+    await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`, chapterKey: 'p1-running', priority: 'P1', idempotencyKey: 'p1-running' });
+    const running = [p0Claim, await repo.claim('p1-worker', 120), p2Claim];
     expect(running.map((task) => task?.idempotencyKey).sort()).toEqual(['p0-running', 'p1-running', 'p2-running']);
 
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.staff, workKey: `work:${ids.staff}`, priority: 'P1', idempotencyKey: 'staff-overlay' });
     // A double-click creates two panel rows in this minimal fixture. It must
     // still produce one durable task and retain STAFF until both are released.
-    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','QUEUED'),($1,'ACTIVE')`, [ids.staff]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','QUEUED'),($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.staff]);
     await Promise.all([
       repo.finish(running[0]!, 'p0-worker', { state: 'DONE' }),
       repo.finish(running[1]!, 'p1-worker', { state: 'DONE' }),
@@ -2691,9 +2696,12 @@ describe('LiteRepository against the additive Lite migration', () => {
     await repo.enqueue({ taskType: 'DISCOVER', workKey: 'source:source-b:page:1', priority: 'P2', idempotencyKey: 'p2-healthy' });
 
     // A normal worker does not scan or consume any monitor rows.
-    expect((await repo.claim('chapter-worker', 120))?.idempotencyKey).toBe('p1-healthy');
+    const p1Claim = await repo.claim('chapter-worker', 120);
+    expect(p1Claim?.idempotencyKey).toBe('p1-healthy');
     const monitor = await repo.claimMonitor('p0-monitor', 120);
     expect(monitor).toMatchObject({ taskType: 'CATALOG', monitoring: true, priority: 'P2' });
+    // B-097: P2 subordination — P2 só sai sem P1 executável (20261128000000)
+    await repo.finish(p1Claim!, 'chapter-worker', { state: 'DONE' });
     expect((await repo.claim('discovery-worker', 120))?.idempotencyKey).toBe('p2-healthy');
   });
 

@@ -430,7 +430,7 @@ export class LiteRepository {
         (task_type,work_id,work_key,priority,base_priority,idempotency_key,next_run_at,max_attempts,payload,checkpoint,monitoring)
       SELECT 'CATALOG', e.work_id, 'work:'||e.work_id::text,
         CASE WHEN EXISTS (SELECT 1 FROM importer_staff_requests r WHERE r.work_id=e.work_id
-          AND r.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE')) THEN 0 ELSE 3 END,
+          AND r.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE')) THEN 1 ELSE 3 END,
         3, 'lite:p0-monitor:'||e.source||':'||e.source_work_id,
         now()+interval '1 minute',32,
         jsonb_build_object('source',e.source,'sourceWorkId',e.source_work_id,'p0MonitorCoverage',true),
@@ -5797,7 +5797,7 @@ export class LiteRepository {
         state='RETRY_WAIT', reason=NULL, next_run_at=i.next_run_at, base_priority=3,
         priority=CASE WHEN EXISTS (SELECT 1 FROM importer_staff_requests s
           WHERE s.work_id=COALESCE(i.work_id,t.work_id) AND s.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE'))
-          THEN 0 ELSE 3 END,
+          THEN 1 ELSE 3 END,
         checkpoint=t.checkpoint || i.checkpoint, monitoring=true, work_id=COALESCE(i.work_id,t.work_id),
         attempts=0, lease_owner=NULL, lease_until=NULL, updated_at=now()
       FROM input i WHERE t.id=i.id AND t.state='RUNNING' AND t.lease_owner=i.owner AND t.lease_until>now()
@@ -5849,7 +5849,7 @@ export class LiteRepository {
                   SELECT 1 FROM importer_staff_requests s
                   WHERE s.work_id=COALESCE($9::uuid,importer_lite_tasks.work_id)
                     AND s.status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE')
-                ) THEN 0 ELSE COALESCE($7::smallint,base_priority) END,
+                ) THEN LEAST(COALESCE($7::smallint,base_priority),1) ELSE COALESCE($7::smallint,base_priority) END,
                 checkpoint=checkpoint || $6::jsonb,
                 monitoring=COALESCE($8::boolean,monitoring),
                 work_id=COALESCE($9::uuid,work_id),
