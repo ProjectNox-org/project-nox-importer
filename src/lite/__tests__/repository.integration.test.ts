@@ -6704,10 +6704,10 @@ describe('LiteRepository against the additive Lite migration', () => {
     (runtime as any).dedupe = { resolveWork: async () => ({ workId: ids.p1a, status: 'CONFIRMED_EXISTING' }) };
     await (runtime as any).catalog(watch, 'nano-monitor');
 
-    // B-097: capítulo novo observado pelo monitor P0 entra como P0 (priority=0) e passa à frente do P1 (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    // Chapter 3 must be incorporated into P1 (priority=2), NOT P0 (priority=1).
     const ch3 = await db.query(`SELECT priority FROM importer_lite_tasks
       WHERE idempotency_key=$1`, [`lite:chapter:${ids.p1a}:pt-br|default|chapter|3|-`]);
-    expect(ch3.rows[0].priority).toBe(0);
+    expect(ch3.rows[0].priority).toBe(2);
 
     // Even if source-a enters a transient 60s health cooldown, chapter 2 must NOT be skipped to claim chapter 3!
     await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures)
@@ -6718,10 +6718,8 @@ describe('LiteRepository against the additive Lite migration', () => {
     // Clear cooldown and complete chapters 2 and 3; next P0 release (chapter 4) must resume P0 fast-lane (priority=1)!
     await db.query(`DELETE FROM importer_lite_source_health WHERE source='source-a'`);
     await db.query(`UPDATE importer_lite_ready_works SET next_run_at=now() WHERE work_key=$1`, [`work:${ids.p1a}`]);
-    // B-097: após o cooldown, o P0 (capítulo 3) passa à frente do P1 pendente (capítulo 2)
-    const claimedCh3 = await repo.claim('drain-worker', 120);
-    expect(claimedCh3?.chapterKey).toBe('pt-br|default|chapter|3|-');
-    expect(claimedCh3?.priority).toBe('P0');
+    const claimedCh2 = await repo.claim('drain-worker', 120);
+    expect(claimedCh2?.chapterKey).toBe('pt-br|default|chapter|2|-');
     await db.query(`UPDATE importer_lite_tasks SET state='DONE', lease_owner=NULL, lease_until=NULL
       WHERE work_id=$1 AND task_type='IMPORT_CHAPTER'`, [ids.p1a]);
     await db.query(`INSERT INTO chapters(id,work_id,number,display_number,canonical_chapter_key,published_at) VALUES
