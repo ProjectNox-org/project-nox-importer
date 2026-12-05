@@ -122,6 +122,13 @@ describe('LiteRepository against the additive Lite migration', () => {
   let db: PGlite;
   let repo: LiteRepository;
 
+  // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
+  const confirmChapterRoute = (workId: string, chapterKey: string, source = 'source-a') => db.query(`INSERT INTO importer_lite_chapter_sources
+    (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,confirmed,has_chapter)
+    VALUES($1::uuid,$2,$3,'work-a',$4,'pt-BR','default',$5,true,true) ON CONFLICT DO NOTHING`,
+    [workId, chapterKey, source, `route:${source}:${workId}:${chapterKey}`,
+      `n|${String(Number(chapterKey.split('|')[3]) || 0).padStart(12, '0')}|000000000000|||`]);
+
   beforeEach(async () => {
     db = new PGlite();
     await createSchema(db);
@@ -184,11 +191,13 @@ describe('LiteRepository against the additive Lite migration', () => {
       chapterKey: laterP0Key, priority: 'P0', idempotencyKey: 'frontier-p0-73',
       payload: { orderKey: 'n|000000000073|000000000000|||' },
     });
+    await confirmChapterRoute(workId, laterP0Key); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
     await repo.enqueue({
       taskType: 'IMPORT_CHAPTER', workId: ids.p0, workKey: `work:${ids.p0}`,
       chapterKey: 'pt-br|default|chapter|1|-', priority: 'P0', idempotencyKey: 'independent-p0',
       payload: { orderKey: 'n|000000000001|000000000000|||' },
     });
+    await confirmChapterRoute(ids.p0, 'pt-br|default|chapter|1|-'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
 
     // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
     expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
@@ -220,6 +229,7 @@ describe('LiteRepository against the additive Lite migration', () => {
       chapterKey: 'pt-br|default|chapter|73|-', priority: 'P0', idempotencyKey: 'retry-frontier-p0',
       payload: { orderKey: 'n|000000000073|000000000000|||' },
     });
+    await confirmChapterRoute(workId, 'pt-br|default|chapter|73|-'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
     await db.query(`UPDATE importer_lite_tasks SET state='RETRY_WAIT',next_run_at=now()+interval '5 minutes'
       WHERE idempotency_key='retry-frontier-p1'`);
     await (repo as any).refreshReadyWork((repo as any).db, `work:${workId}`);
@@ -322,6 +332,7 @@ describe('LiteRepository against the additive Lite migration', () => {
         orderKey: 'n|000000000002|000000000000|||' } });
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId, workKey: `work:${workId}`, chapterKey: 'pt-br|default|chapter|37|-',
       priority: 'P0', idempotencyKey: 'new-release-external-gap', payload: { orderKey: 'n|000000000037|000000000000|||' } });
+    await confirmChapterRoute(workId, 'pt-br|default|chapter|37|-', 'source-b'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled); fonte elegível, evidência antiga (source-a) segue inelegível
     await db.query(`UPDATE importer_sources SET status='COOLDOWN',cooldown_until=now()+interval '1 hour',blocked_reason='TURNSTILE' WHERE id='source-a'`);
 
     expect((await repo.claim('external-gap-test', 120))?.idempotencyKey).toBe('new-release-external-gap');
@@ -2623,6 +2634,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     // beyond admission. A subsequent STAFF request may preempt claims only;
     // it must not create a priority lock around their durable finalization.
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p0, workKey: `work:${ids.p0}`, chapterKey: 'p0-running', priority: 'P0', idempotencyKey: 'p0-running' });
+    await confirmChapterRoute(ids.p0, 'p0-running'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`, chapterKey: 'p1-running', priority: 'P1', idempotencyKey: 'p1-running' });
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.p1b, workKey: `work:${ids.p1b}`, chapterKey: 'p2-running', priority: 'P2', idempotencyKey: 'p2-running' });
     const running = [
