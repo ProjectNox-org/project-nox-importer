@@ -4426,10 +4426,13 @@ describe('LiteRepository against the additive Lite migration', () => {
         '00000000-0000-4000-8000-000000000009', new AsyncSemaphore(2, 'test-downloads'), 1);
       await executor.importChapter(task!, 'worker-a');
     } finally { vi.stubGlobal('fetch', originalFetch); }
-    expect(sourceB.fetchChapterPages).not.toHaveBeenCalled();
-    expect((await db.query(`SELECT state,checkpoint->>'selectedSource' AS source FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0])
-      .toMatchObject({ state: 'RETRY_WAIT', source: 'source-a' });
-    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(1);
+    // B-097: automatic multi-source P1 fallback (80a0565e, #1021) discards the partial
+    // source-a manifest (clearPartialUploadForFallback) before source-b starts, so the
+    // chapter is still never mixed: only source-b's two pages remain.
+    expect(sourceB.fetchChapterPages).toHaveBeenCalledOnce();
+    expect((await db.query(`SELECT checkpoint->>'selectedSource' AS source,checkpoint->>'lastFallbackFromSource' AS from_source
+      FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0]).toMatchObject({ source: 'source-b', from_source: 'source-a' });
+    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(2);
   });
 
   it('drains in-flight page uploads before source fallback decides whether a chapter is pinned', async () => {
@@ -4443,7 +4446,15 @@ describe('LiteRepository against the additive Lite migration', () => {
     const sourceA = { id: 'source-a', fetchChapterPages: vi.fn(async () => ['https://source-a.test/slow-good.png', 'https://source-a.test/fast-bad.png']) };
     const sourceB = { id: 'source-b', fetchChapterPages: vi.fn(async () => ['https://source-b.test/one.png', 'https://source-b.test/two.png']) };
     const registry = { get: (id: string) => id === 'source-a' ? sourceA : sourceB } as unknown as SourceRegistry;
-    const storage: StorageProvider = { upload: vi.fn(async () => 'telegram-file'), healthCheck: async () => true, getProviderKey: () => 'telegram' };
+    const uploads = { started: 0, done: 0 };
+    let atClear: typeof uploads | undefined;
+    const storage: StorageProvider = { upload: vi.fn(async () => { uploads.started++; await new Promise((r) => setTimeout(r, 5)); uploads.done++; return 'telegram-file'; }),
+      healthCheck: async () => true, getProviderKey: () => 'telegram' };
+    const clearPartial = repo.clearPartialUploadForFallback.bind(repo);
+    (repo as any).clearPartialUploadForFallback = async (...args: Parameters<typeof clearPartial>) => {
+      atClear ??= { ...uploads };
+      return clearPartial(...args);
+    };
     const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL+XQAAAABJRU5ErkJggg==', 'base64'));
     const originalFetch = globalThis.fetch;
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
@@ -4457,10 +4468,15 @@ describe('LiteRepository against the additive Lite migration', () => {
         new AsyncSemaphore(2, 'test-buffers'));
       await executor.importChapter(task!, 'worker-a');
     } finally { vi.stubGlobal('fetch', originalFetch); }
-    expect(sourceB.fetchChapterPages).not.toHaveBeenCalled();
-    expect((await db.query(`SELECT state,checkpoint->>'selectedSource' AS source FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0])
-      .toMatchObject({ state: 'RETRY_WAIT', source: 'source-a' });
-    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(1);
+    // B-097: automatic multi-source P1 fallback (80a0565e, #1021) discards the partial
+    // source-a manifest (clearPartialUploadForFallback) before source-b starts, so the
+    // chapter is still never mixed: only source-b's two pages remain.
+    expect(sourceB.fetchChapterPages).toHaveBeenCalledOnce();
+    expect((await db.query(`SELECT checkpoint->>'selectedSource' AS source,checkpoint->>'lastFallbackFromSource' AS from_source
+      FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0]).toMatchObject({ source: 'source-b', from_source: 'source-a' });
+    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(2);
+    // In-flight source-a uploads were drained before the partial manifest was discarded.
+    expect(atClear).toEqual({ started: 1, done: 1 }); // slow-good finished; fast-bad never reached storage
   });
 
   it('records an unknown durable upload outcome instead of blindly uploading again after DB receipt failure', async () => {
