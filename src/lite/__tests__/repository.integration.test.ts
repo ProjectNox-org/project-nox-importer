@@ -2295,8 +2295,10 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     executor.setEffectiveChapterAdmissionCap(3);
     expect(executor.getEffectiveChapterAdmissionCap()).toBe(3);
-    expect(mangaFlix.capacity).toBe(2);
-    expect([mangaFlix.tryAcquire(), mangaFlix.tryAcquire(), mangaFlix.tryAcquire()]).toEqual([true, true, false]);
+    // B-097: fatia justa 2 + expansão work-conserving (#1012, 165a387a), limitada ao teto efetivo 3.
+    expect(mangaFlix.capacity).toBe(3);
+    expect([mangaFlix.tryAcquire(), mangaFlix.tryAcquire(), mangaFlix.tryAcquire(), mangaFlix.tryAcquire()]).toEqual([true, true, true, false]);
+    mangaFlix.release();
     mangaFlix.release();
     mangaFlix.release();
   });
