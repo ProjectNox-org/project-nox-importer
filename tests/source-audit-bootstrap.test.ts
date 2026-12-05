@@ -64,6 +64,9 @@ describe('source audit bootstrap', () => {
       'vegitoons', 'AUDIT_2026_10_API_BLOCK',
       'yaoifanclub', 'AUDIT_2026_10_JS_CHALLENGE',
       'yuriverso', 'AUDIT_2026_10_JS_CHALLENGE',
+      // B-097: 13 pares vigentes, incluindo maidscan/hentaitokyo (source-audit-bootstrap.ts:46-47, dfdfa482 #1069)
+      'maidscan', 'AUDIT_2026_11_CLOUDFLARE_DATACENTER_BLOCK',
+      'hentaitokyo', 'AUDIT_2026_11_CLOUDFLARE_DATACENTER_BLOCK',
     ]);
     expect(calls[5]).toContain('ptbr21ExpansionRelease');
     expect(calls[5]).toContain('ON CONFLICT (id) DO UPDATE');

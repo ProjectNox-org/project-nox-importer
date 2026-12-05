@@ -11,9 +11,9 @@ describe('source fair-share chapter capacity', () => {
     });
 
     autotuner.setEligibleSourceCountForFairness(4);
+    // B-097: mundohentai maxChapters = 1 (concurrency.ts:240, 3a64b7c2 #1048)
     const slowSource = autotuner.getSourceSemaphore('mundohentai');
-    expect(slowSource.capacity).toBe(2);
-    expect(slowSource.tryAcquire()).toBe(true);
+    expect(slowSource.capacity).toBe(1);
     expect(slowSource.tryAcquire()).toBe(true);
     expect(slowSource.tryAcquire()).toBe(false);
 
@@ -33,10 +33,11 @@ describe('source fair-share chapter capacity', () => {
 
     autotuner.setEligibleSourceCountForFairness(3);
     const source = autotuner.getSourceSemaphore('mundohentai');
-    expect(source.capacity).toBe(2);
+    // B-097: teto da fonte mundohentai = 1 (concurrency.ts:240, 3a64b7c2 #1048)
+    expect(source.capacity).toBe(1);
 
     autotuner.setEligibleSourceCountForFairness(1);
-    expect(source.capacity).toBe(4); // provider's configured ceiling
+    expect(source.capacity).toBe(1); // provider's configured ceiling
   });
 
   it('rebalances source capacity when the autotuner reduces global pressure', () => {
@@ -48,7 +49,8 @@ describe('source fair-share chapter capacity', () => {
     });
     autotuner.setEligibleSourceCountForFairness(3);
     const source = autotuner.getSourceSemaphore('mundohentai');
-    expect(source.capacity).toBe(2);
+    // B-097: teto da fonte mundohentai = 1 (concurrency.ts:240, 3a64b7c2 #1048)
+    expect(source.capacity).toBe(1);
 
     autotuner.setCapacity(3, 'RUNNING_THROTTLED', 'test pressure');
     expect(source.capacity).toBe(1);

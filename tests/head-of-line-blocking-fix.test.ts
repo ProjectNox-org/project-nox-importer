@@ -32,26 +32,27 @@ describe('Head-of-Line Blocking Fix Verification', () => {
   it('AdaptiveAutotuner.isSourceCapacityAvailable respects per-source limits', () => {
     const autotuner = new AdaptiveAutotuner({ initialConcurrency: 8 });
 
-    // hanamiheaven has maxChapters = 1
-    expect(SOURCE_CONCURRENCY_LIMITS.hanamiheaven.maxChapters).toBe(1);
+    // B-097: hanamiheaven maxChapters = 4 (concurrency.ts:222, 0326116e sem PR)
+    expect(SOURCE_CONCURRENCY_LIMITS.hanamiheaven.maxChapters).toBe(4);
     expect(autotuner.isSourceCapacityAvailable('hanamiheaven')).toBe(true);
 
     const hanamiSem = autotuner.getSourceSemaphore('hanamiheaven');
-    expect(hanamiSem.tryAcquire()).toBe(true);
+    for (let i = 0; i < 4; i++) expect(hanamiSem.tryAcquire()).toBe(true);
 
     // Once acquired, capacity is full
     expect(autotuner.isSourceCapacityAvailable('hanamiheaven')).toBe(false);
     expect(hanamiSem.tryAcquire()).toBe(false);
 
-    // Meanwhile fleurblanche (maxChapters = 3) remains available
-    expect(SOURCE_CONCURRENCY_LIMITS.fleurblanche.maxChapters).toBe(3);
+    // Meanwhile fleurblanche (maxChapters = 5) remains available
+    // B-097: fleurblanche maxChapters = 5 (concurrency.ts:212, sem PR)
+    expect(SOURCE_CONCURRENCY_LIMITS.fleurblanche.maxChapters).toBe(5);
     expect(autotuner.isSourceCapacityAvailable('fleurblanche')).toBe(true);
 
     const fleurSem = autotuner.getSourceSemaphore('fleurblanche');
-    expect(fleurSem.tryAcquire()).toBe(true);
-    expect(autotuner.isSourceCapacityAvailable('fleurblanche')).toBe(true); // 2 permits remaining
-    expect(fleurSem.tryAcquire()).toBe(true);
-    expect(autotuner.isSourceCapacityAvailable('fleurblanche')).toBe(true); // 1 permit remaining
+    for (let i = 0; i < 4; i++) {
+      expect(fleurSem.tryAcquire()).toBe(true);
+      expect(autotuner.isSourceCapacityAvailable('fleurblanche')).toBe(true);
+    }
     expect(fleurSem.tryAcquire()).toBe(true);
     expect(autotuner.isSourceCapacityAvailable('fleurblanche')).toBe(false); // full
     expect(fleurSem.tryAcquire()).toBe(false);
@@ -114,13 +115,13 @@ describe('Head-of-Line Blocking Fix Verification', () => {
 
     await Promise.all(slotClaims);
 
-    // Exactly 6 jobs should be claimed (1 hanami, 3 fleur, 2 manga)
-    expect(claimedJobs.length).toBe(6);
+    // B-097: 8 slots claim 8 jobs (4 hanami até o limite, 3 fleur, 1 manga na ordem da fila) (concurrency.ts:212,214,222, sem PR)
+    expect(claimedJobs.length).toBe(8);
 
     const sourcesClaimed = claimedJobs.map(c => c.job.source);
-    expect(sourcesClaimed.filter(s => s === 'hanamiheaven').length).toBe(1);
+    expect(sourcesClaimed.filter(s => s === 'hanamiheaven').length).toBe(4);
     expect(sourcesClaimed.filter(s => s === 'fleurblanche').length).toBe(3);
-    expect(sourcesClaimed.filter(s => s === 'mangalivreto').length).toBe(2);
+    expect(sourcesClaimed.filter(s => s === 'mangalivreto').length).toBe(1);
 
     // Slots 5, 6, 7 did NOT claim or block on hanami!
     expect(autotuner.getSourceSemaphore('hanamiheaven').queued).toBe(0);

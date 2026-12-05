@@ -11,7 +11,8 @@ describe('atomic canonical publication events', () => {
   beforeAll(async () => {
     db = new PGlite();
     await db.exec(`
-      CREATE TABLE works (id uuid PRIMARY KEY, title text, slug text, cover_id uuid, published boolean, latest_chapter_published_at timestamptz, updated_at timestamptz);
+      -- B-097: publication.ts:382 seleciona content_rating/metadata_provenance (58d23a59 sem PR)
+      CREATE TABLE works (id uuid PRIMARY KEY, title text, slug text, cover_id uuid, published boolean, latest_chapter_published_at timestamptz, updated_at timestamptz, content_rating text, metadata_provenance jsonb NOT NULL DEFAULT '{}'::jsonb);
       CREATE TABLE chapters (id uuid PRIMARY KEY, published_at timestamptz, is_fresh_release boolean);
       CREATE TABLE importer_chapter_mappings (work_id uuid, chapter_id uuid, status text, updated_at timestamptz, chapter_sort_key numeric, is_page_provider boolean);
       CREATE TABLE importer_rate_buckets (bucket_minute timestamptz PRIMARY KEY, completed_jobs int DEFAULT 0, fresh_visible int DEFAULT 0, visible_published int DEFAULT 0, updated_at timestamptz);
