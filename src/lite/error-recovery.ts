@@ -80,6 +80,16 @@ const EXTERNAL_NON_PUBLISHABLE_REASONS = [
   '%LICENSED%',
 ];
 
+const HUMAN_REVIEW_REASONS = [
+  'Conflict or low confidence%',
+  'AMBIGUOUS_CATALOG_MATCH%',
+  'Marked as AMBIGUOUS%',
+  'METADATA_ENRICHMENT_AMBIGUOUS%',
+];
+
+const SOURCE_DEFECT_REGEX =
+  '^(?:PAGE_HTTP_40[34]|PAGE_HTTP_422|INVALID_PAGE_MANIFEST|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|PAGE_NON_IMAGE_RESPONSE)|(?:Formato não permitido|Cada página deve ter|Dimensões inválidas|Imagens animadas)';
+
 function nextReevaluationExprSql(): string {
   // Progressive re-evaluation interval: round 0 -> 5m, 1 -> 15m, 2 -> 2h, 3 -> 12h, 4 -> 24h, >=5 -> 72h.
   // Reached works with active MANUAL recovery runs bypass cooldown wait.
@@ -276,7 +286,211 @@ export async function runDeterministicAutoRecoveryCycle(
            )
          )
     `).catch(() => ({ rowCount: 0 }));
-    summary.healedFalseDegradedSources = (healedNovel.rowCount || 0) + (healed.rowCount || 0);
+    const syncedSplitBrain = await client.query(`
+      UPDATE importer_sources s
+         SET status = 'ACTIVE',
+             cooldown_until = NULL,
+             blocked_reason = NULL,
+             updated_at = now()
+        FROM importer_lite_source_health h
+       WHERE h.source = s.id
+         AND s.enabled = true
+         AND s.status = 'COOLDOWN'
+         AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+         AND h.health IN ('HEALTHY', 'RECOVERING')
+         AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+    `).catch(() => ({ rowCount: 0 }));
+    summary.healedFalseDegradedSources = (healedNovel.rowCount || 0) + (healed.rowCount || 0) + (syncedSplitBrain.rowCount || 0);
+
+    // Strategy 5a/5b (run BEFORE Strategy 3 so currently BLOCKED tasks trigger missing
+    // alternative-source syncs and cross-source v7 discovery before Strategy 3 wakes them to READY):
+    // Check alt-mapping sync and cross-source discovery budgets INDEPENDENTLY
+    // so queued cross-source v7 discovery never starves already-mapped alternative source syncs.
+    if (options.runDeepMaintenance !== false) {
+      const altSyncInFlightRes = await client.query<{ cnt: number }>(`
+        SELECT count(*)::int AS cnt
+        FROM importer_lite_tasks
+        WHERE state = 'READY'
+          AND task_type = 'CATALOG'
+          AND priority = 2
+          AND monitoring = false
+          AND (checkpoint ? 'blockedChapterAltSync' OR checkpoint ? 'orphanRouteSync')
+      `).catch(() => ({ rows: [{ cnt: 0 }] }));
+      const altSyncBudget = Math.max(0, Math.min(crossSourceLimit, 150 - Number(altSyncInFlightRes.rows[0]?.cnt || 0)));
+
+      // Strategy 5a: Sync already-mapped alternative active sources FIRST for works whose chapter
+      // is blocked on a failing source (e.g. egotoons/hanamiheaven/neotoons/fleurblanche multi-mapped works).
+      const syncMapped = altSyncBudget > 0
+        ? await client.query<{ id: string; work_key: string }>(`
+        WITH blocked_works AS MATERIALIZED (
+          SELECT DISTINCT ON (t.work_id, t.chapter_key) t.work_id, t.chapter_key, t.updated_at
+          FROM importer_lite_tasks t
+          WHERE t.task_type = 'IMPORT_CHAPTER'
+            AND t.state = 'BLOCKED'
+            AND t.work_id IS NOT NULL
+            AND (
+              COALESCE(t.reason, '') ~ '^(?:PAGE_HTTP_40[34]|PAGE_HTTP_422|INVALID_PAGE_MANIFEST|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|NO_CONFIRMED_ROUTE|ALL_ROUTES_UNHEALTHY|MAX_ATTEMPTS_EXHAUSTED|UPLOAD_OUTCOME_UNKNOWN|PAGE_NON_IMAGE_RESPONSE|CHAPTER_MANIFEST_TIMEOUT|fetch failed|CHAPTER_NUMBER_COLLISION)'
+              OR COALESCE(t.reason, '') ~ '(?:Formato não permitido|Cada página deve ter|Dimensões inválidas|Imagens animadas)'
+            )
+          ORDER BY t.work_id, t.chapter_key, t.updated_at ASC
+        ),
+        ordered_blocked AS (
+          SELECT work_id, chapter_key
+          FROM blocked_works
+          ORDER BY updated_at ASC
+          LIMIT $1 * 3
+        ),
+        alt_mappings AS (
+          SELECT DISTINCT ON (m.work_id, m.source)
+                 m.work_id, m.source, m.source_work_id
+          FROM ordered_blocked bw
+          JOIN importer_work_mappings m ON m.work_id = bw.work_id
+          JOIN importer_sources s ON s.id = m.source
+          LEFT JOIN importer_lite_source_health h ON h.source = m.source
+          WHERE s.enabled = true
+            AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+            AND COALESCE(s.chapter_ingestion_enabled, true) = true
+            AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+            AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+            AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+            AND NOT EXISTS (
+              SELECT 1 FROM importer_lite_chapter_sources cs
+              WHERE cs.work_id = bw.work_id
+                AND cs.canonical_chapter_key = bw.chapter_key
+                AND cs.source = m.source
+            )
+          LIMIT $1
+        )
+        INSERT INTO importer_lite_tasks (
+          task_type, work_id, work_key, priority, base_priority, idempotency_key, max_attempts, payload, checkpoint
+        )
+        SELECT 'CATALOG',
+               am.work_id,
+               'work:' || am.work_id::text,
+               2,
+               2,
+               'lite:catalog:' || am.source || ':' || am.source_work_id,
+               8,
+               jsonb_build_object(
+                 'workId', am.work_id::text,
+                 'source', am.source,
+                 'sourceWorkId', am.source_work_id,
+                 'blockedChapterAltSync', true
+               ),
+               jsonb_build_object('blockedChapterAltSync', true, 'recoveryState', 'SEARCHING_ALTERNATIVE')
+        FROM alt_mappings am
+        ON CONFLICT (idempotency_key) DO UPDATE
+          SET state = 'READY',
+              monitoring = false,
+              priority = LEAST(importer_lite_tasks.priority, 2),
+              attempts = 0,
+              reason = NULL,
+              next_run_at = now(),
+              checkpoint = COALESCE(importer_lite_tasks.checkpoint, '{}'::jsonb) || '{"blockedChapterAltSync":true}'::jsonb,
+              updated_at = now()
+        WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
+          AND importer_lite_tasks.updated_at < now() - interval '30 minutes'
+        RETURNING id::text AS id, work_key
+      `, [altSyncBudget]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }))
+        : { rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> };
+
+      const crossSourceInFlightRes = await client.query<{ cnt: number }>(`
+        SELECT count(*)::int AS cnt
+        FROM importer_lite_tasks
+        WHERE state = 'READY'
+          AND task_type = 'CATALOG'
+          AND priority = 2
+          AND monitoring = false
+          AND payload ? 'blockedWorkRecovery'
+      `).catch(() => ({ rows: [{ cnt: 0 }] }));
+      const crossSourceBudget = Math.max(0, Math.min(crossSourceLimit, 150 - Number(crossSourceInFlightRes.rows[0]?.cnt || 0)));
+
+      // Strategy 5b: Queue bounded P2 cross-source discovery for ANY BLOCKED work lacking an unfailed healthy route
+      const crossSource = crossSourceBudget > 0
+        ? await client.query<{ id: string; work_key: string }>(`
+        WITH target_works AS (
+          SELECT DISTINCT t.work_id
+          FROM importer_lite_tasks t
+          WHERE t.task_type = 'IMPORT_CHAPTER'
+            AND t.state = 'BLOCKED'
+            AND t.work_id IS NOT NULL
+            AND COALESCE(t.reason, '') NOT LIKE ALL($2::text[])
+            AND NOT EXISTS (
+              SELECT 1
+              FROM importer_lite_tasks dt
+              WHERE dt.idempotency_key = 'lite:metadata:cross-source:v7:' || t.work_id::text
+                AND (
+                  dt.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+                  OR (dt.state IN ('DONE', 'BLOCKED') AND dt.updated_at >= now() - interval '1 hour')
+                )
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM importer_lite_chapter_sources cs
+              JOIN importer_sources s ON s.id = cs.source
+              LEFT JOIN importer_lite_source_health h ON h.source = cs.source
+              WHERE cs.work_id = t.work_id
+                AND cs.canonical_chapter_key = t.chapter_key
+                AND cs.confirmed = true
+                AND COALESCE(cs.has_chapter, true) = true
+                AND s.enabled = true
+                AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+                AND cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                AND NOT (cs.source = ANY(ARRAY(
+                  SELECT jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                  )
+                )))
+            )
+          LIMIT $1
+        )
+        INSERT INTO importer_lite_tasks (
+          task_type, work_id, work_key, priority, base_priority, idempotency_key, max_attempts, payload, checkpoint
+        )
+        SELECT 'CATALOG',
+               tw.work_id,
+               'work:' || tw.work_id::text,
+               2,
+               2,
+               'lite:metadata:cross-source:v7:' || tw.work_id::text,
+               16,
+               jsonb_build_object(
+                 'workId', tw.work_id::text,
+                 'metadataEnrichment', true,
+                 'metadataEnrichmentVersion', 7,
+                 'metadataCrossSourceDiscovery', true,
+                 'blockedWorkRecovery', true
+               ),
+               jsonb_build_object('recoveryState', 'SEARCHING_ALTERNATIVE')
+        FROM target_works tw
+        ON CONFLICT (idempotency_key) DO UPDATE
+          SET state = 'READY',
+              monitoring = false,
+              priority = LEAST(importer_lite_tasks.priority, 2),
+              attempts = 0,
+              reason = NULL,
+              next_run_at = now(),
+              payload = COALESCE(importer_lite_tasks.payload, '{}'::jsonb) || '{"blockedWorkRecovery":true}'::jsonb,
+              checkpoint = (COALESCE(importer_lite_tasks.checkpoint, '{}'::jsonb) - 'checkedSources')
+                || '{"recoveryState":"SEARCHING_ALTERNATIVE"}'::jsonb,
+              updated_at = now()
+        WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
+          AND importer_lite_tasks.updated_at < now() - interval '1 hour'
+        RETURNING id::text AS id, work_key
+      `, [crossSourceBudget, EXTERNAL_NON_PUBLISHABLE_REASONS]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }))
+        : { rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> };
+
+      batchCrossSourceCount = (syncMapped.rowCount || 0) + (crossSource.rowCount || 0);
+      summary.queuedCrossSourceDiscovery = batchCrossSourceCount;
+      for (const r of [...syncMapped.rows, ...crossSource.rows]) {
+        touchedWorkKeys.push(r.work_key);
+        newlyDispatchedTaskIds.push(r.id);
+      }
+    }
 
     // Strategy 3: Check current in-flight P1 recovery chapter backlog (never count P0 or CATALOG tasks!)
     const inFlightRes = await client.query<{ cnt: number }>(`
@@ -307,6 +521,32 @@ export async function runDeterministicAutoRecoveryCycle(
                  COALESCE((t.checkpoint->>'recoveryAttempts')::int, (t.checkpoint->>'autoRecoveryRounds')::int, 0) AS prev_rounds,
                  t.reason AS prev_reason,
                  CASE WHEN t.task_type = 'CATALOG' THEN 0 WHEN t.task_type = 'PUBLISH' THEN 1 ELSE 2 END AS task_type_rank,
+                 (
+                   t.task_type = 'IMPORT_CHAPTER'
+                   AND t.work_id IS NOT NULL
+                   AND EXISTS (
+                     SELECT 1
+                     FROM importer_lite_chapter_sources cs
+                     JOIN importer_sources s ON s.id = cs.source
+                     LEFT JOIN importer_lite_source_health h ON h.source = cs.source
+                     WHERE cs.work_id = t.work_id
+                       AND cs.canonical_chapter_key = t.chapter_key
+                       AND cs.confirmed = true
+                       AND COALESCE(cs.has_chapter, true) = true
+                       AND s.enabled = true
+                       AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                       AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                       AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                       AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                       AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+                       AND cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                       AND NOT (cs.source = ANY(ARRAY(
+                         SELECT jsonb_array_elements_text(
+                           CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                         )
+                       )))
+                   )
+                 ) AS has_unfailed_healthy_route,
                  COALESCE(
                    (
                      SELECT cs.source
@@ -325,7 +565,10 @@ export async function runDeterministicAutoRecoveryCycle(
                        AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
                        AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
                        AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
-                     ORDER BY COALESCE(h.consecutive_failures, 0) ASC, cs.source ASC
+                     ORDER BY
+                       CASE WHEN cs.source = COALESCE(t.checkpoint->>'selectedSource', '') THEN 1 ELSE 0 END ASC,
+                       COALESCE(h.consecutive_failures, 0) ASC,
+                       cs.source ASC
                      LIMIT 1
                    ),
                    NULLIF(t.payload->>'source', ''),
@@ -341,6 +584,9 @@ export async function runDeterministicAutoRecoveryCycle(
             AND COALESCE(t.reason, '') <> ''
             AND COALESCE(t.reason, '') NOT LIKE ALL($2::text[])
             AND COALESCE(t.reason, '') LIKE ANY($3::text[])
+            AND COALESCE(t.reason, '') NOT LIKE 'Marked as AMBIGUOUS%'
+            AND COALESCE(t.reason, '') NOT LIKE 'METADATA_ENRICHMENT_AMBIGUOUS%'
+            AND COALESCE(t.reason, '') NOT LIKE 'AMBIGUOUS_CATALOG_MATCH%'
             AND (
               COALESCE(t.reason, '') NOT LIKE 'Conflict or low confidence%'
               OR COALESCE((t.checkpoint->>'recoveryAttempts')::int, (t.checkpoint->>'autoRecoveryRounds')::int, 0) < 1
@@ -369,12 +615,39 @@ export async function runDeterministicAutoRecoveryCycle(
               )
             )
             AND (
-              $4::boolean = true
+              ($4::boolean = true AND ($6::text IS NULL OR COALESCE(t.checkpoint->>'manualRecoveryRunId', '') IS DISTINCT FROM $6::text))
               OR COALESCE((t.checkpoint->>'recoveryAttempts')::int, (t.checkpoint->>'autoRecoveryRounds')::int, 0) < $5
             )
             AND (
-              $4::boolean = true
+              ($4::boolean = true AND ($6::text IS NULL OR COALESCE(t.checkpoint->>'manualRecoveryRunId', '') IS DISTINCT FROM $6::text))
               OR t.updated_at <= now() - (${nextReevaluationExprSql()})
+              OR (
+                t.task_type = 'IMPORT_CHAPTER'
+                AND t.work_id IS NOT NULL
+                AND COALESCE(t.reason, '') ~ $7::text
+                AND EXISTS (
+                  SELECT 1
+                  FROM importer_lite_chapter_sources cs
+                  JOIN importer_sources s ON s.id = cs.source
+                  LEFT JOIN importer_lite_source_health h ON h.source = cs.source
+                  WHERE cs.work_id = t.work_id
+                    AND cs.canonical_chapter_key = t.chapter_key
+                    AND cs.confirmed = true
+                    AND COALESCE(cs.has_chapter, true) = true
+                    AND s.enabled = true
+                    AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                    AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                    AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                    AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                    AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+                    AND cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                    AND NOT (cs.source = ANY(ARRAY(
+                      SELECT jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                      )
+                    )))
+                )
+              )
             )
             AND (
               t.task_type <> 'IMPORT_CHAPTER'
@@ -397,6 +670,18 @@ export async function runDeterministicAutoRecoveryCycle(
                   AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
                   AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
                   AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+                  AND (
+                    COALESCE(t.reason, '') !~ $7::text
+                    OR (
+                      cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                      AND NOT (cs.source = ANY(ARRAY(
+                        SELECT jsonb_array_elements_text(
+                          CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                        )
+                      )))
+                    )
+                    OR t.updated_at <= now() - (${nextReevaluationExprSql()})
+                  )
               )
             )
           ORDER BY
@@ -418,20 +703,20 @@ export async function runDeterministicAutoRecoveryCycle(
           WHERE work_rn <= 8
         ),
         ranked AS (
-          SELECT id, work_key, work_id, task_type, prev_rounds, prev_reason, src_rn, task_type_rank, priority, updated_at
+          SELECT id, work_key, work_id, task_type, prev_rounds, prev_reason, has_unfailed_healthy_route, src_rn, task_type_rank, priority, updated_at
           FROM fair_interleaved
           ORDER BY src_rn ASC, task_type_rank ASC, priority ASC, updated_at ASC, id ASC
           LIMIT $1
         ),
         candidates AS MATERIALIZED (
-          SELECT locked.id, r.work_key, r.work_id, r.task_type, r.prev_rounds, r.prev_reason
+          SELECT locked.id, r.work_key, r.work_id, r.task_type, r.prev_rounds, r.prev_reason, r.has_unfailed_healthy_route
           FROM ranked r
           JOIN importer_lite_tasks locked ON locked.id = r.id
           ORDER BY r.src_rn ASC, r.task_type_rank ASC, r.priority ASC, r.updated_at ASC, locked.id ASC
           FOR UPDATE OF locked SKIP LOCKED
         ),
         numbered AS (
-          SELECT id, work_key, work_id, task_type, prev_rounds, prev_reason, row_number() OVER () AS rn
+          SELECT id, work_key, work_id, task_type, prev_rounds, prev_reason, has_unfailed_healthy_route, row_number() OVER () AS rn
           FROM candidates
         ),
         cleaned_uploads AS (
@@ -474,8 +759,31 @@ export async function runDeterministicAutoRecoveryCycle(
                    - 'selectedSource'
                    - 'sourceChapterId'
                    - 'coolingSources'
-                   - 'failedSources'
-                 ) || jsonb_build_object(
+                 ) || CASE
+                   WHEN c.has_unfailed_healthy_route THEN
+                     jsonb_build_object(
+                       'failedSources', COALESCE((
+                         SELECT jsonb_agg(fs_val)
+                         FROM (
+                           SELECT DISTINCT elem AS fs_val
+                           FROM (
+                             SELECT jsonb_array_elements_text(
+                               CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                             ) AS elem
+                             UNION ALL
+                             SELECT v AS elem
+                             FROM unnest(ARRAY[
+                               NULLIF(t.checkpoint->>'selectedSource', ''),
+                               NULLIF(t.checkpoint->>'lastFailedSource', '')
+                             ]) AS v
+                             WHERE v IS NOT NULL
+                           ) merged_fs
+                         ) clean_fs
+                       ), '[]'::jsonb)
+                     )
+                   ELSE
+                     jsonb_build_object('failedSources', '[]'::jsonb)
+                 END || jsonb_build_object(
                    'autoRecoveryRounds', c.prev_rounds + 1,
                    'recoveryAttempts', c.prev_rounds + 1,
                    'recoveryState', 'RECOVERING',
@@ -497,6 +805,7 @@ export async function runDeterministicAutoRecoveryCycle(
         manualForceBypassCooldown,
         MAX_AUTO_RECOVERY_ROUNDS + 50,
         activeRunId,
+        SOURCE_DEFECT_REGEX,
       ]);
 
       batchWokenCount = woken.rowCount || 0;
@@ -506,6 +815,55 @@ export async function runDeterministicAutoRecoveryCycle(
         touchedWorkKeys.push(r.work_key);
         newlyDispatchedTaskIds.push(r.id);
       }
+    }
+
+    // Strategy 3b: Explicitly label exhausted external-waiting chapters as WAITING_EXTERNAL_RECHECK
+    // with progressive nextEvaluationAt so nothing stays classified as permanent/irresolvivel.
+    if (options.runDeepMaintenance !== false) {
+      await client.query(`
+        WITH waiting AS (
+          SELECT t.id,
+                 t.updated_at + (${nextReevaluationExprSql()}) AS eval_at
+          FROM importer_lite_tasks t
+          WHERE t.task_type = 'IMPORT_CHAPTER'
+            AND t.state = 'BLOCKED'
+            AND t.monitoring = false
+            AND COALESCE(t.checkpoint->>'recoveryState', '') <> 'WAITING_EXTERNAL_RECHECK'
+            AND COALESCE(t.reason, '') NOT LIKE ALL($1::text[])
+            AND NOT EXISTS (
+              SELECT 1
+              FROM importer_lite_chapter_sources cs
+              JOIN importer_sources s ON s.id = cs.source
+              LEFT JOIN importer_lite_source_health h ON h.source = cs.source
+              WHERE cs.work_id = t.work_id
+                AND cs.canonical_chapter_key = t.chapter_key
+                AND cs.confirmed = true
+                AND COALESCE(cs.has_chapter, true) = true
+                AND s.enabled = true
+                AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+                AND cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                AND NOT (cs.source = ANY(ARRAY(
+                  SELECT jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                  )
+                )))
+            )
+          LIMIT 250
+          FOR UPDATE OF t SKIP LOCKED
+        )
+        UPDATE importer_lite_tasks t
+           SET checkpoint = COALESCE(t.checkpoint, '{}'::jsonb) || jsonb_build_object(
+                 'recoveryState', 'WAITING_EXTERNAL_RECHECK',
+                 'nextEvaluationAt', to_char(GREATEST(w.eval_at, now() + interval '15 minutes') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+               ),
+               updated_at = t.updated_at
+          FROM waiting w
+         WHERE t.id = w.id
+      `, [EXTERNAL_NON_PUBLISHABLE_REASONS]).catch(() => {});
     }
 
     // Strategy 4: Re-queue empty IMPORTER orphan drafts (never MANUAL / SCAN)
@@ -699,155 +1057,8 @@ export async function runDeterministicAutoRecoveryCycle(
       }
     }
 
-    // Strategy 5a/5b: Check recovery catalog queue budget independently so cross-source discovery
-    // never stalls while IMPORT_CHAPTER recovery capacity is saturated.
-    if (options.runDeepMaintenance !== false) {
-      const inFlightCatalogRecRes = await client.query<{ cnt: number }>(`
-        SELECT count(*)::int AS cnt
-        FROM importer_lite_tasks
-        WHERE state = 'READY'
-          AND task_type = 'CATALOG'
-          AND priority = 2
-          AND monitoring = false
-          AND (checkpoint ? 'blockedChapterAltSync' OR checkpoint ? 'orphanRouteSync' OR payload ? 'blockedWorkRecovery')
-      `).catch(() => ({ rows: [{ cnt: 0 }] }));
-      const catalogBudget = Math.max(0, Math.min(crossSourceLimit, 250 - Number(inFlightCatalogRecRes.rows[0]?.cnt || 0)));
-
-      // Strategy 5a: Sync already-mapped alternative active sources FIRST for works whose chapter
-      // is blocked on a failing source (e.g. egotoons/hanamiheaven/neotoons multi-mapped works).
-      const syncMapped = catalogBudget > 0
-        ? await client.query<{ id: string; work_key: string }>(`
-        WITH blocked_works AS MATERIALIZED (
-          SELECT DISTINCT t.work_id, t.chapter_key
-          FROM importer_lite_tasks t
-          WHERE t.task_type = 'IMPORT_CHAPTER'
-            AND t.state = 'BLOCKED'
-            AND t.work_id IS NOT NULL
-            AND COALESCE(t.reason, '') ~ '^(?:PAGE_HTTP_40[34]|INVALID_PAGE_MANIFEST|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|NO_CONFIRMED_ROUTE|ALL_ROUTES_UNHEALTHY)'
-          ORDER BY t.work_id
-          LIMIT $1
-        ),
-        alt_mappings AS (
-          SELECT DISTINCT ON (m.work_id, m.source)
-                 m.work_id, m.source, m.source_work_id
-          FROM blocked_works bw
-          JOIN importer_work_mappings m ON m.work_id = bw.work_id
-          JOIN importer_sources s ON s.id = m.source
-          LEFT JOIN importer_lite_source_health h ON h.source = m.source
-          WHERE s.enabled = true
-            AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
-            AND COALESCE(s.chapter_ingestion_enabled, true) = true
-            AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
-            AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
-            AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
-            AND NOT EXISTS (
-              SELECT 1 FROM importer_lite_chapter_sources cs
-              WHERE cs.work_id = bw.work_id
-                AND cs.canonical_chapter_key = bw.chapter_key
-                AND cs.source = m.source
-            )
-          LIMIT $1
-        )
-        INSERT INTO importer_lite_tasks (
-          task_type, work_id, work_key, priority, base_priority, idempotency_key, max_attempts, payload, checkpoint
-        )
-        SELECT 'CATALOG',
-               am.work_id,
-               'work:' || am.work_id::text,
-               2,
-               2,
-               'lite:catalog:' || am.source || ':' || am.source_work_id,
-               8,
-               jsonb_build_object(
-                 'workId', am.work_id::text,
-                 'source', am.source,
-                 'sourceWorkId', am.source_work_id,
-                 'blockedChapterAltSync', true
-               ),
-               jsonb_build_object('blockedChapterAltSync', true, 'recoveryState', 'SEARCHING_ALTERNATIVE')
-        FROM alt_mappings am
-        ON CONFLICT (idempotency_key) DO UPDATE
-          SET state = 'READY',
-              monitoring = false,
-              priority = LEAST(importer_lite_tasks.priority, 2),
-              attempts = 0,
-              reason = NULL,
-              next_run_at = now(),
-              checkpoint = COALESCE(importer_lite_tasks.checkpoint, '{}'::jsonb) || '{"blockedChapterAltSync":true}'::jsonb,
-              updated_at = now()
-        WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
-          AND importer_lite_tasks.updated_at < now() - interval '30 minutes'
-        RETURNING id::text AS id, work_key
-      `, [catalogBudget]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }))
-        : { rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> };
-
-      // Strategy 5b: Queue bounded P2 cross-source discovery for single-source BLOCKED works
-      const crossSource = catalogBudget > 0
-        ? await client.query<{ id: string; work_key: string }>(`
-        WITH target_works AS (
-          SELECT DISTINCT t.work_id
-          FROM importer_lite_tasks t
-          WHERE t.task_type = 'IMPORT_CHAPTER'
-            AND t.state = 'BLOCKED'
-            AND t.work_id IS NOT NULL
-            AND NOT EXISTS (
-              SELECT 1
-              FROM importer_lite_tasks dt
-              WHERE dt.idempotency_key = 'lite:metadata:cross-source:v7:' || t.work_id::text
-                AND dt.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
-            )
-            AND (
-              SELECT count(DISTINCT m.source)
-              FROM importer_work_mappings m
-              JOIN importer_sources s ON s.id = m.source
-              WHERE m.work_id = t.work_id
-                AND s.enabled = true
-                AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
-            ) < 2
-          LIMIT $1
-        )
-        INSERT INTO importer_lite_tasks (
-          task_type, work_id, work_key, priority, base_priority, idempotency_key, max_attempts, payload, checkpoint
-        )
-        SELECT 'CATALOG',
-               tw.work_id,
-               'work:' || tw.work_id::text,
-               2,
-               2,
-               'lite:metadata:cross-source:v7:' || tw.work_id::text,
-               16,
-               jsonb_build_object(
-                 'workId', tw.work_id::text,
-                 'metadataEnrichment', true,
-                 'metadataEnrichmentVersion', 7,
-                 'metadataCrossSourceDiscovery', true,
-                 'blockedWorkRecovery', true
-               ),
-               jsonb_build_object('recoveryState', 'SEARCHING_ALTERNATIVE')
-        FROM target_works tw
-        ON CONFLICT (idempotency_key) DO UPDATE
-          SET state = 'READY',
-              priority = LEAST(importer_lite_tasks.priority, 2),
-              attempts = 0,
-              reason = NULL,
-              next_run_at = now(),
-              updated_at = now()
-        WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
-          AND importer_lite_tasks.updated_at < now() - interval '1 hour'
-        RETURNING id::text AS id, work_key
-      `, [catalogBudget]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }))
-        : { rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> };
-
-      batchCrossSourceCount = (syncMapped.rowCount || 0) + (crossSource.rowCount || 0);
-      summary.queuedCrossSourceDiscovery = batchCrossSourceCount;
-      for (const r of [...syncMapped.rows, ...crossSource.rows]) {
-        touchedWorkKeys.push(r.work_key);
-        newlyDispatchedTaskIds.push(r.id);
-      }
-    }
-
     // Strategy 6: Continuous multi-batch tracking on `importer_recovery_runs`.
-    // Accumulates batch progress across unlimited cycles until zero recoverable work remains.
+    // Computes honest run metrics directly from per-run task markers without 2,000-UUID truncation.
     const batchDispatchedTotal = batchWokenCount + batchOrphansCount + batchCrossSourceCount;
     const remainingStats = await client.query<{
       remaining_eligible: number;
@@ -857,23 +1068,51 @@ export async function runDeterministicAutoRecoveryCycle(
     }>(`
       SELECT
         count(*) FILTER (
-          WHERE COALESCE(reason, '') NOT LIKE ALL($1::text[])
-            AND COALESCE(reason, '') NOT LIKE 'Conflict or low confidence%'
-            AND COALESCE(reason, '') NOT LIKE 'AMBIGUOUS_CATALOG_MATCH%'
+          WHERE COALESCE(t.reason, '') NOT LIKE ALL($1::text[])
+            AND COALESCE(t.reason, '') NOT LIKE ALL($2::text[])
+            AND (
+              $3::text IS NULL
+              OR COALESCE(t.checkpoint->>'manualRecoveryRunId', '') IS DISTINCT FROM $3::text
+              OR (
+                t.task_type = 'IMPORT_CHAPTER'
+                AND t.work_id IS NOT NULL
+                AND EXISTS (
+                  SELECT 1
+                  FROM importer_lite_chapter_sources cs
+                  JOIN importer_sources s ON s.id = cs.source
+                  LEFT JOIN importer_lite_source_health h ON h.source = cs.source
+                  WHERE cs.work_id = t.work_id
+                    AND cs.canonical_chapter_key = t.chapter_key
+                    AND cs.confirmed = true
+                    AND COALESCE(cs.has_chapter, true) = true
+                    AND s.enabled = true
+                    AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                    AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                    AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                    AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                    AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+                    AND cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                    AND NOT (cs.source = ANY(ARRAY(
+                      SELECT jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                      )
+                    )))
+                )
+              )
+            )
         )::int AS remaining_eligible,
         count(*) FILTER (
-          WHERE COALESCE(reason, '') LIKE ANY($1::text[])
+          WHERE COALESCE(t.reason, '') LIKE ANY($1::text[])
         )::int AS external_waiting,
         count(*) FILTER (
-          WHERE COALESCE(reason, '') LIKE 'Conflict or low confidence%'
-             OR COALESCE(reason, '') LIKE 'AMBIGUOUS_CATALOG_MATCH%'
+          WHERE COALESCE(t.reason, '') LIKE ANY($2::text[])
         )::int AS review_waiting,
-        min((checkpoint->>'nextEvaluationAt')::timestamptz) FILTER (
-          WHERE checkpoint ? 'nextEvaluationAt'
+        min((t.checkpoint->>'nextEvaluationAt')::timestamptz) FILTER (
+          WHERE t.checkpoint ? 'nextEvaluationAt'
         ) AS next_eval
-      FROM importer_lite_tasks
-      WHERE state = 'BLOCKED' AND monitoring = false
-    `, [EXTERNAL_NON_PUBLISHABLE_REASONS]).catch(() => ({
+      FROM importer_lite_tasks t
+      WHERE t.state = 'BLOCKED' AND t.monitoring = false
+    `, [EXTERNAL_NON_PUBLISHABLE_REASONS, HUMAN_REVIEW_REASONS, activeRunId]).catch(() => ({
       rows: [{ remaining_eligible: 0, external_waiting: 0, review_waiting: 0, next_eval: null }],
     }));
     const stats = remainingStats.rows[0] || {
@@ -890,9 +1129,12 @@ export async function runDeterministicAutoRecoveryCycle(
                r.completed_recovered_count,
                COALESCE((
                  SELECT count(*)::int
-                 FROM unnest(r.tracked_task_ids) AS tid
-                 JOIN public.importer_lite_tasks t ON t.id = tid
-                 WHERE t.state = 'DONE'
+                 FROM public.importer_lite_tasks t
+                 WHERE (
+                   (t.checkpoint ? 'manualRecoveryRunId' AND t.checkpoint->>'manualRecoveryRunId' = r.id::text)
+                   OR t.id = ANY(r.tracked_task_ids)
+                 )
+                   AND t.state = 'DONE'
                    AND t.work_id IS NOT NULL
                    AND (
                      t.task_type <> 'IMPORT_CHAPTER'
@@ -906,19 +1148,38 @@ export async function runDeterministicAutoRecoveryCycle(
                    )
                ), 0)
              ),
-             executed_count = COALESCE((
-               SELECT count(*)::int
-               FROM unnest(r.tracked_task_ids) AS tid
-               JOIN public.importer_lite_tasks t ON t.id = tid
-               WHERE t.state IN ('DONE', 'BLOCKED', 'RETRY_WAIT')
-                 AND (t.state <> 'RETRY_WAIT' OR t.attempts > 0)
-             ), 0),
+             executed_count = GREATEST(
+               r.executed_count,
+               COALESCE((
+                 SELECT count(*)::int
+                 FROM public.importer_lite_tasks t
+                 WHERE (
+                   (t.checkpoint ? 'manualRecoveryRunId' AND t.checkpoint->>'manualRecoveryRunId' = r.id::text)
+                   OR t.id = ANY(r.tracked_task_ids)
+                 )
+                   AND t.state IN ('DONE', 'BLOCKED', 'RETRY_WAIT')
+                   AND (t.state <> 'RETRY_WAIT' OR t.attempts > 0)
+               ), 0)
+             ),
              batches_dispatched = r.batches_dispatched + CASE WHEN $1::int > 0 AND r.continuous = true AND r.id::text = $6::text THEN 1 ELSE 0 END,
              dispatched_count = r.dispatched_count + CASE WHEN r.id::text = $6::text THEN $1::int ELSE 0 END,
              closed_resolved_count = r.closed_resolved_count + $2::int,
              orphans_requeued_count = r.orphans_requeued_count + CASE WHEN r.id::text = $6::text THEN $3::int ELSE 0 END,
              cross_source_queued_count = r.cross_source_queued_count + CASE WHEN r.id::text = $6::text THEN $4::int ELSE 0 END,
-             new_routes_discovered = r.new_routes_discovered + CASE WHEN r.id::text = $6::text THEN $4::int ELSE 0 END,
+             new_routes_discovered = COALESCE((
+               SELECT count(*)::int
+               FROM public.importer_lite_chapter_sources cs
+               WHERE cs.created_at >= r.created_at
+                 AND cs.work_id IN (
+                   SELECT DISTINCT t.work_id
+                   FROM public.importer_lite_tasks t
+                   WHERE (
+                     (t.checkpoint ? 'manualRecoveryRunId' AND t.checkpoint->>'manualRecoveryRunId' = r.id::text)
+                     OR t.id = ANY(r.tracked_task_ids)
+                   )
+                     AND t.work_id IS NOT NULL
+                 )
+             ), r.new_routes_discovered),
              temporary_external_count = $7::int,
              human_review_count = $8::int,
              next_evaluation_at = $9::timestamptz,
@@ -933,9 +1194,12 @@ export async function runDeterministicAutoRecoveryCycle(
                WHEN r.continuous = true AND $10::int > 0 THEN 'RUNNING'
                WHEN cardinality(r.tracked_task_ids) = 0 AND $1::int = 0 AND $10::int = 0 THEN 'COMPLETED'
                WHEN NOT EXISTS (
-                 SELECT 1 FROM unnest(r.tracked_task_ids || CASE WHEN r.id::text = $6::text THEN $5::uuid[] ELSE '{}'::uuid[] END) AS tid
-                 JOIN public.importer_lite_tasks t ON t.id = tid
-                 WHERE t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+                 SELECT 1 FROM public.importer_lite_tasks t
+                 WHERE (
+                   (t.checkpoint ? 'manualRecoveryRunId' AND t.checkpoint->>'manualRecoveryRunId' = r.id::text)
+                   OR t.id = ANY(r.tracked_task_ids || CASE WHEN r.id::text = $6::text THEN $5::uuid[] ELSE '{}'::uuid[] END)
+                 )
+                   AND t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
                ) AND $10::int = 0 THEN 'COMPLETED'
                WHEN r.status = 'PENDING' AND ($1::int > 0 OR cardinality(r.tracked_task_ids) > 0) THEN 'RUNNING'
                ELSE r.status
@@ -944,9 +1208,12 @@ export async function runDeterministicAutoRecoveryCycle(
                WHEN r.id::text <> $6::text AND r.status = 'DISPATCHED' AND r.created_at < now() - interval '10 minutes' THEN COALESCE(r.finished_at, now())
                WHEN NOT (r.continuous = true AND $10::int > 0)
                  AND NOT EXISTS (
-                   SELECT 1 FROM unnest(r.tracked_task_ids || CASE WHEN r.id::text = $6::text THEN $5::uuid[] ELSE '{}'::uuid[] END) AS tid
-                   JOIN public.importer_lite_tasks t ON t.id = tid
-                   WHERE t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+                   SELECT 1 FROM public.importer_lite_tasks t
+                   WHERE (
+                     (t.checkpoint ? 'manualRecoveryRunId' AND t.checkpoint->>'manualRecoveryRunId' = r.id::text)
+                     OR t.id = ANY(r.tracked_task_ids || CASE WHEN r.id::text = $6::text THEN $5::uuid[] ELSE '{}'::uuid[] END)
+                   )
+                     AND t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
                  )
                  AND $10::int = 0
                THEN COALESCE(r.finished_at, now())

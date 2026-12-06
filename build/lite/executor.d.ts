@@ -204,5 +204,10 @@ export declare class LiteExecutor {
     importChapter(task: LiteTask, workerId: string, options?: {
         inlinePublish?: boolean;
     }): Promise<void>;
+    /**
+     * Escalates a blocked chapter to sync already-mapped alternative sources
+     * AND (re)run cross-source discovery across healthy catalogs.
+     */
+    private triggerAlternativeRouteDiscovery;
     publish(task: LiteTask, workerId: string): Promise<void>;
 }
