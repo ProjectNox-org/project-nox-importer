@@ -1853,6 +1853,12 @@ export class LiteRepository {
           t.priority,
           t.payload->>'source' AS source,
           t.created_at,
+          (
+            t.checkpoint ? 'manualRecoveryRunId'
+            OR t.checkpoint ? 'recoveryAttempts'
+            OR t.payload ? 'blockedChapterAltSync'
+            OR t.payload ? 'orphanRouteSync'
+          ) AS is_recovery_catalog,
           (COALESCE(w.content_rating, 'GENERAL') = 'ADULT_18'
             OR lower(COALESCE(t.payload->>'source', '')) IN (${ADULT_ONLY_SOURCES_SQL})) AS is_adult_priority,
           (COALESCE(h.health, 'HEALTHY') = 'HEALTHY' AND COALESCE(h.consecutive_failures, 0) = 0) AS is_healthy_source
@@ -1888,6 +1894,7 @@ export class LiteRepository {
           AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
         ORDER BY
           t.priority ASC,
+          is_recovery_catalog DESC,
           is_adult_priority DESC,
           is_healthy_source DESC,
           CASE WHEN (t.payload->>'source') > $3 THEN 0 ELSE 1 END,
@@ -1901,6 +1908,7 @@ export class LiteRepository {
         JOIN importer_lite_tasks locked ON locked.id = rc.id
         ORDER BY
           rc.priority ASC,
+          rc.is_recovery_catalog DESC,
           rc.is_adult_priority DESC,
           rc.is_healthy_source DESC,
           CASE WHEN rc.source > $3 THEN 0 ELSE 1 END,

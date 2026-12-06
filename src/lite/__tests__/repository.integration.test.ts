@@ -26,6 +26,8 @@ const postFixtureMigrations = [
   '20261206030000_v3_staff_fairness_and_catalog_claim_fix.sql',
   '20261206120000_importer_adaptive_health_and_recovery.sql',
   '20261206180000_importer_continuous_recovery_and_panel_perf.sql',
+  '20261206190000_importer_p1_recovery_priority_lane.sql',
+  '20261206200000_importer_p1_recovery_bypass_strict_focus.sql',
 ]
   .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 
@@ -7317,5 +7319,93 @@ describe('LiteRepository against the additive Lite migration', () => {
     await repo.finish(c2!, 'strict-worker-2', { state: 'DONE', checkpoint: { mediaIds: [ids.page] } });
     const c3 = await repo.claim('strict-worker-3', 120, { preferredCategory: 'NORMAL', chaptersOnly: true });
     expect(c3?.idempotencyKey).toBe('strict-p2');
+  });
+
+  it('claims P1_RECOVERY ahead of focused P1_GENERIC under strictFocus=true while keeping P0 > STAFF > P1_RECOVERY > P1_GENERIC', async () => {
+    const p0Id = '00000000-0000-4000-9200-000000000001';
+    const staffId = '00000000-0000-4000-9200-000000000002';
+    const focusP1Id = '00000000-0000-4000-9200-000000000003';
+    const recP1UnpubId = '00000000-0000-4000-9200-000000000004';
+
+    await db.query(
+      `INSERT INTO works(id, title, slug, cover_id, content_rating, age_rating, published)
+       VALUES
+         ($1::uuid, 'SF P0 Work', 'sf-p0', $5::uuid, 'GENERAL', 0, true),
+         ($2::uuid, 'SF Staff Work', 'sf-staff', $5::uuid, 'GENERAL', 0, true),
+         ($3::uuid, 'SF Focus P1 Work', 'sf-focus-p1', $5::uuid, 'GENERAL', 0, true),
+         ($4::uuid, 'SF Recovery Unpub P1', 'sf-rec-p1', $5::uuid, 'ADULT_18', 18, false)`,
+      [p0Id, staffId, focusP1Id, recP1UnpubId, ids.cover],
+    );
+    await db.query(`INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`, [staffId, ids.staff]);
+    // Ensure focusP1Id satisfies requireP1A=true (at least one published chapter), while recP1UnpubId has none.
+    await db.query(
+      `INSERT INTO chapters(id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, origin, published_at)
+       VALUES ('00000000-0000-4000-9200-0000000000a1'::uuid, $1::uuid, 0, '0', 'pt-br|default|chapter|0|-', 'n|000000000000|000000000000|||', 'IMPORTER', now())`,
+      [focusP1Id],
+    );
+
+    const chKey = 'pt-br|default|chapter|1|-';
+    for (const [wid, prio, idk, cp] of [
+      [focusP1Id, 'P1', 'sf-focus-p1', {}],
+      [recP1UnpubId, 'P1', 'sf-rec-p1', { manualRecoveryRunId: 'run-sf-1', recoveryAttempts: 1 }],
+      [staffId, 'P1', 'sf-staff', {}],
+      [p0Id, 'P0', 'sf-p0', {}],
+    ] as const) {
+      await db.query(
+        `INSERT INTO importer_work_mappings(source, source_work_id, work_id) VALUES('source-a', $1, $2::uuid) ON CONFLICT DO NOTHING`,
+        [`map-${idk}`, wid],
+      );
+      await repo.enqueue({
+        taskType: 'IMPORT_CHAPTER',
+        workId: wid,
+        workKey: `work:${wid}`,
+        chapterKey: chKey,
+        priority: prio,
+        idempotencyKey: idk,
+        payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-a' },
+        checkpoint: cp,
+      });
+      await confirmChapterRoute(wid, chKey, 'source-a');
+    }
+
+    const r0 = await repo.claim('sf-worker-0', 120, {
+      preferredCategory: 'NORMAL',
+      chaptersOnly: true,
+      focusWorkKeys: [`work:${focusP1Id}`],
+      preferFocus: true,
+      strictFocus: true,
+      requireP1A: true,
+    });
+    expect(r0?.idempotencyKey).toBe('sf-p0');
+
+    const r1 = await repo.claim('sf-worker-1', 120, {
+      preferredCategory: 'NORMAL',
+      chaptersOnly: true,
+      focusWorkKeys: [`work:${focusP1Id}`],
+      preferFocus: true,
+      strictFocus: true,
+      requireP1A: true,
+    });
+    expect(r1?.idempotencyKey).toBe('sf-staff');
+
+    const r2 = await repo.claim('sf-worker-2', 120, {
+      preferredCategory: 'NORMAL',
+      chaptersOnly: true,
+      focusWorkKeys: [`work:${focusP1Id}`],
+      preferFocus: true,
+      strictFocus: true,
+      requireP1A: true,
+    });
+    expect(r2?.idempotencyKey).toBe('sf-rec-p1');
+
+    const r3 = await repo.claim('sf-worker-3', 120, {
+      preferredCategory: 'NORMAL',
+      chaptersOnly: true,
+      focusWorkKeys: [`work:${focusP1Id}`],
+      preferFocus: true,
+      strictFocus: true,
+      requireP1A: true,
+    });
+    expect(r3?.idempotencyKey).toBe('sf-focus-p1');
   });
 });
