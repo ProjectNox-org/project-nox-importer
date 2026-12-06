@@ -52,6 +52,11 @@ const TRANSIENT_OR_RECOVERABLE_PREFIXES = [
     'WORK_PRESENTATION_INCOMPLETE%',
     'CHAPTER_NUMBER_COLLISION%',
     'CHAPTER_OWNED_BY_OTHER_ORIGIN%',
+    'HTTP %',
+    'MangoToons HTTP %',
+    'Hentai da Tia HTTP %',
+    'DropeScan HTTP %',
+    'Rate limited%',
 ];
 const EXTERNAL_NON_PUBLISHABLE_REASONS = [
     'WORK_PROSE_NOVEL%',
@@ -71,9 +76,9 @@ function nextReevaluationExprSql() {
   END`;
 }
 export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, options = {}) {
-    const limit = Math.max(10, Math.min(250, options.batchLimit ?? 150));
-    const crossSourceLimit = Math.max(1, Math.min(80, options.crossSourceLimit ?? 25));
-    const maxInFlightRecoveryReady = Math.max(200, options.maxInFlightRecoveryReady ?? 400);
+    const limit = Math.max(10, Math.min(300, options.batchLimit ?? 200));
+    const crossSourceLimit = Math.max(1, Math.min(80, options.crossSourceLimit ?? 40));
+    const maxInFlightRecoveryReady = Math.max(200, options.maxInFlightRecoveryReady ?? 600);
     const summary = {
         closedResolved: 0,
         healedFalseDegradedSources: 0,
@@ -103,7 +108,7 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
         FROM public.importer_recovery_runs
         WHERE continuous = true
           AND status IN ('PENDING', 'RUNNING', 'DISPATCHED')
-        ORDER BY CASE WHEN trigger_type = 'MANUAL_GLOBAL' THEN 0 ELSE 1 END, created_at ASC
+        ORDER BY created_at DESC
         LIMIT 1
       `).catch(async () => {
                 await client.query('ROLLBACK TO SAVEPOINT sp_active_run').catch(() => { });
@@ -184,39 +189,67 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
         WHERE c.id = d.id
       `, [Math.max(500, limit * 3)]).catch(() => { });
         }
-        // Strategy 2: Heal sources stuck as DEGRADED due to content defects or expired cooldowns
-        const healed = await client.query(`
+        // Strategy 2: Heal sources stuck on single-work -novel 403s OR whose cooldown already expired
+        const healedNovel = await client.query(`
       UPDATE importer_lite_source_health
          SET health = 'HEALTHY',
              cooldown_until = NULL,
-             consecutive_failures = CASE WHEN consecutive_failures > 0 AND last_error LIKE '%-novel%' THEN 0 ELSE consecutive_failures END,
+             consecutive_failures = 0,
              recovery_stage = 'STEADY',
              last_error = NULL,
              updated_at = now()
        WHERE health IN ('DEGRADED', 'RECOVERING')
-         AND (cooldown_until IS NULL OR cooldown_until <= now())
+         AND last_error LIKE '%-novel%'
+    `).catch(() => ({ rowCount: 0 }));
+        const healed = await client.query(`
+      UPDATE importer_lite_source_health
+         SET health = CASE
+               WHEN last_error LIKE 'PAGE_HTTP_%' OR last_error LIKE 'INVALID_PAGE_MANIFEST%' OR last_error LIKE '%returned 0 pages%'
+                 OR last_error LIKE '%Imagens animadas%' OR last_error LIKE '%prose novel%' OR consecutive_failures = 0
+                 THEN 'HEALTHY'
+               ELSE 'RECOVERING'
+             END,
+             cooldown_until = NULL,
+             consecutive_failures = CASE
+               WHEN last_error LIKE 'PAGE_HTTP_%' OR last_error LIKE 'INVALID_PAGE_MANIFEST%' OR last_error LIKE '%returned 0 pages%'
+                 THEN 0
+               ELSE LEAST(consecutive_failures, 2)
+             END,
+             recovery_stage = CASE
+               WHEN consecutive_failures = 0 OR last_error LIKE 'PAGE_HTTP_%' OR last_error LIKE 'INVALID_PAGE_MANIFEST%' THEN 'STEADY'
+               ELSE 'PROBING'
+             END,
+             last_error = CASE WHEN consecutive_failures <= 2 OR last_error LIKE 'PAGE_HTTP_%' THEN NULL ELSE last_error END,
+             updated_at = now()
+       WHERE health IN ('DEGRADED', 'RECOVERING')
          AND (
-           consecutive_failures = 0
-           OR last_error LIKE '%-novel%'
+           (cooldown_until IS NOT NULL AND cooldown_until <= now())
            OR (
-             last_error IS NOT NULL
+             cooldown_until IS NULL
              AND (
-               last_error LIKE 'PAGE_HTTP_403%'
-               OR last_error LIKE 'PAGE_HTTP_404%'
-               OR last_error LIKE 'INVALID_PAGE_MANIFEST%'
-               OR last_error LIKE '%returned 0 pages%'
-               OR last_error LIKE '%Imagens animadas%'
-               OR last_error LIKE '%prose novel%'
+               consecutive_failures = 0
+               OR (
+                 last_error IS NOT NULL
+                 AND (
+                   last_error LIKE 'PAGE_HTTP_403%'
+                   OR last_error LIKE 'PAGE_HTTP_404%'
+                   OR last_error LIKE 'INVALID_PAGE_MANIFEST%'
+                   OR last_error LIKE '%returned 0 pages%'
+                   OR last_error LIKE '%Imagens animadas%'
+                   OR last_error LIKE '%prose novel%'
+                 )
+               )
              )
            )
          )
     `).catch(() => ({ rowCount: 0 }));
-        summary.healedFalseDegradedSources = healed.rowCount || 0;
-        // Strategy 3: Check current in-flight recovery backlog so we keep queue pressure smooth
+        summary.healedFalseDegradedSources = (healedNovel.rowCount || 0) + (healed.rowCount || 0);
+        // Strategy 3: Check current in-flight P1 recovery backlog (never count P0 tasks!)
         const inFlightRes = await client.query(`
       SELECT count(*)::int AS cnt
       FROM importer_lite_tasks
       WHERE state = 'READY'
+        AND priority = 2
         AND monitoring = false
         AND (checkpoint ? 'recoveryAttempts' OR checkpoint ? 'autoRecoveryRounds' OR checkpoint ? 'manualRecoveryRunId')
     `).catch(() => ({ rows: [{ cnt: 0 }] }));
@@ -245,6 +278,10 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
             AND COALESCE(t.reason, '') <> ''
             AND COALESCE(t.reason, '') NOT LIKE ALL($2::text[])
             AND COALESCE(t.reason, '') LIKE ANY($3::text[])
+            AND (
+              COALESCE(t.reason, '') NOT LIKE 'Conflict or low confidence%'
+              OR COALESCE((t.checkpoint->>'recoveryAttempts')::int, (t.checkpoint->>'autoRecoveryRounds')::int, 0) < 1
+            )
             AND (
               t.task_type <> 'PUBLISH'
               OR COALESCE(t.reason, '') NOT LIKE 'WORK_PRESENTATION_INCOMPLETE%'
@@ -762,6 +799,7 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
                ELSE r.tracked_task_ids
              END,
              status = CASE
+               WHEN r.id::text <> $6::text AND r.status = 'DISPATCHED' AND r.created_at < now() - interval '10 minutes' THEN 'COMPLETED'
                WHEN r.continuous = true AND $10::int > 0 THEN 'RUNNING'
                WHEN cardinality(r.tracked_task_ids) = 0 AND $1::int = 0 AND $10::int = 0 THEN 'COMPLETED'
                WHEN NOT EXISTS (
@@ -773,6 +811,7 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
                ELSE r.status
              END,
              finished_at = CASE
+               WHEN r.id::text <> $6::text AND r.status = 'DISPATCHED' AND r.created_at < now() - interval '10 minutes' THEN COALESCE(r.finished_at, now())
                WHEN NOT (r.continuous = true AND $10::int > 0)
                  AND NOT EXISTS (
                    SELECT 1 FROM unnest(r.tracked_task_ids || CASE WHEN r.id::text = $6::text THEN $5::uuid[] ELSE '{}'::uuid[] END) AS tid
