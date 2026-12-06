@@ -2085,6 +2085,7 @@ export class LiteRepository {
         SELECT
           t.id,
           t.work_key,
+          t.priority,
           t.payload->>'source' AS source,
           t.created_at,
           (COALESCE(w.content_rating, 'GENERAL') = 'ADULT_18'
@@ -2097,9 +2098,17 @@ export class LiteRepository {
         WHERE t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
           AND t.state = 'READY'
           AND t.monitoring = false
-          AND t.priority = 2
+          AND t.priority IN (1, 2)
           AND t.task_type = 'CATALOG'
-          AND (t.payload ? 'historicalP1Backfill' OR t.payload ? 'metadataCrossSourceP1Discovery')
+          AND (
+            t.payload ? 'historicalP1Backfill'
+            OR t.payload ? 'metadataCrossSourceP1Discovery'
+            OR (
+              t.priority = 1
+              AND NOT (t.payload ? 'metadataEnrichmentVersion')
+              AND NOT (t.payload ? 'metadataSourceRefresh')
+            )
+          )
           AND t.next_run_at <= now()
           AND s.enabled = true
           AND s.id NOT IN ('mangaball','mangadex','mangafire')
@@ -2109,6 +2118,7 @@ export class LiteRepository {
           AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
           AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
         ORDER BY
+          t.priority ASC,
           is_adult_priority DESC,
           is_healthy_source DESC,
           CASE WHEN (t.payload->>'source') > $3 THEN 0 ELSE 1 END,
@@ -2121,6 +2131,7 @@ export class LiteRepository {
         FROM runnable_candidates rc
         JOIN importer_lite_tasks locked ON locked.id = rc.id
         ORDER BY
+          rc.priority ASC,
           rc.is_adult_priority DESC,
           rc.is_healthy_source DESC,
           CASE WHEN rc.source > $3 THEN 0 ELSE 1 END,
@@ -6142,6 +6153,11 @@ export class LiteRepository {
           UPDATE importer_lite_tasks t
           SET state='RETRY_WAIT',lease_owner=NULL,lease_until=NULL,
               next_run_at=GREATEST(t.next_run_at,$2::timestamptz),
+              checkpoint=COALESCE(t.checkpoint,'{}'::jsonb) || jsonb_build_object(
+                'rateLimitedSource',$1::text,
+                'lastFailedSource',$1::text,
+                'rateLimitedUntil',$2::timestamptz
+              ),
               reason=$3,updated_at=now()
           FROM candidates c
           WHERE t.id=c.id

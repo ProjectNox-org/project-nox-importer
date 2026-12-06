@@ -1339,9 +1339,18 @@ export class LiteExecutor {
     );
     if (!selection.routes.length) {
       const until = routeSet.map((route) => route.cooldownUntil?.getTime() || 0).filter(Boolean).sort()[0];
+      const primarySource = routeSet[0]?.source ?? null;
       await this.queue.finish(task, workerId, {
-        state: selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED', reason: selection.reason,
+        state: selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED',
+        reason: selection.reason,
         nextRunAt: until ? new Date(until) : undefined,
+        checkpoint: {
+          ...(primarySource ? { lastFailedSource: primarySource } : {}),
+          coolingSources: routeSet.map((route) => route.source).slice(0, 5),
+          ...(selection.reason === 'ALL_ROUTES_COOLDOWN' && primarySource
+            ? { rateLimitedSource: primarySource, ...(until ? { rateLimitedUntil: new Date(until).toISOString() } : {}) }
+            : {}),
+        },
       });
       return;
     }
@@ -1389,10 +1398,12 @@ export class LiteExecutor {
       return;
     }
     let lastError: unknown = null;
+    let lastAttemptedSource: string | null = null;
     // A failed preferred source must not make a canonical chapter wait for a
     // confirmed, healthy alternative.  This loop is bounded by its routes.
     for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
       const route = routes[routeIdx];
+      lastAttemptedSource = route.source;
       const hasAlternativeFallback = routeIdx + 1 < routes.length;
       const routeAttemptStartedAt = performance.now();
       let sourcePermitWaitMs = 0;
@@ -1878,11 +1889,26 @@ export class LiteExecutor {
       /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas|access denied \(LICENSED\)/.test(message)
       || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404)/.test(message) && task.attempts >= 3);
     const retryAfter = Number((lastError as SourceFailure | null)?.retryAfter || (lastError as any)?.parameters?.retry_after || 0);
+    const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
+    const nextRunAtDate = permanent ? undefined : new Date(Date.now() + (retryAfter > 0
+      ? (retryAfter + 2) * 1_000
+      : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts))));
     await this.queue.finish(task, workerId, {
       state: permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT', reason: message.slice(0, 500),
-      nextRunAt: permanent ? undefined : new Date(Date.now() + (retryAfter > 0
-        ? (retryAfter + 2) * 1_000
-        : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts)))),
+      nextRunAt: nextRunAtDate,
+      ...(lastAttemptedSource
+        ? {
+            checkpoint: {
+              lastFailedSource: lastAttemptedSource,
+              ...(is429Like
+                ? {
+                    rateLimitedSource: lastAttemptedSource,
+                    ...(nextRunAtDate ? { rateLimitedUntil: nextRunAtDate.toISOString() } : {}),
+                  }
+                : {}),
+            },
+          }
+        : {}),
     });
     if (permanent && task.workId && /prose novel chapter without comic pages/.test(message) && typeof this.db?.query === 'function') {
       await this.db.query(
