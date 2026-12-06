@@ -270,6 +270,12 @@ export function createYugabyteMetadataPool(): pg.Pool {
   metadataPool.on('error', (err) => {
     logger.warn('Unexpected error on idle metadata pool client', { error: err.message });
   });
+  // pg only listens for errors on idle clients; a checked-out client losing its socket would crash the process.
+  metadataPool.on('connect', (client) => {
+    client.on('error', (err) => {
+      logger.warn('Suppressed unexpected error on active metadata client', { error: err.message });
+    });
+  });
   return metadataPool;
 }
 
