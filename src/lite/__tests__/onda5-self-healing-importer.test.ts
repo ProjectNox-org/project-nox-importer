@@ -16,6 +16,7 @@ import {
   progressiveCooldownSeconds,
 } from '../adaptive-health.js';
 import { MAX_AUTO_RECOVERY_ROUNDS, runDeterministicAutoRecoveryCycle } from '../error-recovery.js';
+import { LiteExecutor } from '../executor.js';
 import { LiteRepository } from '../repository.js';
 import { selectableChapterSources } from '../source-selector.js';
 import type { ChapterSourceRoute } from '../types.js';
@@ -27,6 +28,10 @@ const adaptiveMigration = readFileSync(
 );
 const continuousRecoveryMigration = readFileSync(
   resolve(process.cwd(), 'migrations/20261206180000_importer_continuous_recovery_and_panel_perf.sql'),
+  'utf8',
+);
+const runIdAndCrossSourceMigration = readFileSync(
+  resolve(process.cwd(), 'migrations/20261206220000_importer_recovery_run_id_and_cross_source_idx.sql'),
   'utf8',
 );
 
@@ -313,4 +318,223 @@ describe('Onda 5 Self-Healing Autonomous Importer', () => {
 
     await db.close();
   }, 30_000);
+
+  it('preserves failedSources for unfailed routes, syncs split-brain sources, decouples alt-sync vs v7, and prioritizes blockedWorkRecovery', async () => {
+    const db = new PGlite();
+    await db.exec(schemaV3);
+    await db.exec(adaptiveMigration);
+    await db.exec(continuousRecoveryMigration);
+    await db.exec(runIdAndCrossSourceMigration);
+    const pool = poolFor(db) as Pool;
+    const repo = new LiteRepository(pool);
+
+    const wId = '00000000-0000-4000-8000-0000000002aa';
+    const wOldGeneric = '00000000-0000-4000-8000-0000000002bb';
+    const userId = '00000000-0000-4000-8000-000000000001';
+    const runId = '00000000-0000-4000-8000-000000000999';
+
+    // Split-brain COOLDOWN source whose health is already HEALTHY -> must sync back to ACTIVE
+    await db.query(`INSERT INTO importer_sources(id, name, base_url, enabled, status, rate_limit_per_second)
+      VALUES ('src-bad','Bad','https://bad.example',true,'ACTIVE',2.0),
+             ('src-good','Good','https://good.example',true,'COOLDOWN',2.0),
+             ('src-alt','Alt','https://alt.example',true,'ACTIVE',2.0)`);
+    await db.query(`INSERT INTO importer_lite_source_health(source, health, recovery_stage) VALUES ('src-good','HEALTHY','STEADY')`);
+
+    await db.query(`INSERT INTO works(id, title, slug, content_rating, published)
+      VALUES ($1::uuid, 'Chef Dual', 'chef-dual', 'GENERAL', true),
+             ($2::uuid, 'Old Generic', 'old-generic', 'GENERAL', true)`, [wId, wOldGeneric]);
+    await db.query(`INSERT INTO importer_work_mappings(work_id, source, source_work_id, source_slug, source_title)
+      VALUES ($1::uuid, 'src-bad', 'sw-bad', 'chef-dual', 'Chef Dual'), ($1::uuid, 'src-alt', 'sw-alt', 'chef-dual', 'Chef Dual')`, [wId]);
+    await db.query(`INSERT INTO importer_lite_chapter_sources(work_id, canonical_chapter_key, source, source_work_id, source_chapter_id, confirmed, has_chapter)
+      VALUES ($1::uuid, 'pt-br|default|chapter|1|-', 'src-bad', 'sw-bad', 'sc-bad-1', true, true),
+             ($1::uuid, 'pt-br|default|chapter|1|-', 'src-good', 'sw-good', 'sc-good-1', true, true)`, [wId]);
+
+    // Blocked chapter on src-bad even though src-good is confirmed & unfailed
+    await db.query(`INSERT INTO importer_lite_tasks(task_type, work_id, work_key, chapter_key, state, priority, base_priority, idempotency_key, reason, checkpoint)
+      VALUES ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|1|-', 'BLOCKED', 2, 2, 't-403', 'PAGE_HTTP_403', '{"selectedSource":"src-bad","failedSources":["src-bad"]}'::jsonb),
+             ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|2|-', 'BLOCKED', 2, 2, 't-only-bad', 'MAX_ATTEMPTS_EXHAUSTED', '{"selectedSource":"src-bad","failedSources":["src-bad"]}'::jsonb)`, [wId]);
+
+    // Older completed v7 task with stale checkedSources -> must reopen & strip checkedSources
+    await db.query(`INSERT INTO importer_lite_tasks(task_type, work_id, work_key, state, priority, base_priority, idempotency_key, next_run_at, payload, checkpoint, updated_at)
+      VALUES ('CATALOG', $1::uuid, 'work:'||$1::text, 'DONE', 3, 3, 'lite:metadata:cross-source:v7:'||$1::text, now() - interval '1 hour', '{}'::jsonb, '{"checkedSources":["src-bad"]}'::jsonb, now() - interval '2 hours'),
+             ('CATALOG', $2::uuid, 'work:'||$2::text, 'READY', 3, 3, 'lite:metadata:cross-source:v7:'||$2::text, '2026-10-22T00:00:00Z', '{}'::jsonb, '{}'::jsonb, now() - interval '2 hours')`,
+      [wId, wOldGeneric]);
+
+    await db.query(`INSERT INTO importer_recovery_runs(id, trigger_type, requested_by, status, continuous) VALUES ($1::uuid, 'MANUAL_GLOBAL', $2::uuid, 'RUNNING', true)`, [runId, userId]);
+
+    const res = await runDeterministicAutoRecoveryCycle(pool, async () => {}, { batchLimit: 50, crossSourceLimit: 20, runDeepMaintenance: true });
+    expect(res.healedFalseDegradedSources).toBeGreaterThanOrEqual(1);
+
+    // 1) Split-brain src-good became ACTIVE
+    const srcGoodRow = (await db.query(`SELECT status FROM importer_sources WHERE id = 'src-good'`)).rows[0] as any;
+    expect(srcGoodRow.status).toBe('ACTIVE');
+
+    // 2) t-403 woke up AND kept src-bad in failedSources!
+    const t403 = (await db.query(`SELECT state, checkpoint FROM importer_lite_tasks WHERE idempotency_key = 't-403'`)).rows[0] as any;
+    expect(t403.state).toBe('READY');
+    expect(t403.checkpoint.failedSources).toContain('src-bad');
+    expect(t403.checkpoint.manualRecoveryRunId).toBe(runId);
+
+    // 3) Alt-mapping src-alt was queued despite v7 also being queued independently
+    const altSync = (await db.query(`SELECT state, payload FROM importer_lite_tasks WHERE idempotency_key = 'lite:catalog:src-alt:sw-alt'`)).rows[0] as any;
+    expect(altSync?.state).toBe('READY');
+    expect(altSync?.payload?.blockedChapterAltSync).toBe(true);
+
+    // 4) v7 task was reopened AND checkedSources was cleared + blockedWorkRecovery flagged
+    const v7 = (await db.query(`SELECT state, priority, payload, checkpoint FROM importer_lite_tasks WHERE idempotency_key = $1`, [`lite:metadata:cross-source:v7:${wId}`])).rows[0] as any;
+    expect(v7.state).toBe('READY');
+    expect(v7.priority).toBe(2);
+    expect(v7.payload.blockedWorkRecovery).toBe(true);
+    expect(v7.checkpoint.checkedSources).toBeUndefined();
+
+    // 5) claimCrossSourceMetadataDiscovery claims blockedWorkRecovery BEFORE older generic 2026-10-22 P2 task
+    const claimed = await repo.claimCrossSourceMetadataDiscovery('test-worker', 90);
+    expect(claimed?.idempotencyKey).toBe(`lite:metadata:cross-source:v7:${wId}`);
+
+    await db.close();
+  }, 30_000);
+
+  it('handles moved-work chapters_pkey collisions without throwing READER_MIGRATION', async () => {
+    const db = new PGlite();
+    await db.exec(schemaV3);
+    await db.exec(adaptiveMigration);
+    await db.exec(continuousRecoveryMigration);
+    const pool = poolFor(db) as Pool;
+    const repo = new LiteRepository(pool);
+
+    const wOrig = 'e83dbccd-a69b-4d88-b77f-6de47444c080';
+    const wMoved = '6bb8e1dd-780e-498e-8641-4c81a31d1128';
+    await db.query(`INSERT INTO works(id, title, slug, content_rating, published)
+      VALUES ($1::uuid, 'Orig', 'orig', 'GENERAL', true), ($2::uuid, 'Moved', 'moved', 'GENERAL', true)`, [wOrig, wMoved]);
+
+    // Pre-insert the canonical UUID computed for (wOrig, chapter 113) under wMoved (simulating moved/split work!)
+    await db.query(`INSERT INTO chapters(id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, origin)
+      VALUES ('8429d79b-7acd-51dc-9dd1-c638de62f2dd'::uuid, $1::uuid, 113, '113', 'pt-br|default|chapter|113|-', 'n|0|113', 'IMPORTER')`, [wMoved]);
+
+    const executor = new LiteExecutor(pool, repo, { get: () => undefined } as any, {
+      upload: async () => 'unused', healthCheck: async () => true, getProviderKey: () => 'telegram',
+    } as any, '00000000-0000-4000-8000-000000000001', { acquire: async () => ({ release: () => {} }) } as any);
+
+    const createdId = await (executor as any).createOrLoadChapter({
+      id: '00000000-0000-4000-8000-000000000777',
+      taskType: 'IMPORT_CHAPTER',
+      workId: wOrig,
+      workKey: `work:${wOrig}`,
+      chapterKey: 'pt-br|default|chapter|113|-',
+      priority: 'P1',
+      basePriority: 'P1',
+      state: 'RUNNING',
+      idempotencyKey: 'moved-collision-test',
+      nextRunAt: new Date(),
+      attempts: 1,
+      maxAttempts: 8,
+      monitoring: false,
+      payload: { displayNumber: '113', language: 'pt-BR', edition: 'default', chapterKind: 'chapter' },
+      checkpoint: {},
+    }, null);
+
+    expect(createdId).toBeTruthy();
+    expect(createdId).not.toBe('8429d79b-7acd-51dc-9dd1-c638de62f2dd');
+    const origRow = (await db.query(`SELECT id FROM chapters WHERE work_id = $1::uuid AND canonical_chapter_key = 'pt-br|default|chapter|113|-'`, [wOrig])).rows[0] as any;
+    expect(origRow.id).toBe(createdId);
+
+    await db.close();
+  }, 30_000);
+
+  it('clears unknown/partial upload receipts on UPLOAD_OUTCOME_UNKNOWN and fails over across sources in same claim', async () => {
+    const clearCalls: Array<{ taskId: string; src: string; reason: string }> = [];
+    const finished: Array<any> = [];
+    const routes: ChapterSourceRoute[] = [
+      { source: 'src-fail', sourceWorkId: 'sw1', sourceChapterId: 'c1', canonicalChapterKey: 'pt-br|default|chapter|1|-', workId: 'w1', sourceRank: 0, health: 'HEALTHY', confirmed: true, hasChapter: true },
+      { source: 'src-ok', sourceWorkId: 'sw2', sourceChapterId: 'c2', canonicalChapterKey: 'pt-br|default|chapter|1|-', workId: 'w1', sourceRank: 1, health: 'HEALTHY', confirmed: true, hasChapter: true },
+    ];
+    const mockRepo: any = {
+      chapterRoutesSnapshot: async () => ({ routes, legacy: null, hasUploadReceipts: true }),
+      uploadReceipts: async () => new Map([[1, { position: 1, state: 'UNKNOWN', mediaId: null, storageReady: false, bytes: 0, mime: null, sha256: null, mediaSha256: null }]]),
+      clearPartialUploadForFallback: async (taskId: string, src: string, reason: string) => {
+        clearCalls.push({ taskId, src, reason });
+      },
+      checkpoint: async () => true,
+      markUploadRetryable: async () => {},
+      recordSourceFailure: async () => {},
+      recordSourceSuccess: async () => {},
+      completeImportAndPublish: async () => true,
+      completeImportAndEnqueuePublish: async () => true,
+      finish: async (_t: any, _w: any, res: any) => { finished.push(res); },
+      enqueue: async () => ({ inserted: false, task: null }),
+    };
+    const mockRegistry: any = {
+      get: (id: string) => {
+        if (id === 'src-fail') {
+          return {
+            fetchChapterPages: async () => ['https://fail.example/1.png'],
+            getImageHeaders: () => ({}),
+          };
+        }
+        return {
+          fetchChapterPages: async () => { throw new Error('SECOND_ROUTE_REACHED'); },
+          getImageHeaders: () => ({}),
+        };
+      },
+    };
+    const mockDb: any = {
+      query: async (sql: string) => {
+        if (sql.includes('importer_lite_chapter_sources')) {
+          return {
+            rows: [
+              {
+                source: 'src-fail', source_work_id: 'sw1', source_chapter_id: 'c1',
+                canonical_chapter_key: 'pt-br|default|chapter|1|-', work_id: 'w1',
+                language: 'pt-BR', edition: 'default', source_rank: 0, confirmed: true, has_chapter: true,
+                created_at: new Date().toISOString(), health: 'HEALTHY', cooldown_until: null,
+                enabled: true, status: 'ACTIVE', source_cooldown: null, chapter_ingestion_enabled: true,
+                legacy_chapter_id: null, legacy_published_at: null, has_upload_receipts: true,
+              },
+              {
+                source: 'src-ok', source_work_id: 'sw2', source_chapter_id: 'c2',
+                canonical_chapter_key: 'pt-br|default|chapter|1|-', work_id: 'w1',
+                language: 'pt-BR', edition: 'default', source_rank: 1, confirmed: true, has_chapter: true,
+                created_at: new Date().toISOString(), health: 'HEALTHY', cooldown_until: null,
+                enabled: true, status: 'ACTIVE', source_cooldown: null, chapter_ingestion_enabled: true,
+                legacy_chapter_id: null, legacy_published_at: null, has_upload_receipts: true,
+              },
+            ],
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+    const executor = new LiteExecutor(
+      mockDb,
+      mockRepo,
+      mockRegistry,
+      { upload: async () => 'm1', healthCheck: async () => true, getProviderKey: () => 'telegram' } as any,
+      '00000000-0000-4000-8000-000000000001',
+      { acquire: async () => ({ release: () => {} }), capacity: 1, active: 0, queued: 0 } as any,
+    );
+
+    await executor.importChapter({
+      id: '00000000-0000-4000-8000-000000000555',
+      taskType: 'IMPORT_CHAPTER',
+      workId: 'w1',
+      workKey: 'work:w1',
+      chapterKey: 'pt-br|default|chapter|1|-',
+      priority: 'P1',
+      basePriority: 'P1',
+      state: 'RUNNING',
+      idempotencyKey: 'unknown-receipt-failover',
+      nextRunAt: new Date(),
+      attempts: 1,
+      maxAttempts: 8,
+      monitoring: false,
+      payload: { displayNumber: '1', language: 'pt-BR', edition: 'default', chapterKind: 'chapter' },
+      checkpoint: {},
+    }, 'worker-1');
+
+    expect(clearCalls).toHaveLength(1);
+    expect(clearCalls[0]).toMatchObject({ taskId: '00000000-0000-4000-8000-000000000555', src: 'src-fail' });
+    expect(finished).toHaveLength(1);
+    expect(finished[0].reason).toContain('SECOND_ROUTE_REACHED');
+    expect(finished[0].checkpoint.failedSources).toEqual(['src-fail', 'src-ok']);
+  });
 });

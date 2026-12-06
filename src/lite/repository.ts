@@ -4314,6 +4314,38 @@ export class LiteRepository {
     const dbToUse = (process.env.METADATA_TURBO_MODE === 'true' && this.sourceMetadataDb && this.sourceMetadataDb !== this.db && ((this.sourceMetadataDb as any).waitingCount || 0) > 0 && ((this.db as any).idleCount || 0) > 0)
       ? this.db
       : this.sourceMetadataDb;
+    // Pass 0: Prioritize blocked-work cross-source recovery (priority <= 2 or flagged)
+    // so chapters waiting for an alternative catalog route never starve behind ~27k generic P2 tasks.
+    const blockedRecoveryResult = await dbToUse.query<Row>(`
+      WITH picked AS (
+        SELECT t.id
+        FROM importer_lite_tasks t
+        WHERE t.task_type='CATALOG'
+          AND t.state = ANY (ARRAY['READY', 'RUNNING', 'RETRY_WAIT'])
+          AND t.idempotency_key >= $1 AND t.idempotency_key < $2
+          AND (t.payload ? 'blockedWorkRecovery' OR t.priority <= 2)
+          AND (
+            (t.state IN ('READY','RETRY_WAIT') AND t.next_run_at<=now())
+            OR (t.state='RUNNING' AND t.lease_until<now())
+          )
+        ORDER BY t.priority ASC, t.next_run_at ASC, t.id ASC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE importer_lite_tasks target
+      SET state='RUNNING',lease_owner=$3,lease_until=now()+$4::interval,
+          attempts=target.attempts+1,updated_at=now()
+      FROM picked
+      WHERE target.id=picked.id
+      RETURNING target.*`, [
+        METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX,
+        `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}~`,
+        workerId,
+        `${Math.max(30, leaseSeconds)} seconds`
+      ]);
+    if (blockedRecoveryResult.rows[0]) {
+      return asTask(blockedRecoveryResult.rows[0]);
+    }
     const cohortPriorityResult = await dbToUse.query<Row>(`
       WITH picked AS (
         SELECT /*+ IndexScan(t importer_lite_tasks_v7_claim_idx) */ t.id
@@ -4355,7 +4387,7 @@ export class LiteRepository {
             (t.state IN ('READY','RETRY_WAIT') AND t.next_run_at<=now())
             OR (t.state='RUNNING' AND t.lease_until<now())
           )
-        ORDER BY t.next_run_at ASC, t.id ASC
+        ORDER BY t.priority ASC, t.next_run_at ASC, t.id ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
       )
@@ -5984,9 +6016,23 @@ export class LiteRepository {
               AND cs.confirmed = true
               AND COALESCE(cs.has_chapter, true) = true
               AND (
-                $3::text IS NOT NULL AND cs.source = $3::text
-                OR cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
-                OR COALESCE(t.reason, '') ~ '^(?:ALL_ROUTES_UNHEALTHY|SOURCE_NOT_READY|SOURCE_MAINTENANCE_BLOCKED)'
+                ($3::text IS NOT NULL AND cs.source = $3::text)
+                OR (
+                  cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                  AND NOT (cs.source = ANY(ARRAY(
+                    SELECT jsonb_array_elements_text(
+                      CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                    )
+                  )))
+                )
+                OR (
+                  COALESCE(t.reason, '') ~ '^(?:ALL_ROUTES_UNHEALTHY|SOURCE_NOT_READY|SOURCE_MAINTENANCE_BLOCKED)'
+                  AND NOT (cs.source = ANY(ARRAY(
+                    SELECT jsonb_array_elements_text(
+                      CASE WHEN jsonb_typeof(t.checkpoint->'failedSources') = 'array' THEN t.checkpoint->'failedSources' ELSE '[]'::jsonb END
+                    )
+                  )))
+                )
               )
               AND p.enabled = true
               AND COALESCE(p.status, 'ACTIVE') IN ('ACTIVE', 'RECOVERING')
@@ -6026,12 +6072,34 @@ export class LiteRepository {
            lease_until = NULL,
            next_run_at = now(),
            checkpoint = (COALESCE(checkpoint, '{}'::jsonb)
-             - 'selectedSource' - 'sourceChapterId' - 'pageManifestHash' - 'plannedPageCount' - 'lastUploadFailure' - 'coolingSources' - 'failedSources')
-             || jsonb_build_object('reopenedForHealthyFallbackAt', now()::text, 'recoveryState', 'RECOVERING'),
+             - 'selectedSource' - 'sourceChapterId' - 'pageManifestHash' - 'plannedPageCount' - 'lastUploadFailure' - 'coolingSources')
+             || jsonb_build_object(
+               'failedSources', COALESCE((
+                 SELECT jsonb_agg(fs_val)
+                 FROM (
+                   SELECT DISTINCT elem AS fs_val
+                   FROM (
+                     SELECT jsonb_array_elements_text(
+                       CASE WHEN jsonb_typeof(checkpoint->'failedSources') = 'array' THEN checkpoint->'failedSources' ELSE '[]'::jsonb END
+                     ) AS elem
+                     UNION ALL
+                     SELECT v AS elem
+                     FROM unnest(ARRAY[
+                       NULLIF(checkpoint->>'selectedSource', ''),
+                       NULLIF(checkpoint->>'lastFailedSource', '')
+                     ]) AS v
+                     WHERE v IS NOT NULL
+                   ) merged_fs
+                   WHERE $2::text IS NULL OR elem <> $2::text
+                 ) clean_fs
+               ), '[]'::jsonb),
+               'reopenedForHealthyFallbackAt', now()::text,
+               'recoveryState', 'RECOVERING'
+             ),
            updated_at = now()
        WHERE id = ANY($1::uuid[]) AND state = 'BLOCKED'
        RETURNING work_key`,
-      [allIds],
+      [allIds, recoveredSource || null],
     );
     const uniqueKeys = [...new Set((updated.rows || []).map((r) => String(r.work_key || '')).filter(Boolean))];
     if (uniqueKeys.length > 0) {
@@ -6431,6 +6499,19 @@ export class LiteRepository {
       ).catch(() => {});
       this.invalidateSourcePolicyCache(source);
       if (next.promotedToSteady) {
+        await healthDb.query(
+          `UPDATE importer_sources
+              SET status = 'ACTIVE',
+                  cooldown_until = NULL,
+                  blocked_reason = NULL,
+                  updated_at = now()
+            WHERE id = $1
+              AND enabled = true
+              AND status = 'COOLDOWN'
+              AND (cooldown_until IS NULL OR cooldown_until <= now())`,
+          [source],
+        ).catch(() => {});
+        this.invalidateSourcePolicyCache(source);
         void this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 250, source).catch(() => 0);
       }
       return;
@@ -6442,6 +6523,19 @@ export class LiteRepository {
         consecutive_failures=0,last_error=NULL,updated_at=now()
       WHERE NOT (importer_lite_source_health.health='RATE_LIMITED'
         AND importer_lite_source_health.cooldown_until>now())`, [source]).catch(() => {});
+    await healthDb.query(
+      `UPDATE importer_sources
+          SET status = 'ACTIVE',
+              cooldown_until = NULL,
+              blocked_reason = NULL,
+              updated_at = now()
+        WHERE id = $1
+          AND enabled = true
+          AND status = 'COOLDOWN'
+          AND (cooldown_until IS NULL OR cooldown_until <= now())`,
+      [source],
+    ).catch(() => {});
+    this.invalidateSourcePolicyCache(source);
   }
 
   /**
@@ -6508,6 +6602,19 @@ export class LiteRepository {
     if (typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
       void this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 250, source).catch(() => 0);
     }
+    await healthDb.query(
+      `UPDATE importer_sources
+          SET status = 'ACTIVE',
+              cooldown_until = NULL,
+              blocked_reason = NULL,
+              updated_at = now()
+        WHERE id = $1
+          AND enabled = true
+          AND status = 'COOLDOWN'
+          AND (cooldown_until IS NULL OR cooldown_until <= now())`,
+      [source],
+    ).catch(() => {});
+    this.invalidateSourcePolicyCache(source);
   }
 
   /** Loads persistent adaptive per-source limits/ceilings for hydration into HostRateLimiter & LiteExecutor. */

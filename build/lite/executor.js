@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { MAX_IMAGE_BODY_BYTES, readImageBody } from '../core/bounded-body.js';
 import { calculateSha256, inspectImage } from '../storage/media.js';
@@ -337,6 +338,11 @@ export class UploadReservationBatcher {
  * the underlying Reader chapter insert idempotent as well, so that race can
  * never leave an orphan duplicate `chapters` row behind.
  */
+function extractDisplayFromChapterKey(chapterKey) {
+    const parts = String(chapterKey || '').split('|');
+    const candidate = parts.length >= 4 ? parts[3]?.trim() : '';
+    return candidate && candidate !== '-' ? candidate : null;
+}
 function canonicalChapterId(workId, chapterKey) {
     const hex = calculateSha256(Buffer.from(`project-nox:lite-chapter:${workId}:${chapterKey}`)).slice(0, 32);
     const variant = ((Number.parseInt(hex[16], 16) & 0x3) | 0x8).toString(16);
@@ -1083,13 +1089,14 @@ export class LiteExecutor {
         return mapped.rows[0].chapter_id;
     }
     async createOrLoadChapter(task, knownLegacy) {
-        const display = String(task.payload.displayNumber || '0');
+        const display = String(task.payload.displayNumber || extractDisplayFromChapterKey(task.chapterKey) || '0');
         const numeric = numericDisplayValue(display);
         const language = String(task.payload.language || 'und');
         const edition = String(task.payload.edition || 'default');
         const kind = String(task.payload.chapterKind || chapterKind({ displayNumber: display, title: String(task.payload.chapterTitle || '') }));
         const orderKey = String(task.payload.orderKey || chapterOrderKey({ displayNumber: display, title: String(task.payload.chapterTitle || ''), kind }));
         const chapterId = canonicalChapterId(String(task.workId), String(task.chapterKey));
+        const fallbackChapterId = randomUUID();
         const client = await this.db.connect();
         try {
             await client.query('BEGIN');
@@ -1119,6 +1126,11 @@ export class LiteExecutor {
               UNION ALL
               SELECT c.id AS chapter_id, 1 AS ord FROM chapters c
               WHERE c.work_id=$2::uuid
+                AND NOT EXISTS (
+                  SELECT 1 FROM importer_lite_chapters ilc2
+                  WHERE ilc2.chapter_id = c.id
+                    AND ilc2.canonical_chapter_key <> $5
+                )
                 AND COALESCE(c.chapter_kind,'chapter')=$7
                 AND COALESCE(c.edition,'default')=$8
                 AND lower(COALESCE(c.language,'und'))=lower($9)
@@ -1144,7 +1156,11 @@ export class LiteExecutor {
             INSERT INTO chapters(
               id,work_id,number,display_number,canonical_chapter_key,chapter_order_key,chapter_kind,edition,language,title,origin
             )
-            SELECT $1::uuid,$2::uuid,$3::numeric,$4,$5,$6,$7,$8,$9,$10,'IMPORTER'
+            SELECT CASE
+                     WHEN EXISTS (SELECT 1 FROM chapters c_id_check WHERE c_id_check.id = $1::uuid) THEN $11::uuid
+                     ELSE $1::uuid
+                   END,
+                   $2::uuid,$3::numeric,$4,$5,$6,$7,$8,$9,$10,'IMPORTER'
             WHERE NOT EXISTS (SELECT 1 FROM existing_mapping)
             ON CONFLICT (work_id,canonical_chapter_key) WHERE canonical_chapter_key IS NOT NULL
             DO UPDATE SET canonical_chapter_key=EXCLUDED.canonical_chapter_key
@@ -1157,7 +1173,7 @@ export class LiteExecutor {
           INSERT INTO importer_lite_chapters(work_id,canonical_chapter_key,chapter_id,display_number,order_key,edition,language)
           SELECT $2::uuid,$5,chapter_id,$4,$6,$8,$9 FROM chosen_chapter
           ON CONFLICT(work_id,canonical_chapter_key) DO UPDATE SET chapter_id=importer_lite_chapters.chapter_id
-          RETURNING chapter_id`, [chapterId, task.workId, numeric, display, task.chapterKey, orderKey, kind, edition, language, title]);
+          RETURNING chapter_id`, [chapterId, task.workId, numeric, display, task.chapterKey, orderKey, kind, edition, language, title, fallbackChapterId]);
             }
             catch (error) {
                 // This can only occur when an old Reader numeric unique constraint is
@@ -1189,13 +1205,14 @@ export class LiteExecutor {
      * chapter creation into one atomic YSQL round trip (instead of four).
      */
     async prepareFreshChapterImport(task, workerId, patch) {
-        const display = String(task.payload.displayNumber || '0');
+        const display = String(task.payload.displayNumber || extractDisplayFromChapterKey(task.chapterKey) || '0');
         const numeric = numericDisplayValue(display);
         const language = String(task.payload.language || 'und');
         const edition = String(task.payload.edition || 'default');
         const kind = String(task.payload.chapterKind || chapterKind({ displayNumber: display, title: String(task.payload.chapterTitle || '') }));
         const orderKey = String(task.payload.orderKey || chapterOrderKey({ displayNumber: display, title: String(task.payload.chapterTitle || ''), kind }));
         const chapterId = canonicalChapterId(String(task.workId), String(task.chapterKey));
+        const fallbackChapterId = randomUUID();
         const title = String(task.payload.chapterTitle || '').slice(0, 200);
         let result;
         try {
@@ -1213,6 +1230,11 @@ export class LiteExecutor {
              SELECT c.id AS chapter_id, 1 AS ord FROM chapters c
               WHERE EXISTS (SELECT 1 FROM fenced_checkpoint)
                 AND c.work_id = $5::uuid
+                AND NOT EXISTS (
+                  SELECT 1 FROM importer_lite_chapters ilc2
+                  WHERE ilc2.chapter_id = c.id
+                    AND ilc2.canonical_chapter_key <> $8
+                )
                 AND COALESCE(c.chapter_kind, 'chapter') = $10
                 AND COALESCE(c.edition, 'default') = $11
                 AND lower(COALESCE(c.language, 'und')) = lower($12)
@@ -1238,7 +1260,11 @@ export class LiteExecutor {
            INSERT INTO chapters(
              id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, chapter_kind, edition, language, title, origin
            )
-           SELECT $4::uuid, $5::uuid, $6::numeric, $7, $8, $9, $10, $11, $12, $13, 'IMPORTER'
+           SELECT CASE
+                    WHEN EXISTS (SELECT 1 FROM chapters c_id_check WHERE c_id_check.id = $4::uuid) THEN $14::uuid
+                    ELSE $4::uuid
+                  END,
+                  $5::uuid, $6::numeric, $7, $8, $9, $10, $11, $12, $13, 'IMPORTER'
             WHERE EXISTS (SELECT 1 FROM fenced_checkpoint)
               AND NOT EXISTS (SELECT 1 FROM existing_mapping)
            ON CONFLICT (work_id, canonical_chapter_key) WHERE canonical_chapter_key IS NOT NULL
@@ -1269,6 +1295,7 @@ export class LiteExecutor {
                 edition,
                 language,
                 title,
+                fallbackChapterId,
             ]);
         }
         catch (error) {
@@ -1324,8 +1351,9 @@ export class LiteExecutor {
         if (!selection.routes.length) {
             const until = routeSet.map((route) => route.cooldownUntil?.getTime() || 0).filter(Boolean).sort()[0];
             const primarySource = routeSet[0]?.source ?? null;
+            const failState = selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED';
             await this.queue.finish(task, workerId, {
-                state: selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED',
+                state: failState,
                 reason: selection.reason,
                 nextRunAt: until ? new Date(until) : undefined,
                 checkpoint: {
@@ -1336,6 +1364,9 @@ export class LiteExecutor {
                         : {}),
                 },
             });
+            if (failState === 'BLOCKED') {
+                await this.triggerAlternativeRouteDiscovery(task, String(selection.reason || 'NO_CONFIRMED_ROUTE'));
+            }
             return;
         }
         const pinnedSource = typeof task.checkpoint.selectedSource === 'string' ? task.checkpoint.selectedSource : null;
@@ -1356,13 +1387,16 @@ export class LiteExecutor {
             }
         }
         if (effectiveHasPersistedUpload && pinnedSource) {
-            const pinnedRoutes = selection.routes.filter((route) => route.source === pinnedSource);
             const alternativeRoutes = selection.routes.filter((route) => route.source !== pinnedSource);
+            const pinnedFailed = failedSourcesList.includes(pinnedSource);
+            const pinnedRoutes = pinnedFailed && alternativeRoutes.length > 0
+                ? []
+                : selection.routes.filter((route) => route.source === pinnedSource);
             if (pinnedRoutes.length > 0) {
                 routes = [...pinnedRoutes, ...alternativeRoutes];
             }
             else if (alternativeRoutes.length > 0 && typeof this.queue.clearPartialUploadForFallback === 'function') {
-                await this.queue.clearPartialUploadForFallback(task.id, pinnedSource, 'PINNED_SOURCE_UNAVAILABLE_FALLBACK');
+                await this.queue.clearPartialUploadForFallback(task.id, pinnedSource, pinnedFailed ? 'PINNED_SOURCE_FAILED_FALLBACK' : 'PINNED_SOURCE_UNAVAILABLE_FALLBACK');
                 effectiveHasPersistedUpload = false;
                 uploadReceipts.clear();
                 if (task.checkpoint && typeof task.checkpoint === 'object') {
@@ -1873,7 +1907,8 @@ export class LiteExecutor {
                         || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
                     const isFallbackableContentOrUploadError = !isLeaseLost &&
                         hasAlternativeFallback &&
-                        /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|fetch failed|The operation was aborted due to timeout)/.test(errMessage);
+                        (/^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_40[34]|PAGE_HTTP_422|PAGE_HTTP_5\d\d|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|fetch failed|The operation was aborted due to timeout)/.test(errMessage)
+                            || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas|HTTP 40[34] from/.test(errMessage));
                     if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
                         if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
                             succeeded: false,
@@ -1888,12 +1923,20 @@ export class LiteExecutor {
                         if (!isContentDefect) {
                             await this.queue.recordSourceFailure(route.source, error);
                         }
+                        const isUploadOutcomeError = /UPLOAD_OUTCOME_UNKNOWN/.test(errMessage);
                         const shouldCheckReceipts = effectiveHasPersistedUpload
                             || persistedDuringAttempt
+                            || isUploadOutcomeError
+                            || uploadReceipts.size > 0
                             || (typeof this.queue.uploadReceipts === 'function' && 'mock' in this.queue.uploadReceipts);
-                        const anyPersisted = shouldCheckReceipts
-                            && [...(await this.queue.uploadReceipts(task.id)).values()].some((receipt) => receipt.state === 'PERSISTED');
-                        if (anyPersisted) {
+                        const loadedReceipts = shouldCheckReceipts
+                            ? [...(await this.queue.uploadReceipts(task.id)).values()]
+                            : [];
+                        const anyPersisted = loadedReceipts.some((receipt) => receipt.state === 'PERSISTED');
+                        const anyPartialOrUnknown = anyPersisted
+                            || isUploadOutcomeError
+                            || loadedReceipts.some((receipt) => receipt.state === 'UNKNOWN' || receipt.state === 'INTENT');
+                        if (anyPartialOrUnknown) {
                             if (hasAlternativeFallback && typeof this.queue.clearPartialUploadForFallback === 'function') {
                                 await this.queue.clearPartialUploadForFallback(task.id, route.source, errMessage);
                                 effectiveHasPersistedUpload = false;
@@ -1907,7 +1950,8 @@ export class LiteExecutor {
                                 }
                                 continue;
                             }
-                            break;
+                            if (anyPersisted)
+                                break;
                         }
                         continue;
                     }
@@ -1949,24 +1993,8 @@ export class LiteExecutor {
                 }
                 : {}),
         });
-        if (finalState === 'BLOCKED'
-            && task.workId
-            && /^(?:PAGE_HTTP_40[34]|PAGE_NON_IMAGE_RESPONSE|INVALID_PAGE_MANIFEST|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|NO_CONFIRMED_ROUTE)/.test(message)) {
-            await this.queue.enqueue({
-                taskType: 'CATALOG',
-                workId: task.workId,
-                workKey: `work:${task.workId}`,
-                priority: 'P2',
-                idempotencyKey: `lite:metadata:cross-source:v7:${task.workId}`,
-                maxAttempts: 16,
-                payload: {
-                    workId: task.workId,
-                    metadataEnrichment: true,
-                    metadataEnrichmentVersion: 7,
-                    metadataCrossSourceDiscovery: true,
-                    blockedWorkRecovery: true,
-                },
-            }).catch(() => { });
+        if (finalState === 'BLOCKED') {
+            await this.triggerAlternativeRouteDiscovery(task, message);
         }
         if (permanent && task.workId && /prose novel chapter without comic pages/.test(message) && typeof this.db?.query === 'function') {
             await this.db.query(`WITH stats AS (
@@ -1988,6 +2016,123 @@ export class LiteExecutor {
            AND t.state IN ('READY', 'RETRY_WAIT')
            AND s.novel_cnt >= 3
            AND s.done_cnt = 0`, [task.workId]).catch(() => { });
+        }
+    }
+    /**
+     * Escalates a blocked chapter to sync already-mapped alternative sources
+     * AND (re)run cross-source discovery across healthy catalogs.
+     */
+    async triggerAlternativeRouteDiscovery(task, reason) {
+        if (!task.workId)
+            return;
+        if (!/^(?:PAGE_HTTP_40[34]|PAGE_HTTP_422|PAGE_HTTP_5\d\d|PAGE_NON_IMAGE_RESPONSE|INVALID_PAGE_MANIFEST|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|NO_CONFIRMED_ROUTE|ALL_ROUTES_UNHEALTHY|MAX_ATTEMPTS_EXHAUSTED|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|fetch failed|The operation was aborted due to timeout)/.test(reason)
+            && !/Formato não permitido|Cada página deve ter|Dimensões inválidas|Imagens animadas|HTTP 40[34] from/.test(reason)) {
+            return;
+        }
+        if (typeof this.db?.query === 'function') {
+            await this.db.query(`WITH alt_mappings AS (
+           SELECT DISTINCT ON (m.source)
+                  m.work_id, m.source, m.source_work_id
+           FROM importer_work_mappings m
+           JOIN importer_sources s ON s.id = m.source
+           LEFT JOIN importer_lite_source_health h ON h.source = m.source
+           WHERE m.work_id = $1::uuid
+             AND s.enabled = true
+             AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+             AND COALESCE(s.chapter_ingestion_enabled, true) = true
+             AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+             AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+             AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+             AND NOT EXISTS (
+               SELECT 1 FROM importer_lite_chapter_sources cs
+               WHERE cs.work_id = $1::uuid
+                 AND cs.canonical_chapter_key = $2
+                 AND cs.source = m.source
+             )
+           ORDER BY m.source ASC
+           LIMIT 4
+         )
+         INSERT INTO importer_lite_tasks (
+           task_type, work_id, work_key, priority, base_priority, idempotency_key, max_attempts, payload, checkpoint
+         )
+         SELECT 'CATALOG',
+                am.work_id,
+                'work:' || am.work_id::text,
+                2,
+                2,
+                'lite:catalog:' || am.source || ':' || am.source_work_id,
+                8,
+                jsonb_build_object(
+                  'workId', am.work_id::text,
+                  'source', am.source,
+                  'sourceWorkId', am.source_work_id,
+                  'blockedChapterAltSync', true
+                ),
+                jsonb_build_object('blockedChapterAltSync', true, 'recoveryState', 'SEARCHING_ALTERNATIVE')
+         FROM alt_mappings am
+         ON CONFLICT (idempotency_key) DO UPDATE
+           SET state = 'READY',
+               monitoring = false,
+               priority = LEAST(importer_lite_tasks.priority, 2),
+               attempts = 0,
+               reason = NULL,
+               next_run_at = now(),
+               checkpoint = COALESCE(importer_lite_tasks.checkpoint, '{}'::jsonb) || '{"blockedChapterAltSync":true}'::jsonb,
+               updated_at = now()
+         WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
+           AND importer_lite_tasks.updated_at < now() - interval '30 minutes'`, [task.workId, task.chapterKey]).catch(() => { });
+            const v7Reopened = await this.db.query(`INSERT INTO importer_lite_tasks (
+           task_type, work_id, work_key, priority, base_priority, idempotency_key, max_attempts, payload, checkpoint
+         ) VALUES (
+           'CATALOG',
+           $1::uuid,
+           'work:' || $1::text,
+           2,
+           2,
+           'lite:metadata:cross-source:v7:' || $1::text,
+           16,
+           jsonb_build_object(
+             'workId', $1::text,
+             'metadataEnrichment', true,
+             'metadataEnrichmentVersion', 7,
+             'metadataCrossSourceDiscovery', true,
+             'blockedWorkRecovery', true
+           ),
+           '{"recoveryState":"SEARCHING_ALTERNATIVE"}'::jsonb
+         )
+         ON CONFLICT (idempotency_key) DO UPDATE
+           SET state = 'READY',
+               monitoring = false,
+               priority = LEAST(importer_lite_tasks.priority, 2),
+               attempts = 0,
+               reason = NULL,
+               next_run_at = now(),
+               payload = COALESCE(importer_lite_tasks.payload, '{}'::jsonb) || '{"blockedWorkRecovery":true}'::jsonb,
+               checkpoint = (COALESCE(importer_lite_tasks.checkpoint, '{}'::jsonb) - 'checkedSources')
+                 || '{"recoveryState":"SEARCHING_ALTERNATIVE"}'::jsonb,
+               updated_at = now()
+         WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
+           AND importer_lite_tasks.updated_at < now() - interval '1 hour'
+         RETURNING id`, [task.workId]).catch(() => ({ rowCount: 0 }));
+            if ((v7Reopened.rowCount || 0) > 0)
+                return;
+        }
+        if (typeof this.queue?.enqueue === 'function') {
+            await this.queue.enqueue({
+                taskType: 'CATALOG',
+                workId: task.workId,
+                workKey: `work:${task.workId}`,
+                priority: 'P1',
+                idempotencyKey: `lite:metadata:cross-source:v7:${task.workId}`,
+                maxAttempts: 16,
+                payload: {
+                    workId: task.workId,
+                    metadataEnrichment: true,
+                    metadataEnrichmentVersion: 7,
+                    metadataCrossSourceDiscovery: true,
+                    blockedWorkRecovery: true,
+                },
+            }).catch(() => { });
         }
     }
     async publish(task, workerId) {

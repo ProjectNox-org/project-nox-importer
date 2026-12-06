@@ -2204,7 +2204,9 @@ export class ImporterLiteRuntime {
     const coldMaintenanceIntervalMs = chapterOrPoolBusy ? 20 * 60_000 : 10 * 60_000;
     const recoverLegacyMaintenance = now - this.lastColdReconcileMaintenanceAt >= coldMaintenanceIntervalMs;
     if (recoverLegacyMaintenance) this.lastColdReconcileMaintenanceAt = now;
-    const runContinuousRecovery = now - this.lastContinuousRecoveryAt >= 45_000 && this.pool.waitingCount === 0;
+    const continuousRecoveryDue = now - this.lastContinuousRecoveryAt >= 45_000;
+    const continuousRecoveryForceDue = now - this.lastContinuousRecoveryAt >= 180_000;
+    const runContinuousRecovery = continuousRecoveryForceDue || (continuousRecoveryDue && this.pool.waitingCount === 0);
     if (runContinuousRecovery) this.lastContinuousRecoveryAt = now;
     try {
       const recovery = await this.queue.reconcile(50, {
@@ -5961,6 +5963,7 @@ export class ImporterLiteRuntime {
     if (outcome.attached.length) {
       try {
         await this.queue.enrollConfirmedP0Mappings(target.id, outcome.attached);
+        const isBlockedRecovery = Boolean(task.payload?.blockedWorkRecovery);
         const p1Tasks: EnqueueLiteTask[] = outcome.attached.map((att) => ({
           taskType: 'CATALOG',
           workId: target.id,
@@ -5971,9 +5974,13 @@ export class ImporterLiteRuntime {
             source: att.source,
             sourceWorkId: att.sourceWorkId,
             metadataCrossSourceP1Discovery: true,
+            ...(isBlockedRecovery ? { blockedChapterAltSync: true } : {}),
           },
         }));
         await this.queue.enqueueMany(p1Tasks);
+        if (isBlockedRecovery && typeof this.queue.wakeBlockedChaptersWithHealthyAlternative === 'function') {
+          await this.queue.wakeBlockedChaptersWithHealthyAlternative(target.id, `work:${target.id}`, 100).catch(() => 0);
+        }
       } catch (error: any) {
         this.logger.warn('Immediate cross-source monitor/P1 enrollment deferred', { workId: target.id, error: error?.message });
       }
@@ -6011,7 +6018,7 @@ export class ImporterLiteRuntime {
         for (const s of runnableDeferred) checked.delete(s);
         await this.queue.finish(task, workerId, {
           state: 'RETRY_WAIT', reason: 'CROSS_SOURCE_DEFERRED_OPERATIONAL_RETRY',
-          nextRunAt: new Date('2026-10-22T00:00:00Z'), resetAttempts: true,
+          nextRunAt: new Date(Date.now() + 5 * 60_000), resetAttempts: true,
           checkpoint: {
             metadataCrossSourceDiscovery: true,
             coverage: 'CROSS_SOURCE_DEFERRED_RECHECK',
