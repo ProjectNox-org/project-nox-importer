@@ -6130,8 +6130,8 @@ export class LiteRepository {
              ELSE t.checkpoint END,
            updated_at=now()
          FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [Math.max(limit, 1000)]);
-            // Reopen due monitors in bounded sub-second batches so P0 stale backlog drains quickly.
-            const dueMonitorLimit = Math.min(Math.max(limit, 64), 64);
+            // Reopen due monitors in bounded batches, prioritizing errored monitors so stale RETRY_WAIT errors drain fast.
+            const dueMonitorLimit = limit >= 50 ? 200 : Math.min(Math.max(limit, 64), 64);
             const dueMonitors = await client.query(`/*+ IndexScan(t importer_lite_tasks_generic_retry_due_idx) */ WITH blocked_sources AS MATERIALIZED (
            SELECT s.id
            FROM importer_sources s
@@ -6145,21 +6145,24 @@ export class LiteRepository {
              AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
            )
          ), raw_due AS MATERIALIZED (
-           SELECT t.id, t.payload, t.next_run_at
+           SELECT t.id, t.payload, t.next_run_at, (t.reason IS NOT NULL OR t.attempts > 0) AS had_error
            FROM importer_lite_tasks t
            WHERE t.state='RETRY_WAIT'
              AND t.monitoring=true
              AND t.task_type='CATALOG'
              AND t.next_run_at<=now()
              AND COALESCE(t.reason,'')<>'SOURCE_RATE_LIMITED'
-           ORDER BY t.next_run_at LIMIT 256
+           ORDER BY (t.reason IS NOT NULL OR t.attempts > 0) DESC, t.next_run_at LIMIT 512
          ), picked AS (
-           SELECT t.id
+           SELECT t.id, t.had_error, t.next_run_at
            FROM raw_due t
            WHERE NOT (COALESCE(t.payload->>'source','') = ANY(ARRAY(SELECT id FROM blocked_sources)))
-           ORDER BY t.next_run_at LIMIT $1
+           ORDER BY t.had_error DESC, t.next_run_at LIMIT $1
          ) UPDATE importer_lite_tasks t
-            SET state='READY', updated_at=now()
+            SET state='READY',
+                reason=CASE WHEN picked.had_error THEN NULL ELSE t.reason END,
+                attempts=CASE WHEN picked.had_error THEN 0 ELSE t.attempts END,
+                updated_at=now()
            FROM picked
           WHERE t.id=picked.id
           RETURNING t.id`, [dueMonitorLimit]);
