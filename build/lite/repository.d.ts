@@ -655,7 +655,7 @@ export declare class LiteRepository {
      * abandoned partial receipts from the failed source first so the alternative
      * restarts cleanly without mixed-edition corruption.
      */
-    wakeBlockedChaptersWithHealthyAlternative(workId?: string, workKey?: string, limit?: number): Promise<number>;
+    wakeBlockedChaptersWithHealthyAlternative(workId?: string, workKey?: string, limit?: number, recoveredSource?: string): Promise<number>;
     wakeCatalogBlocked(workId: string, workKey: string): Promise<number>;
     /**
      * Source health is durable operational evidence, shared by discovery,
@@ -689,6 +689,7 @@ export declare class LiteRepository {
         recoverUploadOutcomes?: boolean;
         recoverSourceCooldowns?: boolean;
         recoverLegacyMaintenance?: boolean;
+        runContinuousRecovery?: boolean;
     }): Promise<{
         leases: number;
         retries: number;

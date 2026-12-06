@@ -25,6 +25,10 @@ const adaptiveMigration = readFileSync(
   resolve(process.cwd(), 'migrations/20261206120000_importer_adaptive_health_and_recovery.sql'),
   'utf8',
 );
+const continuousRecoveryMigration = readFileSync(
+  resolve(process.cwd(), 'migrations/20261206180000_importer_continuous_recovery_and_panel_perf.sql'),
+  'utf8',
+);
 
 function poolFor(db: PGlite): Pick<Pool, 'query' | 'connect'> {
   return {
@@ -231,6 +235,7 @@ describe('Onda 5 Self-Healing Autonomous Importer', () => {
     const db = new PGlite();
     await db.exec(schemaV3);
     await db.exec(adaptiveMigration);
+    await db.exec(continuousRecoveryMigration);
     const pool = poolFor(db);
     const repo = new LiteRepository(pool);
 
@@ -273,13 +278,13 @@ describe('Onda 5 Self-Healing Autonomous Importer', () => {
              ($1::uuid, 'pt-br|default|chapter|3|-', 'src-healthy', 'sw1', 'sc3', true, true),
              ($1::uuid, 'pt-br|default|chapter|4|-', 'src-healthy', 'sw1', 'sc4', true, true)`, [wId]);
 
-    // Blocked task on ch 1 (already published!) + ch 4 (stale >10m UPLOAD_OUTCOME_UNKNOWN) + ch 5 (blocked at MAX_AUTO_RECOVERY_ROUNDS=3)
-    const oldTs = new Date(Date.now() - 90 * 60_000).toISOString();
+    // Blocked task on ch 1 (already published!) + ch 4 (stale >10m UPLOAD_OUTCOME_UNKNOWN) + ch 5 (blocked at >=3 rounds, NO permanent abandonment!)
+    const veryOldTs = new Date(Date.now() - 15 * 60 * 60_000).toISOString();
     await db.query(`INSERT INTO importer_lite_tasks(task_type, work_id, work_key, chapter_key, state, priority, base_priority, idempotency_key, reason, checkpoint, updated_at)
       VALUES ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|1|-', 'BLOCKED', 2, 2, 't-pub', 'MAX_ATTEMPTS_EXHAUSTED', '{}'::jsonb, $2::timestamptz),
              ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|4|-', 'BLOCKED', 2, 2, 't-unk', 'UPLOAD_OUTCOME_UNKNOWN:1', '{"autoRecoveryRounds":1}'::jsonb, $2::timestamptz),
              ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|5|-', 'BLOCKED', 2, 2, 't-cap', 'MAX_ATTEMPTS_EXHAUSTED', $3::jsonb, $2::timestamptz)`,
-      [wId, oldTs, JSON.stringify({ autoRecoveryRounds: MAX_AUTO_RECOVERY_ROUNDS })]);
+      [wId, veryOldTs, JSON.stringify({ autoRecoveryRounds: MAX_AUTO_RECOVERY_ROUNDS })]);
 
     const res = await runDeterministicAutoRecoveryCycle(
       pool,
@@ -287,7 +292,7 @@ describe('Onda 5 Self-Healing Autonomous Importer', () => {
       { batchLimit: 50, crossSourceLimit: 10, runDeepMaintenance: true },
     );
     expect(res.closedResolved).toBe(1);
-    expect(res.wokenTransientBlocked).toBe(1);
+    expect(res.wokenTransientBlocked).toBe(2);
     expect(res.requeuedOrphanDrafts).toBe(1);
 
     const tasks = await db.query<{ idempotency_key: string; state: string; priority: number }>(
@@ -296,7 +301,7 @@ describe('Onda 5 Self-Healing Autonomous Importer', () => {
     const byKey = new Map(tasks.rows.map((r) => [r.idempotency_key, r]));
     expect(byKey.get('t-pub')?.state).toBe('DONE');
     expect(byKey.get('t-unk')?.state).toBe('READY');
-    expect(byKey.get('t-cap')?.state).toBe('BLOCKED'); // Respects MAX_AUTO_RECOVERY_ROUNDS cap
+    expect(byKey.get('t-cap')?.state).toBe('READY'); // No permanent MAX_AUTO_RECOVERY_ROUNDS abandonment!
     expect(byKey.get(`lite:chapter:${wId}:pt-br|default|chapter|2|-`)).toMatchObject({ state: 'READY', priority: 2 });
     expect(byKey.has(`lite:chapter:${wId}:pt-br|default|chapter|3|-`)).toBe(false); // MANUAL untouched!
 

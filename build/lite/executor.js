@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { MAX_IMAGE_BODY_BYTES, readImageBody } from '../core/bounded-body.js';
 import { calculateSha256, inspectImage } from '../storage/media.js';
-import { convertAnimatedWebpToStaticWebp, optimizePageToWebp } from '../storage/webp-optimizer.js';
+import { normalizePageImageBeforeInspect, optimizePageToWebp } from '../storage/webp-optimizer.js';
 import { LiteRepository } from './repository.js';
 import { selectableChapterSources } from './source-selector.js';
 import { AsyncSemaphore, SOURCE_CONCURRENCY_LIMITS } from '../core/concurrency.js';
@@ -1621,21 +1621,16 @@ export class LiteExecutor {
                                                 error.retryAfter = Number(response.headers.get('retry-after') || 0);
                                                 throw error;
                                             }
-                                            let pageBytes = await readImageBody(response, { signal: transferSignal, reservation });
+                                            let pageBytes = await readImageBody(response, { signal: transferSignal, reservation, maxBytes: 40 * 1024 * 1024 });
                                             reservation.completeBody(pageBytes.byteLength);
                                             let image;
                                             try {
                                                 image = inspectImage(pageBytes);
                                             }
                                             catch (inspectErr) {
-                                                if (String(inspectErr?.message || '').includes('animadas')) {
-                                                    const converted = await withTimeout(convertAnimatedWebpToStaticWebp(pageBytes), 15_000, 'ANIMATED_WEBP_CONVERT_TIMEOUT');
-                                                    pageBytes = Buffer.from(converted.bytes.buffer, converted.bytes.byteOffset, converted.bytes.byteLength);
-                                                    image = converted.info;
-                                                }
-                                                else {
-                                                    throw inspectErr;
-                                                }
+                                                const normalized = await withTimeout(normalizePageImageBeforeInspect(pageBytes), 20_000, 'IMAGE_NORMALIZE_TIMEOUT');
+                                                pageBytes = Buffer.from(normalized.bytes.buffer, normalized.bytes.byteOffset, normalized.bytes.byteLength);
+                                                image = normalized.info;
                                             }
                                             const bytes = pageBytes;
                                             if (host)
@@ -1874,11 +1869,11 @@ export class LiteExecutor {
                     }
                     const errMessage = String(error?.message || '');
                     const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
-                    const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED)/.test(errMessage)
+                    const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED)/.test(errMessage)
                         || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
                     const isFallbackableContentOrUploadError = !isLeaseLost &&
                         hasAlternativeFallback &&
-                        /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|fetch failed|The operation was aborted due to timeout)/.test(errMessage);
+                        /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|fetch failed|The operation was aborted due to timeout)/.test(errMessage);
                     if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
                         if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
                             succeeded: false,
@@ -1929,7 +1924,7 @@ export class LiteExecutor {
         }
         const message = String(lastError?.message || 'IMPORT_FAILED');
         const permanent = /CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|UPLOAD_OUTCOME_UNKNOWN|access denied \(LICENSED\)/.test(message)
-            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403)/.test(message) && task.attempts >= 3);
+            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE)/.test(message) && task.attempts >= 3);
         const retryAfter = Number(lastError?.retryAfter || lastError?.parameters?.retry_after || 0);
         const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
         const finalState = permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT';
@@ -1954,6 +1949,25 @@ export class LiteExecutor {
                 }
                 : {}),
         });
+        if (finalState === 'BLOCKED'
+            && task.workId
+            && /^(?:PAGE_HTTP_40[34]|PAGE_NON_IMAGE_RESPONSE|INVALID_PAGE_MANIFEST|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|NO_CONFIRMED_ROUTE)/.test(message)) {
+            await this.queue.enqueue({
+                taskType: 'CATALOG',
+                workId: task.workId,
+                workKey: `work:${task.workId}`,
+                priority: 'P2',
+                idempotencyKey: `lite:metadata:cross-source:v7:${task.workId}`,
+                maxAttempts: 16,
+                payload: {
+                    workId: task.workId,
+                    metadataEnrichment: true,
+                    metadataEnrichmentVersion: 7,
+                    metadataCrossSourceDiscovery: true,
+                    blockedWorkRecovery: true,
+                },
+            }).catch(() => { });
+        }
         if (permanent && task.workId && /prose novel chapter without comic pages/.test(message) && typeof this.db?.query === 'function') {
             await this.db.query(`WITH stats AS (
            SELECT

@@ -178,11 +178,79 @@ export async function convertAnimatedWebpToStaticWebp(
   inputBytes: Uint8Array,
 ): Promise<{ bytes: Uint8Array; info: ImageInfo }> {
   return withSharpSlot(async () => {
-    const out = await sharp(Buffer.from(inputBytes), { animated: false, limitInputPixels: 32_000_000 })
-      .webp({ quality: 82 })
+    const out = await sharp(Buffer.from(inputBytes), { animated: false, page: 0, limitInputPixels: 90_000_000 })
+      .resize({ width: 4096, height: 16000, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 82, effort: 2 })
       .toBuffer();
     const outBytes = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
     return { bytes: outBytes, info: inspectImage(outBytes) };
+  });
+}
+
+function isTextOrHtmlPayload(bytes: Uint8Array): boolean {
+  const sample = Buffer.from(bytes.subarray(0, Math.min(256, bytes.byteLength)))
+    .toString('utf8')
+    .trimStart()
+    .toLowerCase();
+  return sample.startsWith('<!doctype')
+    || sample.startsWith('<html')
+    || sample.startsWith('<head')
+    || sample.startsWith('<body')
+    || sample.startsWith('<?xml')
+    || (sample.startsWith('{') && sample.includes('"error"'));
+}
+
+/**
+ * Normalizes oversized (>19 MB), extreme-dimension (>10k px or >80M px), or
+ * animated WebP/GIF buffers before `inspectImage()` runs so legitimate large
+ * comics never fail ingestion unnecessarily.
+ */
+export async function normalizePageImageBeforeInspect(
+  inputBytes: Uint8Array,
+): Promise<{ bytes: Uint8Array; info: ImageInfo }> {
+  try {
+    const info = inspectImage(inputBytes);
+    if (!isAnimatedGif(inputBytes)) {
+      return { bytes: inputBytes, info };
+    }
+  } catch (err: any) {
+    if (isTextOrHtmlPayload(inputBytes)) {
+      throw new Error('PAGE_NON_IMAGE_RESPONSE: Origin returned HTML/JSON instead of image bytes.');
+    }
+    const msg = String(err?.message || '');
+    const recoverableImageError =
+      msg.includes('animadas')
+      || msg.includes('máximo 19 MB')
+      || msg.includes('Dimensões inválidas')
+      || msg.includes('PNG incompleto')
+      || msg.includes('JPEG inválido')
+      || msg.includes('AVIF inválido');
+    if (!recoverableImageError) {
+      throw err;
+    }
+  }
+
+  return withSharpSlot(async () => {
+    const meta = await sharp(Buffer.from(inputBytes), { animated: false, page: 0, limitInputPixels: 160_000_000 })
+      .metadata()
+      .catch(() => null);
+    const width = Number(meta?.width || 0);
+    const height = Number(meta?.height || 0);
+    const isWebtoonStrip = width > 0 && height > 0 && width <= 2600 && height / width >= 4;
+    const maxW = isWebtoonStrip ? Math.min(width, 2000) : Math.min(width || 2400, 2400);
+    const maxH = isWebtoonStrip ? Math.min(height, 16000) : Math.min(height || 16000, 16000);
+
+    for (const quality of [82, 74, 66]) {
+      const out = await sharp(Buffer.from(inputBytes), { animated: false, page: 0, limitInputPixels: 160_000_000 })
+        .resize({ width: maxW, height: maxH, fit: 'inside', withoutEnlargement: true })
+        .webp({ quality, effort: 2 })
+        .toBuffer();
+      if (out.byteLength <= 18_500_000 || quality === 66) {
+        const outBytes = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+        return { bytes: outBytes, info: inspectImage(outBytes) };
+      }
+    }
+    throw new Error('Cada página deve ter no máximo 19 MB e no mínimo 24 bytes.');
   });
 }
 

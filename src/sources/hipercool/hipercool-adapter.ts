@@ -220,7 +220,9 @@ export class HipercoolAdapter implements SourceAdapter {
         ? series.artists.filter(Boolean).join(', ')
         : undefined);
 
-    const genres: string[] = (series.genres || []).map((g: any) => (typeof g === 'string' ? g : g.name)).filter(Boolean);
+    const genres: string[] = (series.genres || [])
+      .map((g: any) => (typeof g === 'string' ? g : (g?.name || g?.genre?.name || g?.tag?.name || g?.title || g?.nome)))
+      .filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0);
     const rawAlt = series.alternativeTitles ?? series.alternative_titles ?? series.aliases;
     let alternativeTitles: string[] = [];
     if (Array.isArray(rawAlt)) {
