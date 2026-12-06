@@ -158,7 +158,9 @@ function splitDelimitedTitles(text) {
                         (VOCATIVE_NAME_REGEX.test(current) && (CLAUSE_CONTINUATION_REGEX.test(next) || /[!?]$/.test(next))) ||
                         CLAUSE_CONTINUATION_REGEX.test(next) ||
                         /^[a-z\u00E0-\u00FC]/.test(next) ||
-                        (i + 2 < parts.length && CLAUSE_CONTINUATION_REGEX.test(parts[i + 2])));
+                        // Lookahead only bridges a short vocative/name ("Wait, Duke, don't go"); a full title list
+                        // like "Solo Leveling, Ore dake Level Up na Ken, Only I Level Up" stays split (B-097).
+                        (i + 2 < parts.length && next.split(/\s+/).length <= 2 && CLAUSE_CONTINUATION_REGEX.test(parts[i + 2])));
                 if (!isPairGrammatical) {
                     break;
                 }

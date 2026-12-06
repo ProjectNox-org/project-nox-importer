@@ -4,10 +4,16 @@ import { BoundedSamples } from '../src/core/bounded-samples.js';
 import { PGlite } from '@electric-sql/pglite';
 
 describe('bounded runtime telemetry', () => {
-  afterEach(() => vi.useRealTimers());
+  const prevFlush = process.env.ENABLE_TELEMETRY_FLUSH;
+  // B-097: flush só roda com ENABLE_TELEMETRY_FLUSH (telemetry-collector.ts:1171, 96b01901 #966); restaura após cada teste
+  afterEach(() => {
+    vi.useRealTimers();
+    if (prevFlush === undefined) delete process.env.ENABLE_TELEMETRY_FLUSH; else process.env.ENABLE_TELEMETRY_FLUSH = prevFlush;
+  });
   function collector() { return new (TelemetryCollector as any)() as TelemetryCollector; }
 
   it('persists TTL metadata in the production TEXT settings column and expires it', async () => {
+    process.env.ENABLE_TELEMETRY_FLUSH = 'true';
     const db = new PGlite();
     const c = collector();
     try {
@@ -148,6 +154,7 @@ describe('bounded runtime telemetry', () => {
   });
 
   it('coalesces flushes and expires old persisted sessions across restarts', async () => {
+    process.env.ENABLE_TELEMETRY_FLUSH = 'true';
     const c = collector();
     const queries: string[] = [];
     c.setPool({query: vi.fn(async (sql: string) => {

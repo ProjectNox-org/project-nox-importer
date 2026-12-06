@@ -187,8 +187,8 @@ const CROSS_SOURCE_METADATA_MIN_CONFIDENCE = 0.95;
 // avoids spending one task turn per provider for a 43-source coverage pass.
 // Bound cross-source discovery independently of the 43-provider catalogue.
 // Durable checkedSources resumes the remaining providers in later turns.
-const CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN = 8;
-const CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS = 1_000;
+export const CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN = 8;
+export const CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS = 1_000;
 const CROSS_SOURCE_DISCOVERY_REFILL_INTERVAL_MS = 60_000;
 // The direct importer pool is intentionally tiny and short chapter commits
 // can produce two queued checkouts momentarily.  Treat only a persistent
@@ -3200,7 +3200,10 @@ export class ImporterLiteRuntime {
       const discoveryFirstTurn = (this.newWorkTurnCounter = ((this.newWorkTurnCounter || 0) + 1)) % 2 === 0;
       if (pressured || discoveryFirstTurn) {
         if (pressured) this.lastNewWorkPressureTurnAt = Date.now();
-        const tryDiscoveryFirst = pressured ? (this.pressureDiscoveryTurn = !this.pressureDiscoveryTurn) : true;
+        // B-097: sob pressão, usa a vez atual e só então alterna (antes de #1031 era assim; a atribuição
+        // inline devolvia o valor já invertido e o 1º turno sob pressão nunca tentava DISCOVER).
+        const tryDiscoveryFirst = pressured ? this.pressureDiscoveryTurn : true;
+        if (pressured) this.pressureDiscoveryTurn = !this.pressureDiscoveryTurn;
         if (tryDiscoveryFirst && typeof (this.queue as any).claimDueDiscovery === 'function') {
           this.lastNewWorkDiscoveryAt = Date.now();
           const discovery = await this.queue.claimDueDiscovery(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS || CATALOG_TASK_LEASE_SECONDS);

@@ -10,9 +10,10 @@ describe('MangaFlixAdapter', () => {
     // Production manifests use cdn.mangaflix.net for chapter pages. Without
     // this explicit bucket Lite falls back to the global 5 req/s default on
     // every fresh runtime despite MangaFlix having an 8 -> 16 req/s policy.
-    expect(rateLimiter.getHostRate('cdn.mangaflix.net')).toBe(8.0);
+    // B-097: CDN de capítulos e static em 12 req/s (taxa inicial; mangaflix-adapter.ts:57,60, 0326116e #1002)
+    expect(rateLimiter.getHostRate('cdn.mangaflix.net')).toBe(12.0);
     // Existing static cover/legacy-image URLs retain their established policy.
-    expect(rateLimiter.getHostRate('static.mangaflix.net')).toBe(8.0);
+    expect(rateLimiter.getHostRate('static.mangaflix.net')).toBe(12.0);
   });
 
   it('correctly fetches updated works in maintenance mode', async () => {

@@ -638,7 +638,8 @@ export class LiteExecutor {
     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
     const idleWorkers = Math.max(0, this.effectiveChapterAdmissionCap - totalActive);
     if (idleWorkers < 2) return baseCap;
-    return Math.min(fairCap, baseCap + Math.min(3, idleWorkers - 1));
+    // B-097: a expansão nunca passa do teto efetivo de admissão (uma fonte não tem mais assentos que o total).
+    return Math.min(fairCap, this.effectiveChapterAdmissionCap, baseCap + Math.min(3, idleWorkers - 1));
   }
 
   public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
@@ -1021,9 +1022,28 @@ export class LiteExecutor {
        LEFT JOIN importer_lite_source_health h ON h.source=s.source
        LEFT JOIN importer_chapter_mappings m ON m.source=s.source AND m.source_chapter_id=s.source_chapter_id
        LEFT JOIN chapters c ON c.id=m.chapter_id AND c.work_id=s.work_id
-       LEFT JOIN chapters cc ON cc.work_id=s.work_id AND cc.canonical_chapter_key=s.canonical_chapter_key
-         AND cc.published_at IS NOT NULL
-         AND EXISTS (SELECT 1 FROM pages pg_chk WHERE pg_chk.chapter_id=cc.id)
+       LEFT JOIN LATERAL (
+         SELECT cc.id, cc.published_at
+         FROM chapters cc
+         WHERE cc.work_id=s.work_id
+           AND cc.published_at IS NOT NULL
+           AND EXISTS (SELECT 1 FROM pages pg_chk WHERE pg_chk.chapter_id=cc.id)
+           AND (
+             cc.canonical_chapter_key=s.canonical_chapter_key
+             OR (
+               split_part(cc.chapter_order_key,'|',1)=split_part(s.order_key,'|',1)
+               AND split_part(cc.chapter_order_key,'|',2)=split_part(s.order_key,'|',2)
+               AND split_part(cc.chapter_order_key,'|',3)=split_part(s.order_key,'|',3)
+             )
+             OR (
+               cc.chapter_kind='chapter'
+               AND cc.number IS NOT NULL
+               AND cc.number=(CASE WHEN s.order_key ~ '^n\\|[0-9]+\\|[0-9]+(\\||$)' THEN split_part(s.order_key,'|',2)::bigint+(split_part(s.order_key,'|',3)::numeric/1000000000) END)
+             )
+           )
+         ORDER BY (cc.canonical_chapter_key=s.canonical_chapter_key) DESC, cc.published_at DESC
+         LIMIT 1
+       ) cc ON true
        WHERE s.work_id=$1::uuid AND s.canonical_chapter_key=$2`, [task.workId, task.chapterKey, task.id, checkReceipts],
     );
     // Every import formerly issued a second, almost-identical indexed lookup
@@ -1338,9 +1358,18 @@ export class LiteExecutor {
     );
     if (!selection.routes.length) {
       const until = routeSet.map((route) => route.cooldownUntil?.getTime() || 0).filter(Boolean).sort()[0];
+      const primarySource = routeSet[0]?.source ?? null;
       await this.queue.finish(task, workerId, {
-        state: selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED', reason: selection.reason,
+        state: selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED',
+        reason: selection.reason,
         nextRunAt: until ? new Date(until) : undefined,
+        checkpoint: {
+          ...(primarySource ? { lastFailedSource: primarySource } : {}),
+          coolingSources: routeSet.map((route) => route.source).slice(0, 5),
+          ...(selection.reason === 'ALL_ROUTES_COOLDOWN' && primarySource
+            ? { rateLimitedSource: primarySource, ...(until ? { rateLimitedUntil: new Date(until).toISOString() } : {}) }
+            : {}),
+        },
       });
       return;
     }
@@ -1388,10 +1417,12 @@ export class LiteExecutor {
       return;
     }
     let lastError: unknown = null;
+    let lastAttemptedSource: string | null = null;
     // A failed preferred source must not make a canonical chapter wait for a
     // confirmed, healthy alternative.  This loop is bounded by its routes.
     for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
       const route = routes[routeIdx];
+      lastAttemptedSource = route.source;
       const hasAlternativeFallback = routeIdx + 1 < routes.length;
       const routeAttemptStartedAt = performance.now();
       let sourcePermitWaitMs = 0;
@@ -1490,6 +1521,13 @@ export class LiteExecutor {
             throw new Error('LEASE_LOST_BEFORE_MEDIA_STORAGE');
           }
           chapterId = await this.createOrLoadChapter(task, legacy);
+        }
+        // B-122: the canonical identity may resolve to a chapter another origin owns (a Scan draft or a
+        // Scan-published chapter). importer_replace_pages would refuse it only after every page was
+        // downloaded and uploaded, so stop here, before any media work, and do not retry.
+        const owner = await this.db.query<{ origin: string | null }>('SELECT upper(origin) AS origin FROM chapters WHERE id=$1::uuid', [chapterId]);
+        if (owner.rows[0] && owner.rows[0].origin !== 'IMPORTER') {
+          throw new Error(`CHAPTER_OWNED_BY_OTHER_ORIGIN: ${owner.rows[0].origin}`);
         }
         dbPreparationMs = performance.now() - dbPreparationStartedAt;
         let mediaIds: string[];
@@ -1867,14 +1905,29 @@ export class LiteExecutor {
     }
     const message = String((lastError as Error | null)?.message || 'IMPORT_FAILED');
     const permanent =
-      /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas|access denied \(LICENSED\)/.test(message)
+      /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas|access denied \(LICENSED\)/.test(message)
       || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404)/.test(message) && task.attempts >= 3);
     const retryAfter = Number((lastError as SourceFailure | null)?.retryAfter || (lastError as any)?.parameters?.retry_after || 0);
+    const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
+    const nextRunAtDate = permanent ? undefined : new Date(Date.now() + (retryAfter > 0
+      ? (retryAfter + 2) * 1_000
+      : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts))));
     await this.queue.finish(task, workerId, {
       state: permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT', reason: message.slice(0, 500),
-      nextRunAt: permanent ? undefined : new Date(Date.now() + (retryAfter > 0
-        ? (retryAfter + 2) * 1_000
-        : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts)))),
+      nextRunAt: nextRunAtDate,
+      ...(lastAttemptedSource
+        ? {
+            checkpoint: {
+              lastFailedSource: lastAttemptedSource,
+              ...(is429Like
+                ? {
+                    rateLimitedSource: lastAttemptedSource,
+                    ...(nextRunAtDate ? { rateLimitedUntil: nextRunAtDate.toISOString() } : {}),
+                  }
+                : {}),
+            },
+          }
+        : {}),
     });
     if (permanent && task.workId && /prose novel chapter without comic pages/.test(message) && typeof this.db?.query === 'function') {
       await this.db.query(

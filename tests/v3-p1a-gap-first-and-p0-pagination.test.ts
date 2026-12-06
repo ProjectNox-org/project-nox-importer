@@ -140,7 +140,8 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     const firstTask = await rt.claimNext('worker-1', false);
     expect(firstTask?.id).toBe('t-gap-3');
     expect(claimedCalls).toHaveLength(1);
-    expect(claimedCalls[0].strictFocus).toBe(true);
+    // B-097: one non-strict focus claim roundtrip; P1-A ordering comes from focusWorkKeys (f181a188 #1057).
+    expect(claimedCalls[0].strictFocus).toBe(false);
     expect(claimedCalls[0].focusWorkKeys).not.toContain('work:empty-n-0');
     expect(repo.getP1FocusGroupSnapshot().p1AClaims).toBe(1);
     expect(repo.getP1FocusGroupSnapshot().p1BClaims).toBe(0);
@@ -206,7 +207,8 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     const insertedPayload = JSON.parse(capturedParams[0][9]);
     expect(insertedPayload.orderKey).toBe(chapterOrderKey({ displayNumber: '7' }));
 
-    // Strict Requisito 35 guard: while P1-A pool is non-empty, P1-B and unfocused sweeps MUST NEVER run even if P1-A returns null.
+    // Requisito 35 as of 0a8fec0b (#1058): within a category P1-A is ALWAYS tried first (requireP1A=true); only when that
+    // claim returns null (blocked gap / saturated) may the same category's P1-B run. See seg01 'claims ADULT_18 P1-B ahead of...'. (B-097)
     const rt: any = Object.create(ImporterLiteRuntime.prototype);
     rt.isRuntimeLeader = true;
     rt.manualProtectiveStop = { active: false };
@@ -222,7 +224,8 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
     let p1ANow: string[] = ['work:blocked-gap-1'];
     rt.queue = {
       claim: vi.fn().mockImplementation(async (_w: string, _l: number, opts: any) => {
-        if (opts.focusWorkKeys?.includes('work:empty-1')) {
+        // work:empty-1 is P1-B: the claim SQL never returns it under requireP1A=true.
+        if (opts.requireP1A !== true && opts.focusWorkKeys?.includes('work:empty-1')) {
           return {
             id: 't-empty-1',
             taskType: 'IMPORT_CHAPTER',
@@ -243,22 +246,23 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
       recordP1TierClaim: vi.fn(),
     };
 
+    const callOrder = () => rt.queue.claim.mock.calls.map((c: any[]) => c[2]);
     const blockedTask = await rt.claimNext('worker-2', false);
-    expect(blockedTask).toBeNull();
-    expect(rt.lastClaimFilteredByExclusions).toBe(true);
-    expect(rt.refreshP1FocusGroupNow).toHaveBeenCalledWith(true);
-    // Called twice in Phase 1 (primaryA then hard-excluded allP1AKeys), NEVER Phase 2 (P1-B)!
-    expect(rt.queue.claim).toHaveBeenCalledTimes(2);
-    expect(rt.queue.claim.mock.calls[0][2]).toMatchObject({ focusWorkKeys: ['work:blocked-gap-1'], strictFocus: true });
-    expect(rt.queue.claim.mock.calls[1][2]).toMatchObject({ focusWorkKeys: ['work:blocked-gap-1'], strictFocus: true });
+    expect(blockedTask?.id).toBe('t-empty-1');
+    const calls = callOrder();
+    expect(calls[0]).toMatchObject({ focusWorkKeys: ['work:blocked-gap-1'], requireP1A: true, preferredCategory: 'NORMAL' });
+    const firstP1B = calls.findIndex((o: any) => o.requireP1A === false);
+    expect(firstP1B).toBeGreaterThan(0);
+    expect(calls.slice(0, firstP1B).every((o: any) => o.requireP1A === true)).toBe(true);
+    expect(calls[firstP1B]).toMatchObject({ focusWorkKeys: ['work:empty-1'], requireP1A: false });
 
-    // Once P1-A pool becomes empty, P1-B IS admitted with strictFocus: true
+    // Once P1-A pool becomes empty, P1-B is still admitted from the P1-B focus keys.
     p1ANow = [];
+    rt.emptyTierClaimMemo?.clear();
     rt.queue.claim.mockClear();
     const p1bTask = await rt.claimNext('worker-2', false);
     expect(p1bTask?.id).toBe('t-empty-1');
-    expect(rt.queue.claim).toHaveBeenCalledTimes(1);
-    expect(rt.queue.claim.mock.calls[0][2]).toMatchObject({ focusWorkKeys: ['work:empty-1'], strictFocus: true });
+    expect(callOrder().at(-1)).toMatchObject({ focusWorkKeys: ['work:empty-1'], requireP1A: false });
   });
 
   it('runP0CycleTurn traverses multi-page cursors and only claims isFullCatalog=true when sweep finishes from cursor=null', async () => {
@@ -411,7 +415,9 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
       updatedAt: new Date(),
     } as any, 'w-1', { inlinePublish: true });
 
-    expect(queriedSqls[0]).toContain('LEFT JOIN chapters cc ON cc.work_id=s.work_id AND cc.canonical_chapter_key=s.canonical_chapter_key');
+    expect(queriedSqls[0]).toContain('LEFT JOIN LATERAL');
+    expect(queriedSqls[0]).toContain('cc.published_at IS NOT NULL');
+    expect(queriedSqls[0]).toContain('EXISTS (SELECT 1 FROM pages pg_chk WHERE pg_chk.chapter_id=cc.id)');
     expect(fetchChapterPagesMock).not.toHaveBeenCalled();
     expect(onPublishedMock).not.toHaveBeenCalled();
     expect(finishMock).toHaveBeenCalledWith(expect.anything(), 'w-1', expect.objectContaining({

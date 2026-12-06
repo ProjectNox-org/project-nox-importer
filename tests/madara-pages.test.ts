@@ -34,7 +34,7 @@ describe('Madara reader manifests', () => {
     )).toBe(false);
   });
 
-  it('detects prose web novel chapters and returns an empty manifest instead of scraping theme mascots', async () => {
+  it('detects prose web novel chapters and rejects them with CHAPTER_CONTENT_INVALID_PLACEHOLDER instead of scraping theme mascots', async () => {
     const novelHtml = `
       <div class="reading-content">
         <div class="chapter-warning alert alert-warning">Sigam a gente</div>
@@ -46,8 +46,9 @@ describe('Madara reader manifests', () => {
       </div>
     `;
     const adapter = new MangaOnlineTvAdapter(undefined, async () => new Response(novelHtml));
-    const pages = await adapter.fetchChapterPages('https://nocfsb.com/manga/aventura/capitulo-40/', 40);
-    expect(pages).toEqual([]);
+    // B-097: capítulo em prosa lança CHAPTER_CONTENT_INVALID_PLACEHOLDER (madara-adapter.ts:517-521, 6b56b517 #1104)
+    await expect(adapter.fetchChapterPages('https://nocfsb.com/manga/aventura/capitulo-40/', 40))
+      .rejects.toThrow('CHAPTER_CONTENT_INVALID_PLACEHOLDER');
   });
 
   it('filters out known mascot/banner filenames when real comic images are present', async () => {

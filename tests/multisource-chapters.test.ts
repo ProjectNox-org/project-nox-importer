@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ImporterEngine, computeCanonicalChapterKey } from '../src/core/engine.js';
@@ -57,7 +58,7 @@ describe('Multi-Source Chapter Ingestion & Canonical Deduplication', () => {
   let originalFetch: typeof globalThis.fetch;
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -75,7 +76,7 @@ describe('Multi-Source Chapter Ingestion & Canonical Deduplication', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter(f => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf8')
@@ -98,7 +99,7 @@ describe('Multi-Source Chapter Ingestion & Canonical Deduplication', () => {
     await db.exec(`ALTER TABLE public.chapters ADD COLUMN IF NOT EXISTS is_fresh_release boolean DEFAULT false;`);
     await db.exec(`ALTER TABLE public.works ADD COLUMN IF NOT EXISTS latest_chapter_published_at timestamptz;`);
 
-    await db.query(`insert into auth.users (id, email, email_confirmed_at) values ($1, 'bot@projectnox.com', now())`, [botUserId]);
+    await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'bot@projectnox.com', now(), '{"username":"importer_test_bot"}'::jsonb)`, [botUserId]);
     await db.query(`insert into public.access_roles (user_id, role) values ($1, 'ADMIN') on conflict (user_id) do update set role = 'ADMIN'`, [botUserId]);
 
     // Setup sources in importer_sources
@@ -545,7 +546,7 @@ describe('Multi-Source Chapter Ingestion & Canonical Deduplication', () => {
     expect(pendingKuroJobs.rows.length).toBe(2);
     expect(Number((pendingKuroJobs.rows[0] as any).chapter_sort_key)).toBe(0); // Prologue first
     expect(Number((pendingKuroJobs.rows[1] as any).chapter_sort_key)).toBe(2); // Chapter 2
-  }, 30000);
+  }, 120_000); // PGlite no runner do CI passa de 30s
 
   it('fallback mechanism: when preferred Kuro fails permanently on Chapter 2, MangaFlix can fulfill Chapter 2', async () => {
     // 1. Kuro's Chapter 2 is currently in queue. Mark it FAILED permanently.

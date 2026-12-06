@@ -43,17 +43,17 @@ describe('HostRateLimiter', () => {
     limiter.setHostRate('cdn.test.com', 8.0, 16, 16.0);
     expect(limiter.getHostRate('cdn.test.com')).toBe(8.0);
 
-    // 8 consecutive successes triggers +0.5 req/s increase
-    for (let i = 0; i < 8; i++) {
-      limiter.recordSuccess('cdn.test.com');
-    }
-    expect(limiter.getHostRate('cdn.test.com')).toBe(8.5);
-
-    // another 8 successes triggers another +0.5 req/s
+    // B-097: 8 sucessos consecutivos disparam +1.0 req/s (rate-limiter.ts:116-117, 0326116e #1002)
     for (let i = 0; i < 8; i++) {
       limiter.recordSuccess('cdn.test.com');
     }
     expect(limiter.getHostRate('cdn.test.com')).toBe(9.0);
+
+    // another 8 successes triggers another +1.0 req/s
+    for (let i = 0; i < 8; i++) {
+      limiter.recordSuccess('cdn.test.com');
+    }
+    expect(limiter.getHostRate('cdn.test.com')).toBe(10.0);
   });
 
   it('implements AIMD multiplicative decrease on 429 response', () => {

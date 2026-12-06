@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { unaccent } from '@electric-sql/pglite/contrib/unaccent';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ImporterEngine } from '../src/core/engine.js';
@@ -63,7 +64,7 @@ describe('Cover Pipeline Hardening & Resilient Ingestion', () => {
   }
 
   beforeAll(async () => {
-    db = new PGlite({ extensions: { pg_trgm } });
+    db = new PGlite({ extensions: { pg_trgm, unaccent } });
 
     await db.exec(`
       create role anon;
@@ -81,7 +82,7 @@ describe('Cover Pipeline Hardening & Resilient Ingestion', () => {
       grant usage on schema public, auth, storage to anon, authenticated, service_role;
     `);
 
-    const mangaMigrationsDir = resolve('/home/awerkori/.Projects/project-nox-manga/supabase/migrations');
+    const mangaMigrationsDir = resolve(process.env.NOX_MANGA_MIGRATIONS_DIR || '../project-nox-manga/supabase/migrations');
     const files = readdirSync(mangaMigrationsDir).filter((f) => f.endsWith('.sql')).sort();
     for (const f of files) {
       const sql = readFileSync(resolve(mangaMigrationsDir, f), 'utf-8')
@@ -97,12 +98,17 @@ describe('Cover Pipeline Hardening & Resilient Ingestion', () => {
     const importerMigrationsDir = resolve('migrations');
     const impFiles = readdirSync(importerMigrationsDir).filter((f) => f.endsWith('.sql')).sort();
     for (const f of impFiles) {
+      // B-097: same YugabyteDB -> PostgreSQL rewrites as tests/schema.test.ts.
       const sql = readFileSync(resolve(importerMigrationsDir, f), 'utf-8')
-        .replace(/create\s+index\s+concurrently/gi, 'create index');
+        .replace(/create\s+index\s+concurrently/gi, 'create index')
+        .replace(/IN DATABASE project_nox_prod/gi, '')
+        .replace(/using\s+ybgin/gi, 'using gin')
+        .replace(/using\s+lsm/gi, 'using btree');
       try {
         await db.exec(sql);
       } catch (e: any) {
-        // Migration idempotence
+        // Migration idempotence; never leave an aborted transaction for the next file.
+        await db.exec('ROLLBACK').catch(() => {});
       }
     }
     await db.exec(`ALTER TABLE public.chapters ADD COLUMN IF NOT EXISTS is_fresh_release boolean DEFAULT false;`);
@@ -272,7 +278,7 @@ describe('Cover Pipeline Hardening & Resilient Ingestion', () => {
     // Ensure bot user exists
     await db.query(`
       INSERT INTO auth.users (id, email, raw_user_meta_data)
-      VALUES ($1, 'bot@projectnox.internal', '{"role":"service_role"}')
+      VALUES ($1, 'bot@projectnox.internal', '{"role":"service_role","username":"importer_test_bot"}')
       ON CONFLICT DO NOTHING;
     `, [botUserId]);
 

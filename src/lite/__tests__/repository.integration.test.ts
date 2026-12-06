@@ -3,53 +3,29 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Pool } from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AsyncSemaphore } from '../../core/concurrency.js';
+import { AsyncSemaphore, SOURCE_CONCURRENCY_LIMITS } from '../../core/concurrency.js';
 import { HostRateLimiter } from '../../core/rate-limiter.js';
 import { telemetryCollector } from '../../core/telemetry-collector.js';
 import { ImporterEngine } from '../../core/engine.js';
 import { DURABLE_RECEIPT_BATCH_JOIN_MS, DURABLE_RESERVATION_BATCH_JOIN_MS, LiteExecutor, UploadReceiptBatcher, UploadReservationBatcher } from '../executor.js';
 import { PageByteBudget } from '../page-byte-budget.js';
-import { ImporterLiteRuntime } from '../runtime.js';
+import { CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN, CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS, ImporterLiteRuntime } from '../runtime.js';
 import { DUPLICATE_CANONICAL_BATCH_REASON, LiteRepository } from '../repository.js';
 import type { SourceRegistry } from '../../sources/registry.js';
 import type { StorageProvider } from '../../storage/provider.js';
 
+
+// Schema real (PGlite) gerado por scripts/gen-test-schema.sh a partir de nox_prodclone (B-097).
+const schemaV3 = readFileSync(resolve(process.cwd(), 'src/lite/__tests__/fixtures/schema-v3.sql'), 'utf8');
+// Migrações posteriores ao fixture gerado de produção (idempotentes; somem ao regenerar o fixture).
+// B-097: migrações reexecutadas por testes de idempotência/merge (removidas por engano em 35cb4653).
 const migration = readFileSync(resolve(process.cwd(), 'migrations/20261010090000_importer_lite_v2.sql'), 'utf8');
-const readerMigration = readFileSync(resolve(process.cwd(), 'migrations/20260914171000_atomic_reader_repair.sql'), 'utf8');
-const fairHistoricalP1Migration = readFileSync(resolve(process.cwd(), 'migrations/20261012083000_lite_fair_historical_p1_catalog.sql'), 'utf8');
-const deferHealthyP1CatalogMigration = readFileSync(resolve(process.cwd(), 'migrations/20261013040000_lite_defer_healthy_p1_catalog.sql'), 'utf8');
-const manifestGapRepairIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014031500_lite_manifest_gap_repair_index.sql'), 'utf8');
-const orderedManifestClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014090000_lite_claim_manifest_chapters_in_order.sql'), 'utf8');
-const manifestOrderBeforeRetryMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014091500_lite_claim_manifest_order_before_retry.sql'), 'utf8');
-const sameWorkGapPriorityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014190000_lite_prioritize_recoverable_same_work_gaps.sql'), 'utf8');
-const sourceMetadataRefetchMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014180000_metadata_source_refetch.sql'), 'utf8');
-const sourceMetadataRefetchIndexesMigration = readFileSync(resolve(process.cwd(), 'migrations/20261014181500_metadata_source_refetch_indexes.sql'), 'utf8');
-const sourceMetadataRefetchClaimIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261016221500_metadata_refetch_claim_idx.sql'), 'utf8');
-const sourceMetadataExpiredLeaseClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261019110000_claim_expired_source_metadata_lease.sql'), 'utf8');
-const metadataProductMetricsMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015043000_metadata_product_activation_metrics.sql'), 'utf8');
-const sourceMetadataProbeCursorMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015060000_metadata_source_probe_cursor.sql'), 'utf8');
-const publicPresentationAdmissionMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015194000_lite_public_presentation_admission.sql'), 'utf8');
 const zeroDecimalChapterIdentityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015223000_canonical_zero_decimal_chapters.sql'), 'utf8');
-const presentableUnpublishedAdmissionMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015230000_lite_admit_presentable_unpublished_work.sql'), 'utf8');
-const newWorkCatalogLaneMigration = readFileSync(resolve(process.cwd(), 'migrations/20261016070000_lite_new_work_catalog_lane.sql'), 'utf8');
-const runnableNewWorkCatalogLaneMigration = readFileSync(resolve(process.cwd(), 'migrations/20261016074500_lite_new_work_catalog_runnable_source.sql'), 'utf8');
-const fairReadyWorkClaimIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261018213000_lite_ready_work_fair_claim_idx.sql'), 'utf8');
-const v4ActiveWorkIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261019021500_lite_v4_active_work_index.sql'), 'utf8');
-const multiWorkClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025044500_multi_work_claim_loop_and_concurrency_unblock.sql'), 'utf8');
-const boundedClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025063000_bound_claim_probe_and_metadata_pool.sql'), 'utf8');
-const sourceCooldownDueIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025070000_lite_source_cooldown_due_index.sql'), 'utf8');
-const progressSnapshotIndexesMigration = readFileSync(resolve(process.cwd(), 'migrations/20261025073000_lite_progress_snapshot_indexes.sql'), 'utf8');
-const earliestPendingChapterClaimMigration = readFileSync(resolve(process.cwd(), 'migrations/20261026053000_lite_claim_earliest_pending_chapter.sql'), 'utf8');
-const readyWorkCanonicalFrontierMigration = readFileSync(resolve(process.cwd(), 'migrations/20261028043000_lite_ready_work_canonical_frontier.sql'), 'utf8');
-const p1FocusGroupsAndFrontierFixMigration = readFileSync(resolve(process.cwd(), 'migrations/20261028190000_lite_p1_focus_groups_and_frontier_fix.sql'), 'utf8');
-const claimFastChapterPassMigration = readFileSync(resolve(process.cwd(), 'migrations/20261028202000_lite_claim_fast_chapter_pass.sql'), 'utf8');
-const directPublishStoredProcedureMigration = readFileSync(resolve(process.cwd(), 'migrations/20261029170000_lite_direct_publish_stored_procedure.sql'), 'utf8');
-const optimizeYsqlCpuAndP0MonitorMigration = readFileSync(resolve(process.cwd(), 'migrations/20261031053000_optimize_ysql_cpu_and_p0_monitor.sql'), 'utf8');
-const extremeYsqlCpuAndIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261031163000_extreme_ysql_cpu_and_index_optimization.sql'), 'utf8');
-const fixReadyWorkPublishPriorityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261031210000_fix_ready_work_publish_priority.sql'), 'utf8');
-const progressUnpublishedIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261101010000_lite_progress_unpublished_index.sql'), 'utf8');
-const dropRedundantDoneTasksIndexMigration = readFileSync(resolve(process.cwd(), 'migrations/20261101020000_drop_redundant_done_tasks_index.sql'), 'utf8');
-const optimizeSourceHealthConflictFilterMigration = readFileSync(resolve(process.cwd(), 'migrations/20261101030000_optimize_source_health_conflict_filter.sql'), 'utf8');
+const postFixtureMigrations = [
+  '20261205090000_v3_staff_overlay_rank_and_p2_due_probe.sql',
+  '20261206030000_v3_staff_fairness_and_catalog_claim_fix.sql',
+]
+  .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 
 const ids = {
   staff: '00000000-0000-4000-8000-000000000001',
@@ -76,121 +52,94 @@ function poolFor(db: PGlite): Pick<Pool, 'query' | 'connect'> {
 
 async function createSchema(db: PGlite, options: { optionalRoles?: boolean } = {}): Promise<void> {
   const optionalRoles = options.optionalRoles ?? true;
+  await db.exec(`${optionalRoles ? 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;' : ''}`);
+  await db.exec(schemaV3);
+  for (const migration of postFixtureMigrations) await db.exec(migration);
+  // B-097: linha de dados da migração 20261015060000 (o schema-v3.sql é só schema).
+  await db.exec(`INSERT INTO importer_lite_metadata_source_cursor(cursor_name,last_source) VALUES ('source_refetch',NULL) ON CONFLICT DO NOTHING`);
+  // Fixture-only defaults for the schema V3 NOT NULL columns that the seeds
+  // omit. They never override a value a test supplies.
   await db.exec(`
-    ${optionalRoles ? 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;' : ''}
-    CREATE TABLE works (
-      id uuid PRIMARY KEY, title text, slug text, cover_id uuid,
-      published boolean NOT NULL DEFAULT false, latest_chapter_published_at timestamptz,
-      status text NOT NULL DEFAULT 'ONGOING',
-      aliases text[] NOT NULL DEFAULT ARRAY[]::text[], views_total integer NOT NULL DEFAULT 0,
-      author text, artist text, synopsis text, description text, kind text, year integer,
-      updated_at timestamptz
-    );
-    CREATE TABLE chapters (
-      id uuid PRIMARY KEY, work_id uuid NOT NULL REFERENCES works(id), number numeric,
-      display_number text, canonical_chapter_key text, chapter_order_key text,
-      chapter_kind text, edition text, language text,
-      title text, origin text NOT NULL DEFAULT 'IMPORTER', published_at timestamptz,
-      is_fresh_release boolean NOT NULL DEFAULT false
-    );
-    CREATE UNIQUE INDEX chapters_work_canonical_chapter_key_uq
-      ON chapters(work_id,canonical_chapter_key) WHERE canonical_chapter_key IS NOT NULL;
-    CREATE TABLE media (
-      id uuid PRIMARY KEY, provider text, provider_key text, bot_reference text,
-      storage_shard_id uuid, mime text, width integer, height integer, bytes integer,
-      sha256 text, created_by uuid, storage_ready boolean NOT NULL DEFAULT false,
-      status text NOT NULL DEFAULT 'ACTIVE', purpose text, created_at timestamptz NOT NULL DEFAULT now()
-    );
-    CREATE TABLE pages (
-      chapter_id uuid NOT NULL REFERENCES chapters(id), position integer NOT NULL,
-      media_id uuid NOT NULL REFERENCES media(id), width integer, height integer,
-      UNIQUE(chapter_id, position)
-    );
-    CREATE TABLE importer_sources (
-      id text PRIMARY KEY, enabled boolean NOT NULL DEFAULT true,
-      status text NOT NULL DEFAULT 'ACTIVE', sync_interval_minutes integer NOT NULL DEFAULT 30,
-      cooldown_until timestamptz NULL,
-      catalog_discovery_enabled boolean NOT NULL DEFAULT true,
-      chapter_ingestion_enabled boolean NOT NULL DEFAULT true,
-      blocked_reason text NULL,
-      blocked_details jsonb NULL
-    );
-    CREATE TABLE importer_staff_requests (work_id uuid NOT NULL REFERENCES works(id), status text NOT NULL);
-    CREATE TABLE importer_chapter_mappings (
-      source text NOT NULL, source_chapter_id text NOT NULL, chapter_id uuid NULL REFERENCES chapters(id),
-      PRIMARY KEY(source,source_chapter_id)
-    );
-    CREATE TABLE importer_work_mappings (
-      id uuid PRIMARY KEY, source text NOT NULL, source_work_id text NOT NULL, work_id uuid,
-      source_slug text NOT NULL DEFAULT '', source_title text NOT NULL DEFAULT '',
-      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
-      sync_status text NOT NULL DEFAULT 'WAITING_ADMISSION', last_synced_at timestamptz NULL,
-      updated_at timestamptz NOT NULL DEFAULT now(),
-      UNIQUE(source,source_work_id)
-    );
-    CREATE TABLE tags (id uuid PRIMARY KEY DEFAULT '00000000-0000-4000-8000-000000000399', name text NOT NULL UNIQUE, slug text NOT NULL UNIQUE, kind text NOT NULL DEFAULT 'GENRE');
-    CREATE TABLE work_tags (work_id uuid NOT NULL, tag_id uuid NOT NULL, system_generated boolean NOT NULL DEFAULT true, UNIQUE(work_id,tag_id));
-    CREATE TABLE settings (key text PRIMARY KEY, value text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
-    CREATE TABLE importer_publication_events (
-      chapter_id uuid PRIMARY KEY, transition_at timestamptz NOT NULL, recorded_at timestamptz NOT NULL,
-      bucket_minute timestamptz NOT NULL, is_fresh_release boolean NOT NULL
-    );
-    INSERT INTO importer_sources (id) VALUES ('source-a'), ('source-b');
+    CREATE FUNCTION test_fill_work_mapping() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.source_slug := COALESCE(NEW.source_slug, NEW.source);
+      NEW.source_title := COALESCE(NEW.source_title, NEW.source_work_id);
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_work_mapping BEFORE INSERT ON importer_work_mappings
+      FOR EACH ROW EXECUTE FUNCTION test_fill_work_mapping();
+    CREATE FUNCTION test_fill_media() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.width := COALESCE(NEW.width, 10);
+      NEW.height := COALESCE(NEW.height, 10);
+      NEW.provider := COALESCE(NEW.provider, 'telegram');
+      NEW.provider_key := COALESCE(NEW.provider_key, 'fixture-' || gen_random_uuid()::text);
+      NEW.sha256 := COALESCE(NEW.sha256, 'fixture-' || gen_random_uuid()::text);
+      NEW.created_by := COALESCE(NEW.created_by, '00000000-0000-4000-8000-000000000001');
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_media BEFORE INSERT ON media
+      FOR EACH ROW EXECUTE FUNCTION test_fill_media();
+    CREATE FUNCTION test_fill_source() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.name := COALESCE(NEW.name, NEW.id);
+      NEW.base_url := COALESCE(NEW.base_url, 'https://' || NEW.id || '.invalid');
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_source BEFORE INSERT ON importer_sources
+      FOR EACH ROW EXECUTE FUNCTION test_fill_source();
+    -- A chapter mapping without a work mapping gets the (work, source) one,
+    -- creating it only when the test did not seed it.
+    CREATE FUNCTION test_fill_chapter_mapping() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.chapter_number IS NULL THEN
+        SELECT number INTO NEW.chapter_number FROM chapters WHERE id = NEW.chapter_id;
+        NEW.chapter_number := COALESCE(NEW.chapter_number, 0);
+      END IF;
+      IF NEW.work_id IS NULL AND NEW.chapter_id IS NOT NULL THEN
+        SELECT work_id INTO NEW.work_id FROM chapters WHERE id = NEW.chapter_id;
+      END IF;
+      IF NEW.work_mapping_id IS NULL AND NEW.work_id IS NOT NULL THEN
+        SELECT id INTO NEW.work_mapping_id FROM importer_work_mappings
+          WHERE source = NEW.source AND work_id = NEW.work_id ORDER BY created_at LIMIT 1;
+        IF NEW.work_mapping_id IS NULL THEN
+          INSERT INTO importer_work_mappings (source, source_work_id, work_id, source_slug, source_title)
+            VALUES (NEW.source, 'chapter-map:' || NEW.work_id, NEW.work_id, NEW.source, NEW.source)
+            RETURNING id INTO NEW.work_mapping_id;
+        END IF;
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_fill_chapter_mapping BEFORE INSERT ON importer_chapter_mappings
+      FOR EACH ROW EXECUTE FUNCTION test_fill_chapter_mapping();
+  `);
+  await db.exec(`
+    INSERT INTO importer_sources (id,name,base_url) VALUES ('source-a','source-a','https://source-a.test'), ('source-b','source-b','https://source-b.test');
     INSERT INTO works(id,title,slug) VALUES
       ('${ids.staff}','Staff','staff'), ('${ids.p0}','P0','p0'),
       ('${ids.p1a}','P1 A','p1-a'), ('${ids.p1b}','P1 B','p1-b'),
       ('${ids.publish}','Publish','publish');
     INSERT INTO chapters(id,work_id,number,title) VALUES
       ('${ids.chapter}','${ids.publish}',1,'Chapter 1');
-    INSERT INTO media(id,mime,width,height,bytes,sha256,storage_ready,status) VALUES
-      ('${ids.cover}','image/jpeg',600,900,2000,'cover-sha',true,'ACTIVE'),
-      ('${ids.page}','image/jpeg',800,1200,3000,'page-sha',true,'ACTIVE');
+    INSERT INTO media(id,provider,provider_key,mime,width,height,bytes,sha256,created_by,storage_ready,status) VALUES
+      ('${ids.cover}','test','cover','image/jpeg',600,900,2000,'cover-sha','${ids.staff}',true,'ACTIVE'),
+      ('${ids.page}','test','page','image/jpeg',800,1200,3000,'page-sha','${ids.staff}',true,'ACTIVE');
     -- Most catalog scenarios model already-presentable existing works. Tests
     -- for the catalog admission gate explicitly clear a cover instead.
     UPDATE works SET cover_id='${ids.cover}';
   `);
-  if (optionalRoles) await db.exec(readerMigration);
-  await db.exec(migration);
-  await db.exec(fairHistoricalP1Migration);
-  await db.exec(deferHealthyP1CatalogMigration);
-  await db.exec(manifestGapRepairIndexMigration);
-  await db.exec(orderedManifestClaimMigration);
-  await db.exec(manifestOrderBeforeRetryMigration);
-  await db.exec(sameWorkGapPriorityMigration);
-  await db.exec(sourceMetadataRefetchMigration);
-  await db.exec(sourceMetadataRefetchIndexesMigration);
-  await db.exec(sourceMetadataRefetchClaimIndexMigration);
-  await db.exec(sourceMetadataExpiredLeaseClaimMigration);
-  await db.exec(metadataProductMetricsMigration);
-  await db.exec(sourceMetadataProbeCursorMigration);
-  await db.exec(publicPresentationAdmissionMigration);
-  await db.exec(zeroDecimalChapterIdentityMigration);
-  await db.exec(presentableUnpublishedAdmissionMigration);
-  await db.exec(newWorkCatalogLaneMigration);
-  await db.exec(runnableNewWorkCatalogLaneMigration);
-  await db.exec(fairReadyWorkClaimIndexMigration);
-  await db.exec(v4ActiveWorkIndexMigration);
-  await db.exec(sourceCooldownDueIndexMigration);
-  await db.exec(progressSnapshotIndexesMigration);
-  await db.exec(earliestPendingChapterClaimMigration);
-  await db.exec(readyWorkCanonicalFrontierMigration);
-  await db.exec(p1FocusGroupsAndFrontierFixMigration);
-  await db.exec(claimFastChapterPassMigration);
-  await db.exec(directPublishStoredProcedureMigration);
-  await db.exec(optimizeYsqlCpuAndP0MonitorMigration);
-  // PGlite cannot implement Yugabyte's ybgin access method. Preserve the
-  // production migration and omit only that index in this local fixture.
-  await db.exec('ALTER TABLE works ADD COLUMN IF NOT EXISTS search_text text');
-  await db.exec(extremeYsqlCpuAndIndexMigration.replace(/CREATE INDEX IF NOT EXISTS idx_works_search_text_trgm\s+ON public\.works USING ybgin \(search_text gin_trgm_ops\)\s+WHERE published = true;/, ''));
-  await db.exec(fixReadyWorkPublishPriorityMigration);
-  await db.exec(progressUnpublishedIndexMigration);
-  await db.exec(dropRedundantDoneTasksIndexMigration);
-  await db.exec(optimizeSourceHealthConflictFilterMigration);
 }
 
 describe('LiteRepository against the additive Lite migration', () => {
   let db: PGlite;
   let repo: LiteRepository;
+
+  // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
+  const confirmChapterRoute = (workId: string, chapterKey: string, source = 'source-a') => db.query(`INSERT INTO importer_lite_chapter_sources
+    (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,confirmed,has_chapter)
+    VALUES($1::uuid,$2,$3,'work-a',$4,'pt-BR','default',$5,true,true) ON CONFLICT DO NOTHING`,
+    [workId, chapterKey, source, `route:${source}:${workId}:${chapterKey}`,
+      `n|${String(Number(chapterKey.split('|')[3]) || 0).padStart(12, '0')}|000000000000|||`]);
 
   beforeEach(async () => {
     db = new PGlite();
@@ -204,7 +153,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     // Case E: a first catalog pass must retain the whole observed manifest;
     // it may not jump from the first chapter directly to its newest release.
     { name: 'Case E: new work, source manifest 1–100', existing: [1], manifest: Array.from({ length: 100 }, (_, i) => i + 1) },
-  ])('materializes old confirmed chapters and claims the earliest P1 before the new P0 ($name)', async ({ existing, manifest }) => {
+  ])('materializes old confirmed chapters and claims the new P0 first, then the earliest P1 ($name)', async ({ existing, manifest }) => {
     const workId = ids.p1a;
     await db.query(`UPDATE works SET published=true WHERE id=$1`, [workId]);
     for (const number of existing) {
@@ -229,13 +178,18 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     const expectedRepairs = manifest.length - existing.length - 1;
     expect(await repo.materializeConfirmedMissingP1Tasks(100)).toBe(expectedRepairs);
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    const newestClaim = await repo.claim('same-work-gap-test', 120);
+    expect(newestClaim?.chapterKey).toBe(newestKey);
+    expect(newestClaim?.priority).toBe('P0');
+    await repo.finish(newestClaim!, 'same-work-gap-test', { state: 'DONE' });
     const claimed = await repo.claim('same-work-gap-test', 120);
     const firstMissing = existing.at(-1)! + 1;
     expect(claimed?.chapterKey).toBe(`pt-br|default|chapter|${firstMissing}|-`);
     expect(claimed?.priority).toBe('P1');
   });
 
-  it('projects a work at its executable P1 frontier until its later P0 release can legally advance', async () => {
+  it('projects a later P0 ahead of an older P1 frontier in the same work', async () => {
     const workId = ids.p1a;
     const predecessorKey = 'pt-br|default|chapter|71|-';
     const laterP0Key = 'pt-br|default|chapter|73|-';
@@ -249,33 +203,35 @@ describe('LiteRepository against the additive Lite migration', () => {
       chapterKey: laterP0Key, priority: 'P0', idempotencyKey: 'frontier-p0-73',
       payload: { orderKey: 'n|000000000073|000000000000|||' },
     });
+    await confirmChapterRoute(workId, laterP0Key); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
     await repo.enqueue({
       taskType: 'IMPORT_CHAPTER', workId: ids.p0, workKey: `work:${ids.p0}`,
       chapterKey: 'pt-br|default|chapter|1|-', priority: 'P0', idempotencyKey: 'independent-p0',
       payload: { orderKey: 'n|000000000001|000000000000|||' },
     });
+    await confirmChapterRoute(ids.p0, 'pt-br|default|chapter|1|-'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
 
-    // A P0 chapter behind a confirmed P1 predecessor must not make the whole
-    // work look P0-ready to the bounded fair probe.  The real frontier is P1.
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
+      WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 0, operation_rank: 1 });
+
+    // B-097: os dois P0 (obras diferentes) saem antes do P1 antigo; a ordem entre eles não é regra.
+    const p0Claims: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const claimed = await repo.claim('frontier-worker', 120);
+      expect(claimed?.priority).toBe('P0');
+      p0Claims.push(claimed!.idempotencyKey);
+      await repo.finish(claimed!, 'frontier-worker', { state: 'DONE' });
+    }
+    expect(p0Claims.sort()).toEqual(['frontier-p0-73', 'independent-p0']);
+
+    // Só o P1 antigo resta: passa a ser a fronteira executável da obra.
     expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
       WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 2, operation_rank: 1 });
-
-    const independent = await repo.claim('frontier-worker', 120);
-    expect(independent?.idempotencyKey).toBe('independent-p0');
-    await repo.finish(independent!, 'frontier-worker', { state: 'DONE' });
-
-    const predecessor = await repo.claim('frontier-worker', 120);
-    expect(predecessor?.idempotencyKey).toBe('frontier-p1-71');
-    await repo.finish(predecessor!, 'frontier-worker', { state: 'DONE' });
-
-    // Once the dependency finishes, the actual P0 release immediately gains
-    // normal P0 precedence rather than being demoted with its old barrier.
-    expect((await db.query(`SELECT priority,operation_rank FROM importer_lite_ready_works
-      WHERE work_key=$1`, [`work:${workId}`])).rows[0]).toEqual({ priority: 1, operation_rank: 1 });
-    expect((await repo.claim('frontier-worker', 120))?.idempotencyKey).toBe('frontier-p0-73');
+    expect((await repo.claim('frontier-worker', 120))?.idempotencyKey).toBe('frontier-p1-71');
   });
 
-  it('keeps a retrying canonical predecessor as the ready-work boundary', async () => {
+  it('lets a fresh P0 pass a retrying canonical P1 predecessor in the ready-work boundary', async () => {
     const workId = ids.p1a;
     await repo.enqueue({
       taskType: 'IMPORT_CHAPTER', workId, workKey: `work:${workId}`,
@@ -287,14 +243,16 @@ describe('LiteRepository against the additive Lite migration', () => {
       chapterKey: 'pt-br|default|chapter|73|-', priority: 'P0', idempotencyKey: 'retry-frontier-p0',
       payload: { orderKey: 'n|000000000073|000000000000|||' },
     });
+    await confirmChapterRoute(workId, 'pt-br|default|chapter|73|-'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
     await db.query(`UPDATE importer_lite_tasks SET state='RETRY_WAIT',next_run_at=now()+interval '5 minutes'
       WHERE idempotency_key='retry-frontier-p1'`);
     await (repo as any).refreshReadyWork((repo as any).db, `work:${workId}`);
 
     const projection = (await db.query(`SELECT priority,next_run_at>now() AS deferred
       FROM importer_lite_ready_works WHERE work_key=$1`, [`work:${workId}`])).rows[0];
-    expect(projection).toEqual({ priority: 2, deferred: true });
-    expect(await repo.claim('retry-frontier-worker', 120)).toBeNull();
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    expect(projection).toEqual({ priority: 0, deferred: false });
+    expect((await repo.claim('retry-frontier-worker', 120))?.idempotencyKey).toBe('retry-frontier-p0');
   });
 
   it('does not invent numeric gaps when the source confirms only chapters 1 and 37', async () => {
@@ -319,7 +277,7 @@ describe('LiteRepository against the additive Lite migration', () => {
       .toBe(`lite:chapter:${workId}:pt-br|default|chapter|37|-`);
   });
 
-  it('claims an old confirmed gap before newer same-work chapters and does not rematerialize it after import', async () => {
+  it('claims the newer P0 first, then the old confirmed gap, and does not rematerialize it after import', async () => {
     const workId = ids.p1a;
     await db.query(`UPDATE works SET published=true WHERE id=$1`, [workId]);
     for (const number of [5, 7]) {
@@ -354,6 +312,11 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(inserted).toBe(1);
     expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_tasks
       WHERE work_id=$1::uuid AND chapter_key IN ('pt-br|default|chapter|5.2|-','pt-br|default|special|6|extra')`,[workId])).rows[0].count).toBe(0);
+    // B-097: P0 passa à frente do P1 na mesma obra (20261128010000_v3_p0_frontier_jumps_ahead_of_p1)
+    const newerP0 = await repo.claim('gap-before-continuation',120);
+    expect(newerP0?.chapterKey).toBe('pt-br|default|chapter|21|-');
+    expect(newerP0?.priority).toBe('P0');
+    await repo.finish(newerP0!, 'gap-before-continuation', {state:'DONE'});
     const first = await repo.claim('gap-before-continuation',120);
     expect(first?.chapterKey).toBe('pt-br|default|chapter|6|-');
 
@@ -383,6 +346,7 @@ describe('LiteRepository against the additive Lite migration', () => {
         orderKey: 'n|000000000002|000000000000|||' } });
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId, workKey: `work:${workId}`, chapterKey: 'pt-br|default|chapter|37|-',
       priority: 'P0', idempotencyKey: 'new-release-external-gap', payload: { orderKey: 'n|000000000037|000000000000|||' } });
+    await confirmChapterRoute(workId, 'pt-br|default|chapter|37|-', 'source-b'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled); fonte elegível, evidência antiga (source-a) segue inelegível
     await db.query(`UPDATE importer_sources SET status='COOLDOWN',cooldown_until=now()+interval '1 hour',blocked_reason='TURNSTILE' WHERE id='source-a'`);
 
     expect((await repo.claim('external-gap-test', 120))?.idempotencyKey).toBe('new-release-external-gap');
@@ -512,7 +476,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('prioritizes a source proven to add aliases over a never-queried source', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-rich'),('source-new')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-rich','source-rich','https://source-rich.invalid'),('source-new','source-new','https://source-new.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2)`, [ids.p1a,ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -530,7 +494,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('prioritizes a work with no aliases over a rich-source mapping that can only complement an aliasful work', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-rich'),('source-new')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-rich','source-rich','https://source-rich.invalid'),('source-new','source-new','https://source-new.invalid')`);
     await db.query(`UPDATE works SET published=true WHERE id IN ($1,$2)`, [ids.p1a,ids.p1b]);
     await db.query(`UPDATE works SET aliases=ARRAY['Already has an alias']::text[] WHERE id=$1`, [ids.p1a]);
     await db.query(`INSERT INTO importer_work_mappings
@@ -550,7 +514,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('prioritizes a published work with no explicit tags after alias-first work', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-tag-rich'),('source-tagged')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-tag-rich','source-tag-rich','https://source-tag-rich.invalid'),('source-tagged','source-tagged','https://source-tagged.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases=ARRAY['Existing alias']::text[] WHERE id IN ($1,$2)`,
       [ids.p1a,ids.p1b]);
     await db.query(`INSERT INTO work_tags(work_id,tag_id,system_generated)
@@ -573,7 +537,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('does not prefer a provider whose fetched aliases were all duplicates over an untried source', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-duplicate'),('source-untried')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-duplicate','source-duplicate','https://source-duplicate.invalid'),('source-untried','source-untried','https://source-untried.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases=ARRAY['Existing alias']::text[] WHERE id IN ($1,$2)`,[ids.p1a,ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -592,7 +556,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('resumes each metadata source after its last mapping and wraps without skipping earlier mappings', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('cursor-after'),('cursor-wrap')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('cursor-after','cursor-after','https://cursor-after.invalid'),('cursor-wrap','cursor-wrap','https://cursor-wrap.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2,$3)`, [ids.p1a,ids.p1b,ids.p0]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -648,7 +612,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('uses a two-source constrained refetch horizon without revisiting an exhausted source', async () => {
-    await db.exec(`INSERT INTO importer_sources(id) VALUES('000-metadata-stalled'),('001-metadata-live')`);
+    await db.exec(`INSERT INTO importer_sources(id,name,base_url) VALUES ('000-metadata-stalled','000-metadata-stalled','https://000-metadata-stalled.invalid'),('001-metadata-live','001-metadata-live','https://001-metadata-live.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2)`, [ids.p1a, ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -767,22 +731,25 @@ describe('LiteRepository against the additive Lite migration', () => {
     const runtime=new ImporterLiteRuntime(poolFor(db) as Pool,{}, {get:()=>adapter} as unknown as SourceRegistry,
       {upload:async()=>'unused',healthCheck:async()=>true,getProviderKey:()=> 'telegram'},
       {IMPORTER_USER_ID:'00000000-0000-4000-8000-000000000009',DOWNLOAD_INFLIGHT_CONCURRENCY:1,BATCH_PAGE_DOWNLOAD_CONCURRENCY:1} as any);
-    vi.spyOn((runtime as any).queue,'complementaryCatalogSources').mockResolvedValue(['source-a','source-b','source-c','source-d']);
+    // B-097: política vigente f9178d28 — CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN=8; mais fontes que o lote para provar o limite.
+    const allSources=Array.from({length:CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN+2},(_,i)=>`source-${i}`);
+    vi.spyOn((runtime as any).queue,'complementaryCatalogSources').mockResolvedValue(allSources);
     const outcome=await (runtime as any).enrichNewWorkFromComplementarySources({workId:ids.p1a,originSource:'origin',title:'Specific Work',slug:'specific-work',aliases:[]});
     expect(outcome.incomplete).toBe(true);
-    expect(outcome.attemptedSources).toHaveLength(2);
+    expect(outcome.attemptedSources).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN);
     await repo.recordOnboardingCrossSourceDiscovery({workId:ids.p1a,originSource:'origin',busy:false,incomplete:outcome.incomplete,
       attemptedSources:outcome.attemptedSources,deferredSources:[],attached:[]});
     const row=(await db.query(`SELECT state,checkpoint FROM importer_lite_tasks WHERE idempotency_key=$1`,[`lite:metadata:cross-source:v7:${ids.p1a}`])).rows[0] as any;
     expect(row.state).toBe('RETRY_WAIT');
     expect(row.checkpoint.coverage).toBe('CROSS_SOURCE_IN_PROGRESS');
-    expect(row.checkpoint.checkedSources).toHaveLength(3);
+    expect(row.checkpoint.checkedSources).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN+1);
     expect(row.checkpoint.completedAt).toBeUndefined();
   });
 
   it('persists small spaced cross-source discovery batches instead of probing every source at once', async () => {
     await db.query(`UPDATE works SET published=true WHERE id=$1`,[ids.p1a]);
-    await db.query(`INSERT INTO importer_sources(id) VALUES ('source-c'),('source-d') ON CONFLICT DO NOTHING`);
+    // B-097: política vigente f9178d28 — lote de CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN fontes; semeia mais fontes que o lote.
+    for (let i=0;i<CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN+2;i++) await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ($1,$1,'https://'||$1||'.invalid') ON CONFLICT DO NOTHING`,[`source-x${i}`]);
     await repo.enqueue({taskType:'CATALOG',workId:ids.p1a,workKey:`work:${ids.p1a}`,priority:'P2',
       idempotencyKey:`lite:metadata:cross-source:v7:${ids.p1a}`,payload:{metadataCrossSourceDiscovery:true,metadataEnrichmentVersion:7}});
     const task=await repo.claim('cross-source-worker',120);
@@ -795,11 +762,13 @@ describe('LiteRepository against the additive Lite migration', () => {
     const before=Date.now();
     await (runtime as any).catalog(task,'cross-source-worker');
     expect(enrich).toHaveBeenCalledTimes(1);
-    expect(enrich.mock.calls[0][0].sourceIds).toHaveLength(2);
+    expect(enrich.mock.calls[0][0].sourceIds).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN);
     const row=(await db.query(`SELECT state,next_run_at,checkpoint FROM importer_lite_tasks WHERE id=$1`,[task!.id])).rows[0] as any;
     expect(row.state).toBe('RETRY_WAIT');
-    expect(row.checkpoint.checkedSources).toHaveLength(2);
-    expect(new Date(row.next_run_at).getTime()).toBeGreaterThanOrEqual(before+29_000);
+    expect(row.checkpoint.checkedSources).toHaveLength(CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN);
+    // B-097: política vigente f9178d28 — próximo lote após CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS (era 30 s).
+    expect(new Date(row.next_run_at).getTime()).toBeGreaterThanOrEqual(before+CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS-1_000);
+    expect(new Date(row.next_run_at).getTime()).toBeLessThanOrEqual(Date.now()+CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS);
   });
 
   it('attaches only detail-confirmed cross-source metadata and persists its alias delta', async () => {
@@ -891,7 +860,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('briefly reuses a productive source without losing the durable cursor frontier', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('sticky-metadata-source')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('sticky-metadata-source','sticky-metadata-source','https://sticky-metadata-source.invalid')`);
     await db.query(`UPDATE works SET published=true,aliases='{}'::text[] WHERE id IN ($1,$2)`, [ids.p1a, ids.p1b]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,sync_status) VALUES
@@ -1105,9 +1074,19 @@ describe('LiteRepository against the additive Lite migration', () => {
         BATCH_PAGE_DOWNLOAD_CONCURRENCY:1, QUEUE_LEASE_DURATION_SECONDS:60, SOURCE_OPERATION_TIMEOUT_MS:5_000 } as any,
     );
     (runtime as any).isRuntimeLeader = true;
+    // B-097: política vigente dd6e4731 (#1031) — sem pressão, DISCOVER vem primeiro nos turnos pares; posiciona no turno de descoberta.
+    (runtime as any).newWorkTurnCounter = 1;
+    // B-097: subordinação P2 (20261128000000) — com P1 executável o P2 só anda pelo slot cadenciado (1 por intervalo).
+    vi.stubEnv('V3_P2_PACED_SLOT_INTERVAL_MS', '900000');
 
     // P2 has a dedicated bounded lane and must not consume the queued P1 task.
     await (runtime as any).runNewWorkCatalog();
+    expect(adapter.fetchUpdatedWorks).toHaveBeenCalledTimes(1);
+    expect((runtime as any).p2SubordinationState.reason).toBe('P2_PACED_SLOT_1_PER_15M');
+    // Bounded: a second immediate turn stays subordinated to the queued P1.
+    (runtime as any).newWorkTurnCounter = 1;
+    await (runtime as any).runNewWorkCatalog();
+    vi.unstubAllEnvs();
     expect(adapter.fetchUpdatedWorks).toHaveBeenCalledTimes(1);
     expect((await db.query(`SELECT state,priority FROM importer_lite_tasks WHERE idempotency_key='chapter-p1-busy'`)).rows[0])
       .toEqual({state:'READY',priority:2});
@@ -1499,7 +1478,7 @@ describe('LiteRepository against the additive Lite migration', () => {
 
   it('gates the v4 multifonte replay and schedules one durable, throttled P2 mapping', async () => {
     await db.query(`UPDATE works SET published=true WHERE id=$1::uuid`, [ids.p1a]);
-    await db.query(`INSERT INTO importer_sources (id) VALUES ('source-c')`);
+    await db.query(`INSERT INTO importer_sources (id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid')`);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
       VALUES
@@ -1557,7 +1536,6 @@ describe('LiteRepository against the additive Lite migration', () => {
   it('does not turn a source slug fallback into a historical alias candidate', async () => {
     // Production's legacy settings table deliberately has no updated_at
     // column; replay cursors must remain compatible with it.
-    await db.query(`ALTER TABLE settings DROP COLUMN updated_at`);
     await db.query(`UPDATE works SET published=true WHERE id=$1::uuid`, [ids.p1a]);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
@@ -1648,13 +1626,13 @@ describe('LiteRepository against the additive Lite migration', () => {
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
       VALUES ('00000000-0000-4000-8000-000000000137','source-c','same-work',$1::uuid,'p1-a','P1 A',$2::jsonb,'SYNCED')`,
       [ids.p1b, JSON.stringify({ tags: ['Fantasia'] })]);
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid')`);
     expect(await repo.refillStoredMetadataEnrichmentV4(2, 500)).toBe(0);
   });
 
   it('admits four exclusive V4 tasks only for four distinct canonical works', async () => {
     await db.query(`UPDATE works SET published=true WHERE id IN ($1::uuid,$2::uuid,$3::uuid,$4::uuid)`, [ids.staff, ids.p1a, ids.p1b, ids.publish]);
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid')`);
     await db.query(`INSERT INTO importer_work_mappings
       (id,source,source_work_id,work_id,source_slug,source_title,metadata,sync_status)
       VALUES
@@ -1724,7 +1702,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('refills a low P1 reserve from durable historical mappings without inventing numeric gaps or letting one source monopolize', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid')`);
     const mappings = [
       ['00000000-0000-4000-8000-000000000101', 'source-a', 'a-1', ids.p1a],
       ['00000000-0000-4000-8000-000000000102', 'source-a', 'a-2', ids.p1a],
@@ -1768,13 +1746,17 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('keeps a four-source historical P1 producer lane while a hot import reserve is healthy', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 8; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a001-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a001-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `hot-${index}`, priority: 'P1', idempotencyKey: `hot-${index}` });
       await db.query(`INSERT INTO importer_lite_chapter_sources
         (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
-        VALUES($1,$2,'source-a','hot-a',$3,'pt-BR','default',$2,10,true)`, [ids.p1a, `hot-${index}`, `hot-source-${index}`]);
+        VALUES($1,$2,'source-a','hot-a',$3,'pt-BR','default',$2,10,true)`, [hotWorkId, `hot-${index}`, `hot-source-${index}`]);
     }
     const mappings = [
       ['00000000-0000-4000-8000-000000000111', 'source-a', 'a-hot', ids.p1a],
@@ -1900,11 +1882,15 @@ describe('LiteRepository against the additive Lite migration', () => {
 
   it('keeps one deferred historical P1 producer turn while an abundant import reserve is healthy', async () => {
     for (let index = 0; index < 64; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a002-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a002-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `abundant-${index}`, priority: 'P1', idempotencyKey: `abundant-${index}` });
       await db.query(`INSERT INTO importer_lite_chapter_sources
         (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
-        VALUES($1,$2,'source-a','abundant-a',$3,'pt-BR','default',$2,10,true)`, [ids.p1a, `abundant-${index}`, `abundant-source-${index}`]);
+        VALUES($1,$2,'source-a','abundant-a',$3,'pt-BR','default',$2,10,true)`, [hotWorkId, `abundant-${index}`, `abundant-source-${index}`]);
     }
     await db.query(`INSERT INTO importer_work_mappings(id,source,source_work_id,work_id,sync_status)
       VALUES('00000000-0000-4000-8000-000000000125'::uuid,'source-b','abundant-b',$1::uuid,'WAITING_ADMISSION')`, [ids.p1a]);
@@ -1921,9 +1907,13 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('rotates the historical P1 producer past a hot source instead of cutting candidates by global recency', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 64; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a003-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a003-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `recent-hot-${index}`, priority: 'P1', idempotencyKey: `recent-hot-${index}` });
     }
     for (let index = 0; index < 128; index++) {
@@ -1975,13 +1965,17 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('replaces duplicate pending source seats with distinct healthy P1 catalog sources', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid')`);
     for (let index = 0; index < 4; index++) {
-      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
+      // B-097 seed: since d55848f4 (#953) the P1 reserve counts presentable ready works
+      // (importer_lite_ready_works, one row per work), so each hot import gets its own work.
+      const hotWorkId = `00000000-0000-4000-a004-${String(index).padStart(12, '0')}`;
+      await db.query(`INSERT INTO works(id,title,slug,cover_id) VALUES($1::uuid,$2,$2,$3::uuid)`, [hotWorkId, `a004-${index}`, ids.cover]);
+      await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: hotWorkId, workKey: `work:${hotWorkId}`,
         chapterKey: `reserve-diverse-${index}`, priority: 'P1', idempotencyKey: `reserve-diverse-${index}` });
       await db.query(`INSERT INTO importer_lite_chapter_sources
         (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
-        VALUES($1,$2,'source-a','reserve-a',$3,'pt-BR','default',$2,10,true)`, [ids.p1a, `reserve-diverse-${index}`, `reserve-source-${index}`]);
+        VALUES($1,$2,'source-a','reserve-a',$3,'pt-BR','default',$2,10,true)`, [hotWorkId, `reserve-diverse-${index}`, `reserve-source-${index}`]);
     }
     // These emulate durable retries from a previously unhealthy source. They
     // remain intact, but must count as one active source seat, not three.
@@ -2013,7 +2007,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('does not let delayed source cooldown checks occupy the healthy historical P1 producer lane', async () => {
-    await db.query(`INSERT INTO importer_sources(id) VALUES('source-c'),('source-d'),('source-e'),('source-f')`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid'),('source-d','source-d','https://source-d.invalid'),('source-e','source-e','https://source-e.invalid'),('source-f','source-f','https://source-f.invalid')`);
     for (let index = 0; index < 4; index++) {
       await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
         chapterKey: `reserve-${index}`, priority: 'P1', idempotencyKey: `reserve-${index}` });
@@ -2197,20 +2191,23 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(await repo.readyImportSourceDemand()).toEqual(new Map([['source-a', 1], ['source-b', 1]]));
   });
 
-  it('caps one source only while other ready sources can use a chapter slot', () => {
+  it('expands one source into idle seats while other ready sources keep their shares', () => {
     const executor = new LiteExecutor({} as Pool, repo, {} as SourceRegistry, {} as StorageProvider, ids.staff,
       new AsyncSemaphore(24, 'fair-downloads'), 4, new AsyncSemaphore(48, 'fair-buffers'), new HostRateLimiter(2), 5);
     const mangaFlix = (executor as any).sourceSlot('mangaflix') as AsyncSemaphore;
-    expect(mangaFlix.capacity).toBe(8);
+    // B-097: política vigente 70b46dbf (#1053) e 165a387a (#1012)
+    expect(mangaFlix.capacity).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxChapters);
     executor.setFairSourceDemandCounts(new Map([['mangaflix',1],['source-b',1],['source-c',1],['source-d',1],['source-e',1]]));
-    expect(mangaFlix.capacity).toBe(1);
+    // Base 1 + min(3, ociosos-1) com 5 assentos ociosos = 4, nunca acima do fairMax (6).
+    expect(mangaFlix.capacity).toBe(4);
     // A selected fallback is folded into the current bounded set rather than
     // bypassing source fairness until the next periodic sample.
     const fallback = (executor as any).sourceSlot('fallback') as AsyncSemaphore;
-    expect(fallback.capacity).toBe(1);
+    // B-097: entra no conjunto justo com demanda 1 e recebe a mesma expansão work-conserving (165a387a, #1012), limitada ao maxChapters padrão (2).
+    expect(fallback.capacity).toBe(2);
   });
 
-  it('uses executable source demand without reserving idle chapter shares', () => {
+  it('bounds work-conserving source shares by demand, fair max and global cap', () => {
     const executor = new LiteExecutor({} as Pool, repo, {} as SourceRegistry, {} as StorageProvider, ids.staff,
       new AsyncSemaphore(24, 'demand-aware-downloads'), 4,
       new AsyncSemaphore(48, 'demand-aware-buffers'), new HostRateLimiter(2), 12);
@@ -2219,12 +2216,15 @@ describe('LiteRepository against the additive Lite migration', () => {
     ]));
     const demand = { manhastro:44, mangaflix:4, taimumangas:4, nexus:2, mangotoons:1 };
     const capacities = Object.fromEntries(Object.keys(demand).map(source => [source, (executor as any).sourceSlot(source).capacity]));
+    // B-097: política vigente 165a387a (#1012): base + min(3, ociosos-1), limitada ao fairMax.
     for (const [source, count] of Object.entries(demand)) {
+      const limits = SOURCE_CONCURRENCY_LIMITS[source];
+      const fairCap = Math.min(limits.maxChapters, limits.fairMaxChapters ?? limits.maxChapters);
       expect(capacities[source]).toBeGreaterThanOrEqual(1);
-      expect(capacities[source]).toBeLessThanOrEqual(count);
+      expect(capacities[source]).toBeLessThanOrEqual(Math.min(count + 3, fairCap));
+      expect(capacities[source]).toBeLessThanOrEqual(12);
     }
-    expect(Object.values(capacities).reduce((sum: number, count: any) => sum + Number(count), 0)).toBeLessThanOrEqual(12);
-    expect(capacities.mangotoons).toBe(1);
+    expect(capacities.mangotoons).toBe(2);
   });
 
   it('re-samples a stale singleton source before it can take a long-source burst', async () => {
@@ -2335,13 +2335,15 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     executor.setEffectiveChapterAdmissionCap(3);
     expect(executor.getEffectiveChapterAdmissionCap()).toBe(3);
-    expect(mangaFlix.capacity).toBe(2);
-    expect([mangaFlix.tryAcquire(), mangaFlix.tryAcquire(), mangaFlix.tryAcquire()]).toEqual([true, true, false]);
+    // B-097: fatia justa 2 + expansão work-conserving (#1012, 165a387a), limitada ao teto efetivo 3.
+    expect(mangaFlix.capacity).toBe(3);
+    expect([mangaFlix.tryAcquire(), mangaFlix.tryAcquire(), mangaFlix.tryAcquire(), mangaFlix.tryAcquire()]).toEqual([true, true, true, false]);
+    mangaFlix.release();
     mangaFlix.release();
     mangaFlix.release();
   });
 
-  it('keeps Nexus at one seat only while an alternative ready source can publish', () => {
+  it('expands Nexus beyond one seat into idle capacity while an alternative ready source publishes', () => {
     const executor = new LiteExecutor({} as Pool, repo, {} as SourceRegistry, {} as StorageProvider, ids.staff,
       new AsyncSemaphore(24, 'nexus-fair-downloads'), 4, new AsyncSemaphore(48, 'nexus-fair-buffers'), new HostRateLimiter(2), 6);
     const nexus = (executor as any).sourceSlot('nexus') as AsyncSemaphore;
@@ -2349,10 +2351,8 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(nexus.capacity).toBe(22);
 
     executor.setFairSourceDemandCounts(new Map([['nexus',1], ['mangaflix',100]]));
-    // The cap-six ramp published ten Nexus chapters from two works in one
-    // minute while MangaFlix was ready. Its fair seat leaves concurrent room
-    // for the alternative without widening global media limits.
-    expect(nexus.capacity).toBe(1);
+    // B-097: política vigente 165a387a (#1012): base 1 + min(3, ociosos-1) = 4.
+    expect(nexus.capacity).toBe(4);
 
     executor.setFairSourceDemandCounts(new Map([['nexus',1]]));
     expect(nexus.capacity).toBe(22);
@@ -2378,8 +2378,11 @@ describe('LiteRepository against the additive Lite migration', () => {
       (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed)
       VALUES($1::uuid,'cooling-source','source-a','a','cooling-source','pt-BR','default','n|000001|000000|0',10,true)`, [ids.p1a]);
     await repo.enqueue({ taskType: 'CATALOG', workKey: 'source:still-executable', priority: 'P2', idempotencyKey: 'still-executable' });
+    // B-097 seed: o adiamento só considera obras vinculadas à fonte (importer_work_mappings); varredura só p/ cooldown >= 120 s (061e6e49, #1097).
+    await db.query(`INSERT INTO importer_work_mappings (source,source_work_id,work_id,source_slug,source_title)
+      VALUES('source-a','a',$1::uuid,'a','a')`, [ids.p1a]);
 
-    await repo.recordSourceFailure('source-a', { retryAfter: 30, message: 'PAGE_HTTP_429' });
+    await repo.recordSourceFailure('source-a', { retryAfter: 120, message: 'PAGE_HTTP_429' });
 
     const deferred = await db.query(`SELECT state,attempts,reason,next_run_at>now() AS delayed
       FROM importer_lite_tasks WHERE idempotency_key='cooling-source'`);
@@ -2414,8 +2417,11 @@ describe('LiteRepository against the additive Lite migration', () => {
           VALUES($1::uuid,$2,'source-a','a',$2,'pt-BR','default',$3,10,true)`,
         [workId, chapterKey, `n|${String(chapterIndex).padStart(6, '0')}`]);
       }
+      // B-097 seed: o adiamento só considera obras vinculadas à fonte (importer_work_mappings); varredura só p/ cooldown >= 120 s (061e6e49, #1097).
+      await db.query(`INSERT INTO importer_work_mappings (source,source_work_id,work_id,source_slug,source_title)
+        VALUES('source-a',$2,$1::uuid,$2,$2)`, [workId, `a-${workIndex}`]);
     }
-    await repo.recordSourceFailure('source-a', { retryAfter: 30, message: 'PAGE_HTTP_429' });
+    await repo.recordSourceFailure('source-a', { retryAfter: 120, message: 'PAGE_HTTP_429' });
     await db.query(`UPDATE importer_lite_source_health SET cooldown_until=now()-interval '1 second' WHERE source='source-a'`);
     await db.query(`UPDATE importer_lite_tasks SET next_run_at=now()-interval '1 second',updated_at=now()-interval '1 minute'
       WHERE idempotency_key LIKE 'cooldown-recovery-%'`);
@@ -2433,21 +2439,22 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`UPDATE importer_sources SET blocked_reason=NULL WHERE id='source-a'`);
 
     const recovered = await repo.reconcile(1);
-    expect(recovered.sourceCooldownRecoveries).toBe(8);
+    // B-097: limites de recuperação 4 por obra / 24 por fonte (9e25554d, #1095) → 5 obras × 4.
+    expect(recovered.sourceCooldownRecoveries).toBe(20);
     const ready = await db.query(`SELECT work_id,count(*)::int AS count,
         array_agg(payload->>'orderKey' ORDER BY payload->>'orderKey') AS order_keys
       FROM importer_lite_tasks WHERE idempotency_key LIKE 'cooldown-recovery-%' AND state='READY'
       GROUP BY work_id ORDER BY work_id`);
     expect(ready.rows.length).toBeGreaterThanOrEqual(4);
-    expect(ready.rows.reduce((sum, row) => sum + Number(row.count), 0)).toBe(8);
-    expect(Math.max(...ready.rows.map((row) => Number(row.count)))).toBeLessThanOrEqual(2);
+    expect(ready.rows.reduce((sum, row) => sum + Number(row.count), 0)).toBe(20);
+    expect(Math.max(...ready.rows.map((row) => Number(row.count)))).toBeLessThanOrEqual(4);
     for (const row of ready.rows) {
       expect(row.order_keys[0]).toBe('n|000001');
       expect(row.order_keys).toEqual([...row.order_keys].sort());
     }
     const remaining = await db.query(`SELECT count(*)::int AS count FROM importer_lite_tasks
       WHERE idempotency_key LIKE 'cooldown-recovery-%' AND state='RETRY_WAIT' AND reason='SOURCE_RATE_LIMITED'`);
-    expect(remaining.rows[0].count).toBe(88);
+    expect(remaining.rows[0].count).toBe(76);
   });
 
   it('does not let an unrouteable cooldown head hide a later healthy gap', async () => {
@@ -2654,20 +2661,20 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_chapter_sources`)).rows[0].count).toBe(0);
   });
 
-  it('claims strict STAFF > P0 > P1 > P2 priority immediately after a panel request', async () => {
+  it('claims strict P0 > STAFF > P1 > P2 priority immediately after a panel request', async () => { // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.p1a, workKey: `work:${ids.p1a}`, priority: 'P1', idempotencyKey: 'p1' });
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.p0, workKey: `work:${ids.p0}`, priority: 'P0', idempotencyKey: 'p0' });
     await repo.enqueue({ taskType: 'DISCOVER', workKey: 'source:source-a:page:1', priority: 'P2', idempotencyKey: 'p2' });
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.staff, workKey: `work:${ids.staff}`, priority: 'P1', idempotencyKey: 'staff' });
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.staff]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.staff]);
 
     const first = await repo.claim('worker-a', 120);
-    expect(first?.idempotencyKey).toBe('staff');
-    expect(first?.priority).toBe('STAFF');
+    expect(first?.idempotencyKey).toBe('p0'); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await repo.finish(first!, 'worker-a', { state: 'DONE' });
 
     const second = await repo.claim('worker-a', 120);
-    expect(second?.idempotencyKey).toBe('p0');
+    expect(second?.idempotencyKey).toBe('staff');
+    expect(second?.priority).toBe('STAFF'); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await repo.finish(second!, 'worker-a', { state: 'DONE' });
     const third = await repo.claim('worker-a', 120);
     expect(third?.idempotencyKey).toBe('p1');
@@ -2686,17 +2693,19 @@ describe('LiteRepository against the additive Lite migration', () => {
     // beyond admission. A subsequent STAFF request may preempt claims only;
     // it must not create a priority lock around their durable finalization.
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p0, workKey: `work:${ids.p0}`, chapterKey: 'p0-running', priority: 'P0', idempotencyKey: 'p0-running' });
-    await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`, chapterKey: 'p1-running', priority: 'P1', idempotencyKey: 'p1-running' });
+    await confirmChapterRoute(ids.p0, 'p0-running'); // B-097: P0 exige rota confirmada (20261129215000_v3_p0_urgent_skip_cooled)
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.p1b, workKey: `work:${ids.p1b}`, chapterKey: 'p2-running', priority: 'P2', idempotencyKey: 'p2-running' });
-    const running = [
-      await repo.claim('p0-worker', 120), await repo.claim('p1-worker', 120), await repo.claim('p2-worker', 120),
-    ];
+    // B-097: P2 subordination — P2 só sai sem P1 executável (20261128000000)
+    const p0Claim = await repo.claim('p0-worker', 120);
+    const p2Claim = await repo.claim('p2-worker', 120);
+    await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`, chapterKey: 'p1-running', priority: 'P1', idempotencyKey: 'p1-running' });
+    const running = [p0Claim, await repo.claim('p1-worker', 120), p2Claim];
     expect(running.map((task) => task?.idempotencyKey).sort()).toEqual(['p0-running', 'p1-running', 'p2-running']);
 
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.staff, workKey: `work:${ids.staff}`, priority: 'P1', idempotencyKey: 'staff-overlay' });
     // A double-click creates two panel rows in this minimal fixture. It must
     // still produce one durable task and retain STAFF until both are released.
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'QUEUED'),($1,'ACTIVE')`, [ids.staff]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','QUEUED'),($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.staff]);
     await Promise.all([
       repo.finish(running[0]!, 'p0-worker', { state: 'DONE' }),
       repo.finish(running[1]!, 'p1-worker', { state: 'DONE' }),
@@ -2709,14 +2718,14 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`UPDATE importer_staff_requests SET status='CANCELLED' WHERE work_id=$1 AND status='QUEUED'`, [ids.staff]);
     // One active row remains, so finishing a running STAFF task must retain it.
     await repo.finish(staff!, 'staff-worker', { state: 'RETRY_WAIT' });
-    expect((await db.query(`SELECT priority FROM importer_lite_tasks WHERE id=$1`, [staff!.id])).rows[0].priority).toBe(0);
+    expect((await db.query(`SELECT priority FROM importer_lite_tasks WHERE id=$1`, [staff!.id])).rows[0].priority).toBe(1); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     await db.query(`UPDATE importer_staff_requests SET status='CANCELLED' WHERE work_id=$1`, [ids.staff]);
     expect((await db.query(`SELECT priority,base_priority FROM importer_lite_tasks WHERE id=$1`, [staff!.id])).rows[0])
       .toEqual({ priority: 2, base_priority: 2 });
   });
 
   it('keeps an active STAFF work monitorable without turning its check into a normal claim loop', async () => {
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.staff]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.staff]);
     await repo.enqueue({ taskType: 'CATALOG', workId: ids.staff, workKey: `work:${ids.staff}`, priority: 'P1',
       idempotencyKey: 'staff-recurring-catalog', payload: { source: 'source-a', sourceWorkId: 'staff-work' } });
     const catalog = await repo.claim('staff-worker', 120);
@@ -2740,9 +2749,12 @@ describe('LiteRepository against the additive Lite migration', () => {
     await repo.enqueue({ taskType: 'DISCOVER', workKey: 'source:source-b:page:1', priority: 'P2', idempotencyKey: 'p2-healthy' });
 
     // A normal worker does not scan or consume any monitor rows.
-    expect((await repo.claim('chapter-worker', 120))?.idempotencyKey).toBe('p1-healthy');
+    const p1Claim = await repo.claim('chapter-worker', 120);
+    expect(p1Claim?.idempotencyKey).toBe('p1-healthy');
     const monitor = await repo.claimMonitor('p0-monitor', 120);
     expect(monitor).toMatchObject({ taskType: 'CATALOG', monitoring: true, priority: 'P2' });
+    // B-097: P2 subordination — P2 só sai sem P1 executável (20261128000000)
+    await repo.finish(p1Claim!, 'chapter-worker', { state: 'DONE' });
     expect((await repo.claim('discovery-worker', 120))?.idempotencyKey).toBe('p2-healthy');
   });
 
@@ -2783,7 +2795,6 @@ describe('LiteRepository against the additive Lite migration', () => {
     // The shared production settings table has no updated_at column.  The
     // P0 coverage cursor is durable state, so this legacy schema must remain
     // fully supported instead of failing the background monitor refill.
-    await db.query(`ALTER TABLE settings DROP COLUMN updated_at`);
     const workIds = Array.from({ length: 9 }, (_, index) =>
       `00000000-0000-4000-8000-${String(1200 + index).padStart(12, '0')}`,
     );
@@ -2839,7 +2850,7 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     expect((await db.query(`SELECT priority,base_priority FROM importer_lite_tasks
       WHERE idempotency_key='lite:chapter:' || $1 || ':pt-br|default|chapter|2|-'`, [ids.p1a])).rows[0])
-      .toEqual({ priority: 1, base_priority: 1 });
+      .toEqual({ priority: 0, base_priority: 0 }); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     expect((await db.query(`SELECT monitoring,state FROM importer_lite_tasks WHERE id=$1`, [watch!.id])).rows[0])
       .toMatchObject({ monitoring: true, state: 'RETRY_WAIT' });
   });
@@ -2924,7 +2935,7 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('rotates the one-seat P0 monitor lane across due sources instead of draining a hot source first', async () => {
-    await db.query(`INSERT INTO importer_sources (id) VALUES ('source-c') ON CONFLICT DO NOTHING`);
+    await db.query(`INSERT INTO importer_sources (id,name,base_url) VALUES ('source-c','source-c','https://source-c.invalid') ON CONFLICT DO NOTHING`);
     await repo.enqueueMany([
       ...Array.from({ length: 12 }, (_, index) => ({
         taskType: 'CATALOG' as const, workKey: `source:source-a:watch:${index}`, priority: 'P2' as const,
@@ -3118,9 +3129,6 @@ describe('LiteRepository against the additive Lite migration', () => {
   it('skips in-flight works before the bounded fair-claim probe and reaches another ready work', async () => {
     // Keep the broad historical fixture on its original migration boundary;
     // this test alone verifies the production claim replacement chain.
-    await db.exec(multiWorkClaimMigration);
-    await db.exec(boundedClaimMigration);
-    await db.exec(earliestPendingChapterClaimMigration);
     const activeWorkIds = Array.from({ length: 5 }, (_, index) =>
       `00000000-0000-4000-8000-${String(700 + index).padStart(12, '0')}`,
     );
@@ -3480,6 +3488,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('rolls back Reader writes if publication loses its fence before task settlement', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`, chapterKey: 'chapter:lost-during-publish', priority: 'P1', idempotencyKey: 'lost-during-publish' });
     const task = await repo.claim('publisher', 120);
     const basePool = poolFor(db) as Pool;
@@ -3889,6 +3899,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('repairs a legacy exhausted publication with repeated valid page media exactly once', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     const key = 'pt-br|default|chapter|duplicate-pages|-';
     await db.query(`INSERT INTO importer_lite_chapters(work_id,canonical_chapter_key,chapter_id,display_number,order_key,edition,language)
       VALUES($1,$2,$3,'1','n|000000000001','default','pt-BR')`, [ids.publish, key, ids.chapter]);
@@ -3921,7 +3933,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('persists discovery failure health and clears it after a confirmed healthy source operation', async () => {
-    const adapter = { id: 'source-a', fetchUpdatedWorks: vi.fn(async () => { throw new Error('SOURCE_A_TIMEOUT'); }) };
+    // B-097: descoberta só registra falha de fonte em 429 (#1047, 43ee5629)
+    const adapter = { id: 'source-a', fetchUpdatedWorks: vi.fn(async () => { throw new Error('HTTP 429 Too Many Requests'); }) };
     const runtime = new ImporterLiteRuntime(
       poolFor(db) as Pool, {}, { get: () => adapter } as unknown as SourceRegistry,
       { upload: async () => 'unused', healthCheck: async () => true, getProviderKey: () => 'telegram' },
@@ -3936,6 +3949,14 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT state FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0].state).toBe('RETRY_WAIT');
 
     await repo.recordSourceSuccess('source-a');
+    expect((await db.query(`SELECT health,cooldown_until,consecutive_failures,last_error FROM importer_lite_source_health WHERE source='source-a'`)).rows[0])
+      .toMatchObject({ health: 'HEALTHY', cooldown_until: null, consecutive_failures: 0, last_error: null });
+
+    // Falha que não é 429 não toca a saúde da fonte (#1047).
+    adapter.fetchUpdatedWorks.mockImplementationOnce(async () => { throw new Error('ECONNRESET'); });
+    await repo.enqueue({ taskType: 'DISCOVER', workKey: 'source:source-a', priority: 'P2', idempotencyKey: 'reset-discovery', payload: { source: 'source-a' } });
+    const resetTask = await repo.claim('discover-reset', 30);
+    await (runtime as any).handle(resetTask, 'discover-reset');
     expect((await db.query(`SELECT health,cooldown_until,consecutive_failures,last_error FROM importer_lite_source_health WHERE source='source-a'`)).rows[0])
       .toMatchObject({ health: 'HEALTHY', cooldown_until: null, consecutive_failures: 0, last_error: null });
   });
@@ -4013,7 +4034,8 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((await db.query(`SELECT state,reason FROM importer_lite_tasks WHERE id=$1`, [discovery!.id])).rows[0])
       .toMatchObject({ state: 'RETRY_WAIT', reason: 'SOURCE_NOT_READY:PAUSED' });
     expect((await db.query(`SELECT state,reason FROM importer_lite_tasks WHERE id=$1`, [catalog!.id])).rows[0])
-      .toMatchObject({ state: 'RETRY_WAIT', reason: 'SOURCE_NOT_READY:PAUSED' });
+      // B-097: catálogo informa também a saúde da fonte (0385f750, #1010).
+      .toMatchObject({ state: 'RETRY_WAIT', reason: 'SOURCE_NOT_READY:PAUSED:HEALTHY' });
 
     // These controls are optional in older schemas. The Lite query reads them
     // safely when present without requiring them for migration compatibility.
@@ -4116,6 +4138,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('publishes only after durable media validation and leaves a Reader-compatible page manifest', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`, chapterKey: 'chapter:1', priority: 'P1', idempotencyKey: 'publish' });
     const task = await repo.claim('publisher', 120);
     const published = await repo.publish({ task: task!, workerId: 'publisher', chapterId: ids.chapter, workId: ids.publish, mediaIds: [ids.page], fresh: true });
@@ -4130,6 +4154,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('keeps the chapter non-public when the atomic page replacement rejects an incomplete manifest', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`,
       chapterKey: 'chapter:incomplete-media', priority: 'P1', idempotencyKey: 'publish-incomplete-media' });
     const task = await repo.claim('publisher', 120);
@@ -4141,6 +4167,9 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('atomically settles stored media and materializes exactly one staff-aware publish task', async () => {
+    // B-097: sucesso só cura linha existente (#959, 3457e9e2)
+    await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
+      VALUES('source-a','DEGRADED',NULL,2,'seed')`);
     const key = 'pt-br|default|chapter|atomic-completion|-';
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.p1a, workKey: `work:${ids.p1a}`,
       chapterKey: key, priority: 'P1', idempotencyKey: 'atomic-completion' });
@@ -4148,7 +4177,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(task).toBeTruthy();
     // A panel request can arrive after the import claim. Its overlay must be
     // applied to the newly-created PUBLISH task without another round trip.
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.p1a]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.p1a]);
     expect(await repo.completeImportAndEnqueuePublish(task!, 'importer', {
       chapterId: ids.chapter, mediaIds: [ids.page], pageCount: 1,
       selectedSource: 'source-a', mediaStoredAt: new Date().toISOString(),
@@ -4159,7 +4188,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     const publish = await db.query(`SELECT priority,base_priority,payload->>'importTaskId' AS import_task_id,
       payload->>'source' AS source,payload->>'chapterId' AS chapter_id,payload->'mediaIds' AS media_ids
       FROM importer_lite_tasks WHERE idempotency_key=$1`, [`lite:publish:${ids.p1a}:${key}`]);
-    expect(publish.rows).toEqual([expect.objectContaining({ priority: 0, base_priority: 2, import_task_id: task!.id,
+    expect(publish.rows).toEqual([expect.objectContaining({ priority: 1, base_priority: 2, import_task_id: task!.id, // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
       source: 'source-a', chapter_id: ids.chapter, media_ids: [ids.page] })]);
     expect((await db.query(`SELECT health,consecutive_failures FROM importer_lite_source_health WHERE source='source-a'`)).rows[0])
       .toMatchObject({ health: 'HEALTHY', consecutive_failures: 0 });
@@ -4196,6 +4225,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('publishes an atomic completion payload without rereading its import checkpoint', async () => {
+    // B-097 seed: importer_replace_pages só aceita capítulo com origin='IMPORTER' (20260914171000).
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'PUBLISH', workId: ids.publish, workKey: `work:${ids.publish}`,
       chapterKey: 'chapter:payload', priority: 'P1', idempotencyKey: 'publish-payload',
       payload: { importTaskId: '00000000-0000-4000-8000-000000000099', source: 'source-a',
@@ -4215,6 +4246,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('keeps the checkpoint lookup for a legacy recovery publish task', async () => {
+    // B-097 seed: importer_replace_pages só aceita capítulo com origin='IMPORTER' (20260914171000).
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.publish, workKey: `work:${ids.publish}`,
       chapterKey: 'chapter:legacy-publish', priority: 'P1', idempotencyKey: 'legacy-publish-origin' });
     const imported = await repo.claim('legacy-importer', 120);
@@ -4232,6 +4265,8 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('settles the originating import after publication so bounded recovery does not rematerialize it', async () => {
+    // Importer publishes its chapters with origin IMPORTER (createOrLoadChapter); the shared seed defaults to MANUAL.
+    await db.query(`UPDATE chapters SET origin='IMPORTER' WHERE id=$1`, [ids.chapter]);
     await repo.enqueue({ taskType: 'IMPORT_CHAPTER', workId: ids.publish, workKey: `work:${ids.publish}`, chapterKey: 'chapter:1', priority: 'P1', idempotencyKey: 'origin-import' });
     const imported = await repo.claim('importer', 120);
     await repo.finish(imported!, 'importer', { state: 'DONE', checkpoint: { chapterId: ids.chapter, mediaIds: [ids.page] } });
@@ -4410,10 +4445,13 @@ describe('LiteRepository against the additive Lite migration', () => {
         '00000000-0000-4000-8000-000000000009', new AsyncSemaphore(2, 'test-downloads'), 1);
       await executor.importChapter(task!, 'worker-a');
     } finally { vi.stubGlobal('fetch', originalFetch); }
-    expect(sourceB.fetchChapterPages).not.toHaveBeenCalled();
-    expect((await db.query(`SELECT state,checkpoint->>'selectedSource' AS source FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0])
-      .toMatchObject({ state: 'RETRY_WAIT', source: 'source-a' });
-    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(1);
+    // B-097: automatic multi-source P1 fallback (80a0565e, #1021) discards the partial
+    // source-a manifest (clearPartialUploadForFallback) before source-b starts, so the
+    // chapter is still never mixed: only source-b's two pages remain.
+    expect(sourceB.fetchChapterPages).toHaveBeenCalledOnce();
+    expect((await db.query(`SELECT checkpoint->>'selectedSource' AS source,checkpoint->>'lastFallbackFromSource' AS from_source
+      FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0]).toMatchObject({ source: 'source-b', from_source: 'source-a' });
+    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(2);
   });
 
   it('drains in-flight page uploads before source fallback decides whether a chapter is pinned', async () => {
@@ -4427,7 +4465,15 @@ describe('LiteRepository against the additive Lite migration', () => {
     const sourceA = { id: 'source-a', fetchChapterPages: vi.fn(async () => ['https://source-a.test/slow-good.png', 'https://source-a.test/fast-bad.png']) };
     const sourceB = { id: 'source-b', fetchChapterPages: vi.fn(async () => ['https://source-b.test/one.png', 'https://source-b.test/two.png']) };
     const registry = { get: (id: string) => id === 'source-a' ? sourceA : sourceB } as unknown as SourceRegistry;
-    const storage: StorageProvider = { upload: vi.fn(async () => 'telegram-file'), healthCheck: async () => true, getProviderKey: () => 'telegram' };
+    const uploads = { started: 0, done: 0 };
+    let atClear: typeof uploads | undefined;
+    const storage: StorageProvider = { upload: vi.fn(async () => { uploads.started++; await new Promise((r) => setTimeout(r, 5)); uploads.done++; return 'telegram-file'; }),
+      healthCheck: async () => true, getProviderKey: () => 'telegram' };
+    const clearPartial = repo.clearPartialUploadForFallback.bind(repo);
+    (repo as any).clearPartialUploadForFallback = async (...args: Parameters<typeof clearPartial>) => {
+      atClear ??= { ...uploads };
+      return clearPartial(...args);
+    };
     const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL+XQAAAABJRU5ErkJggg==', 'base64'));
     const originalFetch = globalThis.fetch;
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
@@ -4441,10 +4487,15 @@ describe('LiteRepository against the additive Lite migration', () => {
         new AsyncSemaphore(2, 'test-buffers'));
       await executor.importChapter(task!, 'worker-a');
     } finally { vi.stubGlobal('fetch', originalFetch); }
-    expect(sourceB.fetchChapterPages).not.toHaveBeenCalled();
-    expect((await db.query(`SELECT state,checkpoint->>'selectedSource' AS source FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0])
-      .toMatchObject({ state: 'RETRY_WAIT', source: 'source-a' });
-    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(1);
+    // B-097: automatic multi-source P1 fallback (80a0565e, #1021) discards the partial
+    // source-a manifest (clearPartialUploadForFallback) before source-b starts, so the
+    // chapter is still never mixed: only source-b's two pages remain.
+    expect(sourceB.fetchChapterPages).toHaveBeenCalledOnce();
+    expect((await db.query(`SELECT checkpoint->>'selectedSource' AS source,checkpoint->>'lastFallbackFromSource' AS from_source
+      FROM importer_lite_tasks WHERE id=$1`, [task!.id])).rows[0]).toMatchObject({ source: 'source-b', from_source: 'source-a' });
+    expect((await db.query(`SELECT count(*)::int AS count FROM importer_lite_uploads WHERE task_id=$1 AND state='PERSISTED'`, [task!.id])).rows[0].count).toBe(2);
+    // In-flight source-a uploads were drained before the partial manifest was discarded.
+    expect(atClear).toEqual({ started: 1, done: 1 }); // slow-good finished; fast-bad never reached storage
   });
 
   it('records an unknown durable upload outcome instead of blindly uploading again after DB receipt failure', async () => {
@@ -4661,7 +4712,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     (runtime as any).dedupe = { resolveWork: async () => ({ workId: ids.p1a, status: 'CONFIRMED_EXISTING' }) };
     await (runtime as any).catalog(task, 'monitor');
     const created = await db.query(`SELECT priority,base_priority FROM importer_lite_tasks WHERE idempotency_key='lite:chapter:' || $1 || ':pt-br|default|chapter|2|-'`, [ids.p1a]);
-    expect(created.rows[0]).toEqual({ priority: 1, base_priority: 1 });
+    expect(created.rows[0]).toEqual({ priority: 0, base_priority: 0 }); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
   });
 
   it('repairs only manifest-proven historical gaps and preserves textual chapter identities', async () => {
@@ -4902,22 +4953,24 @@ describe('LiteRepository against the additive Lite migration', () => {
     await (runtime as any).catalog(watch, 'p0-monitor');
     expect((await db.query(`SELECT priority,base_priority FROM importer_lite_tasks
       WHERE idempotency_key='lite:chapter:' || $1 || ':pt-br|default|chapter|11|-'`, [ids.p1a])).rows[0])
-      .toEqual({ priority: 1, base_priority: 1 });
+      .toEqual({ priority: 0, base_priority: 0 }); // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     expect((await db.query(`SELECT state,priority,base_priority,monitoring,checkpoint->>'lastNewReleaseCount' AS releases
       FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0])
       .toEqual({ state: 'RETRY_WAIT', priority: 3, base_priority: 3, monitoring: true, releases: '1' });
     // Discovery created this catalog task before there was a canonical work.
     // Catalog must attach that identity so a later panel action can wake it.
     expect((await db.query(`SELECT work_id FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0].work_id).toBe(ids.p1a);
-    await db.query(`INSERT INTO importer_staff_requests(work_id,status) VALUES($1,'ACTIVE')`, [ids.p1a]);
+    await db.query(`INSERT INTO importer_staff_requests(work_id,requested_by,status) VALUES($1,'00000000-0000-4000-8000-000000000001','ACTIVE')`, [ids.p1a]);
     expect((await db.query(`SELECT state,priority,monitoring FROM importer_lite_tasks WHERE idempotency_key='p0-lane-watch'`)).rows[0])
-      .toEqual({ state: 'READY', priority: 0, monitoring: false });
+      .toEqual({ state: 'READY', priority: 1, monitoring: false }); // B-097: pedido do Staff = rank STAFF 1, abaixo de P0 0 (205904ac, 5022d076)
     expect((await db.query(`SELECT priority FROM importer_lite_ready_works WHERE work_key='source:source-a:monitored-work'`)).rows[0])
-      .toEqual({ priority: 0 });
+      .toEqual({ priority: 1 }); // B-097: idem
     // The newly materialised chapter is also STAFF, so either work may win
     // fair selection; the essential property is that the awakened monitor no
     // longer hides behind a null work id or delays the panel request.
-    expect(await repo.claim('staff-panel-worker', 120)).toMatchObject({ priority: 'STAFF' });
+    // B-097: P0>STAFF (205904ac): the new P0 chapter is claimed first, then the awakened STAFF watch.
+    expect(await repo.claim('staff-panel-worker', 120)).toMatchObject({ priority: 'P0' });
+    expect(await repo.claim('staff-panel-worker-2', 120)).toMatchObject({ priority: 'STAFF', idempotencyKey: 'p0-lane-watch' });
   });
 
   it('keeps a newly revealed historical chapter as P1 while P0 monitors a newer release', async () => {
@@ -4947,7 +5000,7 @@ describe('LiteRepository against the additive Lite migration', () => {
         'lite:chapter:' || $1 || ':pt-br|default|chapter|101|-') ORDER BY display_number`, [ids.p1a]);
     expect(priorities.rows).toEqual([
       { display_number: '10', priority: 2, base_priority: 2 },
-      { display_number: '101', priority: 1, base_priority: 1 },
+      { display_number: '101', priority: 0, base_priority: 0 }, // B-097: P0>STAFF (types.ts LITE_PRIORITY_RANK, 205904ac)
     ]);
   });
 
@@ -6125,24 +6178,26 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((runtime as any).lastSiteProbe).toMatchObject({ state: 'HEALTHY' });
   });
 
-  it('uses the measured three-chapter Hanami fence instead of serializing a healthy source', () => {
+  it('uses the measured Hanami chapter fence instead of serializing a healthy source', () => {
     const runtime = new ImporterLiteRuntime(
       poolFor(db) as Pool, {}, { get: () => undefined } as unknown as SourceRegistry,
       { upload: async () => 'unused', healthCheck: async () => true, getProviderKey: () => 'telegram' },
       { IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009', DOWNLOAD_INFLIGHT_CONCURRENCY: 1,
         BUFFERED_PAGE_CONCURRENCY: 1, BATCH_PAGE_DOWNLOAD_CONCURRENCY: 1, QUEUE_LEASE_DURATION_SECONDS: 30 } as any,
     );
-    expect((runtime as any).executor.sourceSlot('hanamiheaven').capacity).toBe(3);
+    // B-097: política vigente 0326116e (#1002): maxChapters 4 (fairMax 3 em concurrency.ts).
+    expect((runtime as any).executor.sourceSlot('hanamiheaven').capacity).toBe(SOURCE_CONCURRENCY_LIMITS.hanamiheaven.maxChapters);
   });
 
-  it('lets an eighth producer fill MangaFlix page-wave gaps without widening the global page fence', () => {
+  it('lets MangaFlix fill page-wave gaps up to its six-chapter cap without widening the global page fence', () => {
     const runtime = new ImporterLiteRuntime(
       poolFor(db) as Pool, {}, { get: () => undefined } as unknown as SourceRegistry,
       { upload: async () => 'unused', healthCheck: async () => true, getProviderKey: () => 'telegram' },
       { IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009', DOWNLOAD_INFLIGHT_CONCURRENCY: 1,
         BUFFERED_PAGE_CONCURRENCY: 1, BATCH_PAGE_DOWNLOAD_CONCURRENCY: 1, QUEUE_LEASE_DURATION_SECONDS: 30 } as any,
     );
-    expect((runtime as any).executor.sourceSlot('mangaflix').capacity).toBe(8);
+    // B-097: política vigente 70b46dbf (#1053): maxChapters 6.
+    expect((runtime as any).executor.sourceSlot('mangaflix').capacity).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxChapters);
   });
 
   it('bounds per-source page waves under the configured global fences', () => {
@@ -6155,9 +6210,11 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((runtime as any).downloads.capacity).toBe(24);
     // The buffer and download semaphores remain independent global fences.
     expect((runtime as any).bufferedPages.capacity).toBe(48);
-    expect((runtime as any).executor.perChapterPageConcurrency).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(10);
+    // B-097: política vigente 0326116e (#1002): onda global min(12, BATCH=16) = 12.
+    expect((runtime as any).executor.perChapterPageConcurrency).toBe(12);
+    // B-097: política vigente 70b46dbf (#1053) e maxPagesPerChapter de concurrency.ts.
+    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxPagesPerChapter);
+    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(SOURCE_CONCURRENCY_LIMITS.manhastro.maxPagesPerChapter);
     expect((runtime as any).executor.getPageConcurrencyForSource('unlisted-source')).toBe(6);
   });
 
@@ -6173,9 +6230,10 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect((runtime as any).chapterWorkerCapacity).toBe(8);
     expect((runtime as any).downloads.capacity).toBe(24);
     expect((runtime as any).bufferedPages.capacity).toBe(48);
-    expect((runtime as any).executor.perChapterPageConcurrency).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(10);
-    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(10);
+    // B-097: política vigente 0326116e (#1002) e 70b46dbf (#1053).
+    expect((runtime as any).executor.perChapterPageConcurrency).toBe(12);
+    expect((runtime as any).executor.getPageConcurrencyForSource('mangaflix')).toBe(SOURCE_CONCURRENCY_LIMITS.mangaflix.maxPagesPerChapter);
+    expect((runtime as any).executor.getPageConcurrencyForSource('manhastro')).toBe(SOURCE_CONCURRENCY_LIMITS.manhastro.maxPagesPerChapter);
   });
 
   it('reports an anonymous bounded source-rate summary for production diagnosis', () => {
@@ -6346,6 +6404,9 @@ describe('LiteRepository against the additive Lite migration', () => {
   });
 
   it('starts a fresh origin timeout after a page waits for the shared download gate', async () => {
+    // B-097: sucesso só cura linha existente (#959, 3457e9e2)
+    await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
+      VALUES('source-a','DEGRADED',NULL,2,'seed')`);
     const key = 'pt-br|default|chapter|6-admission-before-transfer|-';
     await db.query(`INSERT INTO importer_lite_chapter_sources(work_id,canonical_chapter_key,source,source_chapter_id,language,edition,confirmed)
       VALUES ($1,$2,'source-a','a-6-admission-before-transfer','pt-BR','default',true)`, [ids.p1a, key]);
@@ -6762,10 +6823,11 @@ describe('LiteRepository against the additive Lite migration', () => {
     (runtime as any).dedupe = { resolveWork: async () => ({ workId: ids.p1a, status: 'CONFIRMED_EXISTING' }) };
     await (runtime as any).catalog(watch, 'nano-monitor');
 
-    // Chapter 3 must be incorporated into P1 (priority=2), NOT P0 (priority=1).
+    // B-097: superseded by V3 intra-work frontier (migrations/20261128010000_v3_p0_frontier_jumps_ahead_of_p1.sql):
+    // a fresh chapter observed by the P0 monitor is P0 (priority=0) and never waits behind the older P1 backfill.
     const ch3 = await db.query(`SELECT priority FROM importer_lite_tasks
       WHERE idempotency_key=$1`, [`lite:chapter:${ids.p1a}:pt-br|default|chapter|3|-`]);
-    expect(ch3.rows[0].priority).toBe(2);
+    expect(ch3.rows[0].priority).toBe(0);
 
     // Even if source-a enters a transient 60s health cooldown, chapter 2 must NOT be skipped to claim chapter 3!
     await db.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures)
@@ -6773,11 +6835,12 @@ describe('LiteRepository against the additive Lite migration', () => {
       ON CONFLICT(source) DO UPDATE SET health='RATE_LIMITED', cooldown_until=excluded.cooldown_until`);
     expect(await repo.claim('cooldown-barrier-worker', 120)).toBeNull();
 
-    // Clear cooldown and complete chapters 2 and 3; next P0 release (chapter 4) must resume P0 fast-lane (priority=1)!
+    // Clear cooldown and complete chapters 2 and 3; next P0 release (chapter 4) must resume P0 fast-lane (priority=0)!
     await db.query(`DELETE FROM importer_lite_source_health WHERE source='source-a'`);
     await db.query(`UPDATE importer_lite_ready_works SET next_run_at=now() WHERE work_key=$1`, [`work:${ids.p1a}`]);
-    const claimedCh2 = await repo.claim('drain-worker', 120);
-    expect(claimedCh2?.chapterKey).toBe('pt-br|default|chapter|2|-');
+    // B-097: V3 frontier (20261128010000): the P0 chapter 3 is claimed ahead of the P1 chapter 2.
+    const claimedFirst = await repo.claim('drain-worker', 120);
+    expect(claimedFirst).toMatchObject({ chapterKey: 'pt-br|default|chapter|3|-', priority: 'P0' });
     await db.query(`UPDATE importer_lite_tasks SET state='DONE', lease_owner=NULL, lease_until=NULL
       WHERE work_id=$1 AND task_type='IMPORT_CHAPTER'`, [ids.p1a]);
     await db.query(`INSERT INTO chapters(id,work_id,number,display_number,canonical_chapter_key,published_at) VALUES
@@ -6816,7 +6879,7 @@ describe('LiteRepository against the additive Lite migration', () => {
 
     const ch4 = await db.query(`SELECT priority FROM importer_lite_tasks
       WHERE idempotency_key=$1`, [`lite:chapter:${ids.p1a}:pt-br|default|chapter|4|-`]);
-    expect(ch4.rows[0].priority).toBe(1);
+    expect(ch4.rows[0].priority).toBe(0); // B-097: P0=0 (types.ts LITE_PRIORITY_RANK, 205904ac)
   });
 
   it('prioritizes P1 focus group works with secondary spillover, excluded-source skipping, and completion tracking', async () => {
@@ -6873,6 +6936,18 @@ describe('LiteRepository against the additive Lite migration', () => {
     // Track focus group refresh & completion accounting once focusWork finishes its backlog.
     await db.query(`UPDATE importer_lite_tasks SET state='READY', lease_owner=NULL, lease_until=NULL WHERE id IN ($1,$2)`, [firstClaim!.id, spilloverClaim!.id]);
     await db.query(`SELECT public.importer_lite_refresh_ready_work($1), public.importer_lite_refresh_ready_work($2)`, [`work:${focusWork}`, `work:${secondaryWork}`]);
+    // B-097 seed: the focus cohort only admits works with a published chapter and a mapping to a runnable
+    // source (b1dfe477, 3dbfa1fe, 2026-11-29/30); this test predates those filters.
+    await db.query(`INSERT INTO chapters(id,work_id,number,display_number,canonical_chapter_key,published_at) VALUES
+      ('00000000-0000-4000-8000-000000000801',$1,0,'0','pt-br|default|chapter|0|-',now()),
+      ('00000000-0000-4000-8000-000000000802',$2,0,'0','pt-br|default|chapter|0|-',now())`, [focusWork, secondaryWork]);
+    await db.query(`INSERT INTO importer_work_mappings(source,source_work_id,work_id,source_slug,source_title) VALUES
+      ('source-a','focus',$1::uuid,'focus','focus'),('source-b','sec',$2::uuid,'sec','sec')`, [focusWork, secondaryWork]);
+    // Completion also verifies every published chapter has pages (reconcileP1CohortWorkLifecycle).
+    await db.query(`INSERT INTO media(id,mime,width,height,bytes,sha256,storage_ready,status) VALUES
+      ('00000000-0000-4000-8000-000000000803','image/jpeg',800,1200,3000,'focus-0',true,'ACTIVE')`);
+    await db.query(`INSERT INTO pages(chapter_id,position,media_id,width,height) VALUES
+      ('00000000-0000-4000-8000-000000000801',1,'00000000-0000-4000-8000-000000000803',800,1200)`);
     const initialSnap = await repo.refreshP1FocusGroup({ targetSize: 15, maxPerSource: 3 });
     expect(initialSnap.focusWorkCount).toBe(2);
 
@@ -6881,9 +6956,23 @@ describe('LiteRepository against the additive Lite migration', () => {
       VALUES($1,'focus-ch-1',$2,'1','n|000001')`, [focusWork, ids.chapter]);
     await db.query(`SELECT public.importer_lite_refresh_ready_work($1)`, [`work:${focusWork}`]);
 
+    const afterBacklog = await repo.refreshP1FocusGroup({ targetSize: 15, maxPerSource: 3 });
+    expect(afterBacklog.focusWorkCount).toBe(1);
+    // B-097: durable P2->P1->P0 lifecycle (e8ee26ec, #1018): a drained backlog only graduates after the
+    // v7 cross-source verification is DONE with complete probes; until then it is not counted.
+    expect(afterBacklog.completedWorksSinceBoot).toBe(0);
+    const verification = await db.query(`SELECT state FROM importer_lite_tasks
+      WHERE idempotency_key=$1`, [`lite:metadata:cross-source:v7:${focusWork}`]);
+    expect(verification.rows[0]?.state).toBe('READY');
+    await db.query(`UPDATE importer_lite_tasks SET state='DONE',checkpoint=$2::jsonb WHERE idempotency_key=$1`,
+      [`lite:metadata:cross-source:v7:${focusWork}`,
+        JSON.stringify({ coverage: 'CROSS_SOURCE_PROBES_COMPLETE', checkedSources: ['source-a', 'source-b'], deferredSources: [] })]);
+    (repo as any).lastLifecycleGraduationSweepAt = 0; // the graduation sweep runs at most every 20 s
+
     const afterCompletion = await repo.refreshP1FocusGroup({ targetSize: 15, maxPerSource: 3 });
     expect(afterCompletion.focusWorkCount).toBe(1);
     expect(afterCompletion.completedWorksSinceBoot).toBe(1);
+    expect((await db.query(`SELECT p1_completed FROM importer_work_lifecycle WHERE work_id=$1`, [focusWork])).rows[0].p1_completed).toBe(true);
   });
 
   it('publishes inline atomically on the worker hot path without creating an intermediate PUBLISH task', async () => {
@@ -6963,14 +7052,20 @@ describe('LiteRepository against the additive Lite migration', () => {
     await db.query(`INSERT INTO settings(key,value) VALUES('importer_chapter_admission_cap','12')`);
     await (runtime as any).refreshManualProtectiveStop();
     expect((runtime as any).chapterAdmissionGate.capacity).toBe(12);
+    // B-097: política vigente 9accc5ff (#1006): memória saudável stubada (RSS do vitest não controla o ramp).
+    const guard = (runtime as any).memoryPressureGuard;
+    const realSnapshot = guard.snapshot();
+    vi.spyOn(guard, 'snapshot').mockReturnValue({ ...realSnapshot, state: 'NORMAL', rssMiB: 128, normalRssMiB: 450, criticalRssMiB: 505 });
 
     // Simulate elevated Reader DB latency (>5000ms): steps down immediately (12 -> 9).
     (runtime as any).lastSiteProbe = { state: 'HEALTHY', checkedAt: new Date().toISOString(), latencyMs: 5_200 };
     (runtime as any).updateAdaptiveAdmissionControl();
     expect((runtime as any).chapterAdmissionGate.capacity).toBe(9);
 
-    // Healthy probe (<4000ms) steps up +3 (9 -> 12).
+    // Healthy probe (<4000ms) with RSS <= normal-60 steps up +2 (9 -> 11), then restores the ceiling (11 -> 12).
     (runtime as any).lastSiteProbe = { state: 'HEALTHY', checkedAt: new Date().toISOString(), latencyMs: 220 };
+    (runtime as any).updateAdaptiveAdmissionControl();
+    expect((runtime as any).chapterAdmissionGate.capacity).toBe(11);
     (runtime as any).updateAdaptiveAdmissionControl();
     expect((runtime as any).chapterAdmissionGate.capacity).toBe(12);
 
@@ -6986,7 +7081,7 @@ describe('LiteRepository against the additive Lite migration', () => {
     const coverId = '00000000-0000-4000-8000-000000001846';
     const workKey = `work:${workId}`;
 
-    await db.query(`INSERT INTO importer_sources(id, enabled, status) VALUES('nexus', true, 'ACTIVE') ON CONFLICT (id) DO NOTHING`);
+    await db.query(`INSERT INTO importer_sources(id,name,base_url,enabled,status) VALUES('nexus','nexus','https://nexus.invalid', true, 'ACTIVE') ON CONFLICT (id) DO NOTHING`);
     await db.query(
       `INSERT INTO media(id, storage_ready, bytes, mime, purpose, provider, provider_key)
        VALUES($1, true, 4096, 'image/webp', 'COVER', 'telegram', 'cover-846')`,
@@ -7057,5 +7152,117 @@ describe('LiteRepository against the additive Lite migration', () => {
     const claimed = await repo.claim('worker-r846', 60);
     expect(claimed?.id).toBe(publishEnqueued.task!.id);
     expect(claimed?.taskType).toBe('PUBLISH');
+  });
+
+  it('prevents chaptersOnly=true from poisoning STAFF CATALOG ready_works and lets claimHistoricalP1Catalog claim STAFF catalogs ahead of P1', async () => {
+    await db.query(`INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`, [ids.staff, ids.staff]);
+    await repo.enqueue({
+      taskType: 'CATALOG',
+      workId: ids.staff,
+      workKey: `work:${ids.staff}`,
+      priority: 'P1',
+      idempotencyKey: 'staff-cat-monitor-cov',
+      payload: { source: 'source-a', sourceWorkId: 'sw-1', p0MonitorCoverage: true },
+    });
+    await repo.enqueue({
+      taskType: 'CATALOG',
+      workId: ids.staff,
+      workKey: `work:${ids.staff}`,
+      priority: 'P1',
+      idempotencyKey: 'staff-cat-hist',
+      payload: { source: 'source-b', sourceWorkId: 'sw-2', historicalP1Backfill: true },
+    });
+    await repo.enqueue({
+      taskType: 'CATALOG',
+      workId: ids.p1a,
+      workKey: `work:${ids.p1a}`,
+      priority: 'P1',
+      idempotencyKey: 'p1-cat-hist',
+      payload: { source: 'source-a', sourceWorkId: 'pw-1', historicalP1Backfill: true },
+    });
+
+    const beforeRw = (await db.query<{ next_run_at: Date }>(`SELECT next_run_at FROM importer_lite_ready_works WHERE work_key = $1`, [`work:${ids.staff}`])).rows[0];
+    // Chapter worker must not claim CATALOG nor push next_run_at into +10s infinite defer loop.
+    expect(await repo.claim('chapter-worker-1', 120, { chaptersOnly: true })).toBeNull();
+    const afterRw = (await db.query<{ next_run_at: Date }>(`SELECT next_run_at FROM importer_lite_ready_works WHERE work_key = $1`, [`work:${ids.staff}`])).rows[0];
+    expect(afterRw.next_run_at.getTime()).toBeLessThanOrEqual(beforeRw.next_run_at.getTime());
+
+    const cat1 = await repo.claimHistoricalP1Catalog('cat-worker-1', 90);
+    const cat2 = await repo.claimHistoricalP1Catalog('cat-worker-2', 90);
+    const cat3 = await repo.claimHistoricalP1Catalog('cat-worker-3', 90);
+    expect([cat1?.idempotencyKey, cat2?.idempotencyKey].sort()).toEqual(['staff-cat-hist', 'staff-cat-monitor-cov']);
+    expect(cat1?.priority).toBe('STAFF');
+    expect(cat2?.priority).toBe('STAFF');
+    expect(cat3?.idempotencyKey).toBe('p1-cat-hist');
+    expect(cat3?.priority).toBe('P1');
+  });
+
+  it('guarantees a concurrent STAFF chapter slot under >24 ready P0 works without violating strict P0 > STAFF when P0 is idle', async () => {
+    const bulkP0Ids = Array.from({ length: 28 }, (_, i) => `00000000-0000-4000-9000-${String(i + 1).padStart(12, '0')}`);
+    for (let i = 0; i < bulkP0Ids.length; i++) {
+      const wid = bulkP0Ids[i];
+      await db.query(`INSERT INTO works(id, title, slug, cover_id, content_rating, age_rating) VALUES($1::uuid, $2, $3, $4::uuid, 'ADULT_18', 18)`, [wid, `Adult P0 ${i}`, `adult-p0-${i}`, ids.cover]);
+      const cKey = 'pt-br|default|chapter|1|-';
+      await repo.enqueue({
+        taskType: 'IMPORT_CHAPTER',
+        workId: wid,
+        workKey: `work:${wid}`,
+        chapterKey: cKey,
+        priority: 'P0',
+        idempotencyKey: `bulk-p0-${i}`,
+        payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-a' },
+      });
+      await confirmChapterRoute(wid, cKey, 'source-a');
+      await db.query(`UPDATE importer_lite_ready_works SET is_adult = true WHERE work_key = $1`, [`work:${wid}`]);
+    }
+
+    await db.query(`INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`, [ids.staff, ids.staff]);
+    const staffChKey = 'pt-br|default|chapter|1|-';
+    await repo.enqueue({
+      taskType: 'IMPORT_CHAPTER',
+      workId: ids.staff,
+      workKey: `work:${ids.staff}`,
+      chapterKey: staffChKey,
+      priority: 'P1',
+      idempotencyKey: 'staff-chap-1',
+      payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-b' },
+    });
+    await confirmChapterRoute(ids.staff, staffChKey, 'source-b');
+
+    // When P0 has 0 running tasks, strict P0 > STAFF applies on the very first claim.
+    const first = await repo.claim('adult-worker-1', 120, { preferredCategory: 'ADULT_18', chaptersOnly: true });
+    expect(first?.priority).toBe('P0');
+
+    // Once P0 is already running (v_running_p0 >= 1) and STAFF has 0 running tasks, the next worker
+    // immediately claims STAFF (even when preferredCategory='ADULT_18' and STAFF work is non-adult!).
+    const second = await repo.claim('adult-worker-2', 120, { preferredCategory: 'ADULT_18', chaptersOnly: true });
+    expect(second?.priority).toBe('STAFF');
+    expect(second?.idempotencyKey).toBe('staff-chap-1');
+  });
+
+  it('persists rateLimitedSource and lastFailedSource into checkpoint while keeping reason = SOURCE_RATE_LIMITED', async () => {
+    const chKey = 'pt-br|default|chapter|9|-';
+    await db.query(`INSERT INTO importer_work_mappings(source, source_work_id, work_id) VALUES('source-a', 'wa-9', $1::uuid) ON CONFLICT DO NOTHING`, [ids.p1a]);
+    await repo.enqueue({
+      taskType: 'IMPORT_CHAPTER',
+      workId: ids.p1a,
+      workKey: `work:${ids.p1a}`,
+      chapterKey: chKey,
+      priority: 'P1',
+      idempotencyKey: 'rl-attr-test',
+      payload: { language: 'pt-BR', edition: 'default', displayNumber: '9', orderKey: 'n|000000000009|000000000000|||' },
+    });
+    await confirmChapterRoute(ids.p1a, chKey, 'source-a');
+
+    const cooldownUntil = new Date(Date.now() + 120_000).toISOString();
+    await (repo as any).deferReadyTasksForCoolingSource('source-a', cooldownUntil, 'SOURCE_RATE_LIMITED');
+
+    const { rows: [row] } = await db.query<{ state: string; reason: string; checkpoint: Record<string, any> }>(
+      `SELECT state, reason, checkpoint FROM importer_lite_tasks WHERE idempotency_key = 'rl-attr-test'`,
+    );
+    expect(row.state).toBe('RETRY_WAIT');
+    expect(row.reason).toBe('SOURCE_RATE_LIMITED');
+    expect(row.checkpoint.rateLimitedSource).toBe('source-a');
+    expect(row.checkpoint.lastFailedSource).toBe('source-a');
   });
 });

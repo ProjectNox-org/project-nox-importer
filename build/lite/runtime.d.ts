@@ -5,6 +5,8 @@ import type { StorageProvider } from '../storage/provider.js';
 import { HostRateLimiter } from '../core/rate-limiter.js';
 import { P0CycleCoordinator } from './p0-cycle-coordinator.js';
 export declare const resolveRankForSource: (source: string, mediocrePreferred?: boolean) => number;
+export declare const CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN = 8;
+export declare const CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS = 1000;
 export type ComplementaryCoverCandidate = {
     source: string;
     sourceWorkId: string;

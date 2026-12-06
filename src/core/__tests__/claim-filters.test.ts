@@ -35,7 +35,8 @@ describe('Canonical Claim Filters', () => {
     const schedulerSource = readFileSync(new URL('../scheduler/work-affinity-scheduler.ts', import.meta.url), 'utf8');
     const watchdogSource = readFileSync(new URL('../auto-heal-watchdog.ts', import.meta.url), 'utf8');
 
-    expect(schedulerSource.match(/\$\{CANONICAL_FRONTIER_CLAIM_FILTER\}/g)).toHaveLength(4);
+    // B-097: 5 usos diretos de claim; o 5º veio de filtro de frontier P1 antes do source cap (6569d875 sem PR)
+    expect(schedulerSource.match(/\$\{CANONICAL_FRONTIER_CLAIM_FILTER\}/g)).toHaveLength(5);
     expect(watchdogSource.match(/\$\{CANONICAL_FRONTIER_CLAIM_FILTER\}/g)).toHaveLength(1);
   });
 });

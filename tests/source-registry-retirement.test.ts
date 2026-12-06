@@ -14,6 +14,7 @@ describe('retired source registry', () => {
     ];
 
     for (const id of retiredIds) expect(registry.get(id)).toBeUndefined();
-    expect(registry.getAll()).toHaveLength(65);
+    // B-097: 63 fontes registradas após retirada de maidscan/hentaitokyo (registry.ts, dfdfa482 #1069)
+    expect(registry.getAll()).toHaveLength(63);
   });
 });
