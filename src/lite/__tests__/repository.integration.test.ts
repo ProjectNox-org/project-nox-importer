@@ -21,7 +21,10 @@ const schemaV3 = readFileSync(resolve(process.cwd(), 'src/lite/__tests__/fixture
 // B-097: migrações reexecutadas por testes de idempotência/merge (removidas por engano em 35cb4653).
 const migration = readFileSync(resolve(process.cwd(), 'migrations/20261010090000_importer_lite_v2.sql'), 'utf8');
 const zeroDecimalChapterIdentityMigration = readFileSync(resolve(process.cwd(), 'migrations/20261015223000_canonical_zero_decimal_chapters.sql'), 'utf8');
-const postFixtureMigrations = ['20261205090000_v3_staff_overlay_rank_and_p2_due_probe.sql']
+const postFixtureMigrations = [
+  '20261205090000_v3_staff_overlay_rank_and_p2_due_probe.sql',
+  '20261206030000_v3_staff_fairness_and_catalog_claim_fix.sql',
+]
   .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 
 const ids = {
@@ -7149,5 +7152,117 @@ describe('LiteRepository against the additive Lite migration', () => {
     const claimed = await repo.claim('worker-r846', 60);
     expect(claimed?.id).toBe(publishEnqueued.task!.id);
     expect(claimed?.taskType).toBe('PUBLISH');
+  });
+
+  it('prevents chaptersOnly=true from poisoning STAFF CATALOG ready_works and lets claimHistoricalP1Catalog claim STAFF catalogs ahead of P1', async () => {
+    await db.query(`INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`, [ids.staff, ids.staff]);
+    await repo.enqueue({
+      taskType: 'CATALOG',
+      workId: ids.staff,
+      workKey: `work:${ids.staff}`,
+      priority: 'P1',
+      idempotencyKey: 'staff-cat-monitor-cov',
+      payload: { source: 'source-a', sourceWorkId: 'sw-1', p0MonitorCoverage: true },
+    });
+    await repo.enqueue({
+      taskType: 'CATALOG',
+      workId: ids.staff,
+      workKey: `work:${ids.staff}`,
+      priority: 'P1',
+      idempotencyKey: 'staff-cat-hist',
+      payload: { source: 'source-b', sourceWorkId: 'sw-2', historicalP1Backfill: true },
+    });
+    await repo.enqueue({
+      taskType: 'CATALOG',
+      workId: ids.p1a,
+      workKey: `work:${ids.p1a}`,
+      priority: 'P1',
+      idempotencyKey: 'p1-cat-hist',
+      payload: { source: 'source-a', sourceWorkId: 'pw-1', historicalP1Backfill: true },
+    });
+
+    const beforeRw = (await db.query<{ next_run_at: Date }>(`SELECT next_run_at FROM importer_lite_ready_works WHERE work_key = $1`, [`work:${ids.staff}`])).rows[0];
+    // Chapter worker must not claim CATALOG nor push next_run_at into +10s infinite defer loop.
+    expect(await repo.claim('chapter-worker-1', 120, { chaptersOnly: true })).toBeNull();
+    const afterRw = (await db.query<{ next_run_at: Date }>(`SELECT next_run_at FROM importer_lite_ready_works WHERE work_key = $1`, [`work:${ids.staff}`])).rows[0];
+    expect(afterRw.next_run_at.getTime()).toBeLessThanOrEqual(beforeRw.next_run_at.getTime());
+
+    const cat1 = await repo.claimHistoricalP1Catalog('cat-worker-1', 90);
+    const cat2 = await repo.claimHistoricalP1Catalog('cat-worker-2', 90);
+    const cat3 = await repo.claimHistoricalP1Catalog('cat-worker-3', 90);
+    expect([cat1?.idempotencyKey, cat2?.idempotencyKey].sort()).toEqual(['staff-cat-hist', 'staff-cat-monitor-cov']);
+    expect(cat1?.priority).toBe('STAFF');
+    expect(cat2?.priority).toBe('STAFF');
+    expect(cat3?.idempotencyKey).toBe('p1-cat-hist');
+    expect(cat3?.priority).toBe('P1');
+  });
+
+  it('guarantees a concurrent STAFF chapter slot under >24 ready P0 works without violating strict P0 > STAFF when P0 is idle', async () => {
+    const bulkP0Ids = Array.from({ length: 28 }, (_, i) => `00000000-0000-4000-9000-${String(i + 1).padStart(12, '0')}`);
+    for (let i = 0; i < bulkP0Ids.length; i++) {
+      const wid = bulkP0Ids[i];
+      await db.query(`INSERT INTO works(id, title, slug, cover_id, content_rating, age_rating) VALUES($1::uuid, $2, $3, $4::uuid, 'ADULT_18', 18)`, [wid, `Adult P0 ${i}`, `adult-p0-${i}`, ids.cover]);
+      const cKey = 'pt-br|default|chapter|1|-';
+      await repo.enqueue({
+        taskType: 'IMPORT_CHAPTER',
+        workId: wid,
+        workKey: `work:${wid}`,
+        chapterKey: cKey,
+        priority: 'P0',
+        idempotencyKey: `bulk-p0-${i}`,
+        payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-a' },
+      });
+      await confirmChapterRoute(wid, cKey, 'source-a');
+      await db.query(`UPDATE importer_lite_ready_works SET is_adult = true WHERE work_key = $1`, [`work:${wid}`]);
+    }
+
+    await db.query(`INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`, [ids.staff, ids.staff]);
+    const staffChKey = 'pt-br|default|chapter|1|-';
+    await repo.enqueue({
+      taskType: 'IMPORT_CHAPTER',
+      workId: ids.staff,
+      workKey: `work:${ids.staff}`,
+      chapterKey: staffChKey,
+      priority: 'P1',
+      idempotencyKey: 'staff-chap-1',
+      payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-b' },
+    });
+    await confirmChapterRoute(ids.staff, staffChKey, 'source-b');
+
+    // When P0 has 0 running tasks, strict P0 > STAFF applies on the very first claim.
+    const first = await repo.claim('adult-worker-1', 120, { preferredCategory: 'ADULT_18', chaptersOnly: true });
+    expect(first?.priority).toBe('P0');
+
+    // Once P0 is already running (v_running_p0 >= 1) and STAFF has 0 running tasks, the next worker
+    // immediately claims STAFF (even when preferredCategory='ADULT_18' and STAFF work is non-adult!).
+    const second = await repo.claim('adult-worker-2', 120, { preferredCategory: 'ADULT_18', chaptersOnly: true });
+    expect(second?.priority).toBe('STAFF');
+    expect(second?.idempotencyKey).toBe('staff-chap-1');
+  });
+
+  it('persists rateLimitedSource and lastFailedSource into checkpoint while keeping reason = SOURCE_RATE_LIMITED', async () => {
+    const chKey = 'pt-br|default|chapter|9|-';
+    await db.query(`INSERT INTO importer_work_mappings(source, source_work_id, work_id) VALUES('source-a', 'wa-9', $1::uuid) ON CONFLICT DO NOTHING`, [ids.p1a]);
+    await repo.enqueue({
+      taskType: 'IMPORT_CHAPTER',
+      workId: ids.p1a,
+      workKey: `work:${ids.p1a}`,
+      chapterKey: chKey,
+      priority: 'P1',
+      idempotencyKey: 'rl-attr-test',
+      payload: { language: 'pt-BR', edition: 'default', displayNumber: '9', orderKey: 'n|000000000009|000000000000|||' },
+    });
+    await confirmChapterRoute(ids.p1a, chKey, 'source-a');
+
+    const cooldownUntil = new Date(Date.now() + 120_000).toISOString();
+    await (repo as any).deferReadyTasksForCoolingSource('source-a', cooldownUntil, 'SOURCE_RATE_LIMITED');
+
+    const { rows: [row] } = await db.query<{ state: string; reason: string; checkpoint: Record<string, any> }>(
+      `SELECT state, reason, checkpoint FROM importer_lite_tasks WHERE idempotency_key = 'rl-attr-test'`,
+    );
+    expect(row.state).toBe('RETRY_WAIT');
+    expect(row.reason).toBe('SOURCE_RATE_LIMITED');
+    expect(row.checkpoint.rateLimitedSource).toBe('source-a');
+    expect(row.checkpoint.lastFailedSource).toBe('source-a');
   });
 });
