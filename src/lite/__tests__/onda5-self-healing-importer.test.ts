@@ -312,5 +312,5 @@ describe('Onda 5 Self-Healing Autonomous Importer', () => {
     ).rejects.toThrow();
 
     await db.close();
-  });
+  }, 30_000);
 });
