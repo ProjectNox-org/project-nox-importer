@@ -984,9 +984,28 @@ export class LiteExecutor {
        LEFT JOIN importer_lite_source_health h ON h.source=s.source
        LEFT JOIN importer_chapter_mappings m ON m.source=s.source AND m.source_chapter_id=s.source_chapter_id
        LEFT JOIN chapters c ON c.id=m.chapter_id AND c.work_id=s.work_id
-       LEFT JOIN chapters cc ON cc.work_id=s.work_id AND cc.canonical_chapter_key=s.canonical_chapter_key
-         AND cc.published_at IS NOT NULL
-         AND EXISTS (SELECT 1 FROM pages pg_chk WHERE pg_chk.chapter_id=cc.id)
+       LEFT JOIN LATERAL (
+         SELECT cc.id, cc.published_at
+         FROM chapters cc
+         WHERE cc.work_id=s.work_id
+           AND cc.published_at IS NOT NULL
+           AND EXISTS (SELECT 1 FROM pages pg_chk WHERE pg_chk.chapter_id=cc.id)
+           AND (
+             cc.canonical_chapter_key=s.canonical_chapter_key
+             OR (
+               split_part(cc.chapter_order_key,'|',1)=split_part(s.order_key,'|',1)
+               AND split_part(cc.chapter_order_key,'|',2)=split_part(s.order_key,'|',2)
+               AND split_part(cc.chapter_order_key,'|',3)=split_part(s.order_key,'|',3)
+             )
+             OR (
+               cc.chapter_kind='chapter'
+               AND cc.number IS NOT NULL
+               AND cc.number=(CASE WHEN s.order_key ~ '^n\\|[0-9]+\\|[0-9]+(\\||$)' THEN split_part(s.order_key,'|',2)::bigint+(split_part(s.order_key,'|',3)::numeric/1000000000) END)
+             )
+           )
+         ORDER BY (cc.canonical_chapter_key=s.canonical_chapter_key) DESC, cc.published_at DESC
+         LIMIT 1
+       ) cc ON true
        WHERE s.work_id=$1::uuid AND s.canonical_chapter_key=$2`, [task.workId, task.chapterKey, task.id, checkReceipts]);
         // Every import formerly issued a second, almost-identical indexed lookup
         // solely to find an exact legacy mapping.  Carry that scalar through the

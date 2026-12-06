@@ -2318,7 +2318,7 @@ export class LiteRepository {
         SELECT
           ws.work_id,
           count(ch.id)::int AS pub_chapter_count,
-          max(ch.chapter_order_key) AS max_pub_order_key
+          max(ch.chapter_order_key) FILTER (WHERE ch.chapter_order_key LIKE 'n|%') AS max_pub_order_key
         FROM work_stats ws
         LEFT JOIN chapters ch
           ON ch.work_id = ws.work_id

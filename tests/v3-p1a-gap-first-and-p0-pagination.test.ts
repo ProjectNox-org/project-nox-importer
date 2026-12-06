@@ -415,7 +415,9 @@ describe('Requisito 35 (P1-A Lacunas Primeiro + Ordem Canônica) & Cobertura P0 
       updatedAt: new Date(),
     } as any, 'w-1', { inlinePublish: true });
 
-    expect(queriedSqls[0]).toContain('LEFT JOIN chapters cc ON cc.work_id=s.work_id AND cc.canonical_chapter_key=s.canonical_chapter_key');
+    expect(queriedSqls[0]).toContain('LEFT JOIN LATERAL');
+    expect(queriedSqls[0]).toContain('cc.published_at IS NOT NULL');
+    expect(queriedSqls[0]).toContain('EXISTS (SELECT 1 FROM pages pg_chk WHERE pg_chk.chapter_id=cc.id)');
     expect(fetchChapterPagesMock).not.toHaveBeenCalled();
     expect(onPublishedMock).not.toHaveBeenCalled();
     expect(finishMock).toHaveBeenCalledWith(expect.anything(), 'w-1', expect.objectContaining({
