@@ -3921,7 +3921,7 @@ export class LiteRepository {
      * P1 reserve.  It owns one explicit, low-rate source-metadata lane; the
      * normal task claim remains the authority for all chapter/catalog work.
      */
-    async claimCrossSourceMetadataDiscovery(workerId, leaseSeconds) {
+    async claimCrossSourceMetadataDiscovery(workerId, leaseSeconds, options) {
         const dbToUse = (process.env.METADATA_TURBO_MODE === 'true' && this.sourceMetadataDb && this.sourceMetadataDb !== this.db && (this.sourceMetadataDb.waitingCount || 0) > 0 && (this.db.idleCount || 0) > 0)
             ? this.db
             : this.sourceMetadataDb;
@@ -3956,6 +3956,9 @@ export class LiteRepository {
         ]);
         if (blockedRecoveryResult.rows[0]) {
             return asTask(blockedRecoveryResult.rows[0]);
+        }
+        if (options?.blockedOnly) {
+            return null;
         }
         const cohortPriorityResult = await dbToUse.query(`
       WITH picked AS (
@@ -6627,8 +6630,8 @@ export class LiteRepository {
             let autoRecovery = null;
             if (runContinuousRecovery) {
                 autoRecovery = await runDeterministicAutoRecoveryCycle(this.db, (c, keys) => this.refreshReadyWorks(c, keys), {
-                    batchLimit: Math.max(limit, 150),
-                    crossSourceLimit: 25,
+                    batchLimit: Math.max(limit, 250),
+                    crossSourceLimit: 150,
                     runDeepMaintenance: recoverLegacyMaintenance || options.runContinuousRecovery === true,
                 }).catch(() => null);
             }

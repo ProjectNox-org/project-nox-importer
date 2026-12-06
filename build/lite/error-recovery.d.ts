@@ -28,6 +28,7 @@ export interface AutoRecoveryCycleSummary {
     queuedCrossSourceDiscovery: number;
     recoveryRunsUpdated: number;
     continuousBatchesDispatched?: number;
+    reconstructedTasks?: number;
 }
 export declare function runDeterministicAutoRecoveryCycle(db: Pick<pg.Pool, 'connect' | 'query'>, refreshReadyWorks: (client: pg.PoolClient, workKeys: string[]) => Promise<void>, options?: {
     batchLimit?: number;

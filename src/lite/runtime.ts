@@ -375,8 +375,9 @@ export class ImporterLiteRuntime {
   private emptyClaimCooldownUntil = 0;
   // Reserve 3 permits (2 for background V7 discovery + 1 for NEW_WORK onboarding)
   // so background V7 tasks can never starve a newly created work's onboarding pass.
-  private readonly crossSourceMetadataGate = new AsyncSemaphore(3, 'lite_cross_source_metadata');
-  private readonly crossSourceDiscoveryLaneGate = new AsyncSemaphore(1, 'lite_cross_source_discovery_lane');
+  private readonly crossSourceMetadataGate = new AsyncSemaphore(8, 'lite_cross_source_metadata');
+  private readonly crossSourceDiscoveryLaneGate = new AsyncSemaphore(4, 'lite_cross_source_discovery_lane');
+  private readonly blockedRecoveryDiscoveryGate = new AsyncSemaphore(4, 'lite_blocked_recovery_discovery');
   private sourceMetadataPoolWaitStartedAt = 0;
   private readonly sourceAdmissionGate = new SourceAdmissionGate(10_000);
   private lastMetadataEnrichmentAt = 0;
@@ -2529,10 +2530,10 @@ export class ImporterLiteRuntime {
         this.sitePausedUntil = 0;
         this.lastSiteProbe = { state: 'HEALTHY', checkedAt: new Date().toISOString(), latencyMs: 0 };
       }
-      const discoveryCap = next.enabled ? (next.discoveryConcurrency ?? 24) : 2;
-      const searchCap = next.enabled ? (next.searchConcurrency ?? 128) : 4;
-      const metadataCap = next.enabled ? (next.metadataGateCapacity ?? Math.max(discoveryCap + 8, 48)) : 3;
-      const persistenceCap = next.enabled ? Math.min(next.persistenceCapacity ?? 4, 4) : 1;
+      const discoveryCap = next.enabled ? (next.discoveryConcurrency ?? 24) : 4;
+      const searchCap = next.enabled ? (next.searchConcurrency ?? 128) : 12;
+      const metadataCap = next.enabled ? (next.metadataGateCapacity ?? Math.max(discoveryCap + 8, 48)) : 8;
+      const persistenceCap = next.enabled ? Math.min(next.persistenceCapacity ?? 4, 4) : 2;
 
       // Normal operation owns one physical P2 YSQL backend. An explicit
       // campaign may increase network fan-out, but not the normal lane.
@@ -2579,7 +2580,9 @@ export class ImporterLiteRuntime {
         }
         await this.refillSourceMetadataEnrichment();
         await this.refillCrossSourceMetadataDiscovery();
-        await this.runCrossSourceMetadataDiscovery();
+        await Promise.all(
+          Array.from({ length: 4 }, () => this.runCrossSourceMetadataDiscovery())
+        );
         void this.runAliasOnlyEnrichmentTurn();
         void this.runCoverVisionTurn();
       }
@@ -3093,6 +3096,29 @@ export class ImporterLiteRuntime {
       || this.manualProtectiveStop.active
       || (!this.metadataTurboMode.enabled && (Date.now() < this.sitePausedUntil || this.lastSiteProbe.state === 'PAUSED'))
       || this.shouldPauseLowPriorityMetadata()) return false;
+
+    const workerId = overrideWorkerId || `${this.runtimeInstanceId}:cross-source-metadata`;
+    const canBypassBgGate = (this.pool.waitingCount || 0) <= 4 && !this.metadataTurboMode.enabled;
+    if (canBypassBgGate && this.blockedRecoveryDiscoveryGate.tryAcquire()) {
+      let claimedBlocked = false;
+      try {
+        const blockedTask = await this.queue.claimCrossSourceMetadataDiscovery(workerId, 90, { blockedOnly: true });
+        if (blockedTask) {
+          claimedBlocked = true;
+          await this.withCatalogLeaseHeartbeat(blockedTask, workerId, () => this.catalog(blockedTask, workerId));
+          return true;
+        }
+      } catch (error: any) {
+        this.logger.warn('Blocked-recovery cross-source discovery lane failed', { error: error?.message });
+      } finally {
+        this.blockedRecoveryDiscoveryGate.release();
+        if (claimedBlocked && this.isRuntimeLeader) {
+          const timer = setTimeout(() => void this.runCrossSourceMetadataDiscovery(), 25);
+          timer.unref();
+        }
+      }
+    }
+
     const releaseBackgroundBudget = this.tryAcquireBackgroundMetadataBudget();
     if (!releaseBackgroundBudget) return false;
     if (!this.crossSourceDiscoveryLaneGate.tryAcquire()) {
@@ -3101,7 +3127,6 @@ export class ImporterLiteRuntime {
     }
     let claimed = false;
     try {
-      const workerId = overrideWorkerId || `${this.runtimeInstanceId}:cross-source-metadata`;
       const task = await this.queue.claimCrossSourceMetadataDiscovery(workerId, 90);
       if (!task) return false;
       claimed = true;
@@ -5852,15 +5877,44 @@ export class ImporterLiteRuntime {
     const checked = new Set(normalizeList(task.checkpoint.checkedSources));
     const deferred = new Set(normalizeList(task.checkpoint.deferredSources));
     const matched = Array.isArray(task.checkpoint.matchedSources) ? task.checkpoint.matchedSources.slice(0, 64) : [];
+    const isBlockedRecovery = Boolean(task.payload?.blockedWorkRecovery || task.priority === 'P0' || task.priority === 'STAFF' || task.priority === 'P1');
     const sources = await this.queue.crossSourceDiscoverySources(target.id);
     const uncheckedSources = sources.filter((candidate) => !checked.has(candidate));
-    const rotationOffset = uncheckedSources.length > 0
-      ? parseInt(target.id.replace(/-/g, '').slice(0, 4), 16) % uncheckedSources.length
+    const nowPre = Date.now();
+    let prePolicyMap: Map<string, LiteSourcePolicy> | null = null;
+    if (uncheckedSources.length > 0) {
+      if (
+        this.sourcePoliciesCache &&
+        this.sourcePoliciesCache.expiresAt > nowPre &&
+        uncheckedSources.every((s) => this.sourcePoliciesCache!.map.has(s))
+      ) {
+        prePolicyMap = this.sourcePoliciesCache.map;
+      } else {
+        prePolicyMap = typeof (this.queue as any).sourcePolicies === 'function'
+          ? await (this.queue as any).sourcePolicies(uncheckedSources)
+          : new Map(await Promise.all(uncheckedSources.map(async (source) => [source, await this.queue.sourcePolicy(source)] as const)));
+        this.sourcePoliciesCache = { map: prePolicyMap!, expiresAt: nowPre + 5_000 };
+      }
+    }
+    const runnableUnchecked = prePolicyMap
+      ? uncheckedSources.filter((s) => prePolicyMap!.get(s)?.runnable !== false)
+      : uncheckedSources;
+    const unrunnableUnchecked = prePolicyMap
+      ? uncheckedSources.filter((s) => prePolicyMap!.get(s)?.runnable === false)
+      : [];
+    for (const deadSrc of unrunnableUnchecked) {
+      checked.add(deadSrc);
+      deferred.add(deadSrc);
+    }
+    const effectiveUnchecked = runnableUnchecked.length > 0 ? runnableUnchecked : [];
+    const rotationOffset = effectiveUnchecked.length > 0
+      ? parseInt(target.id.replace(/-/g, '').slice(0, 4), 16) % effectiveUnchecked.length
       : 0;
     const rotatedSources = rotationOffset > 0
-      ? [...uncheckedSources.slice(rotationOffset), ...uncheckedSources.slice(0, rotationOffset)]
-      : uncheckedSources;
-    const sourceBatch = rotatedSources.slice(0, CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN);
+      ? [...effectiveUnchecked.slice(rotationOffset), ...effectiveUnchecked.slice(0, rotationOffset)]
+      : effectiveUnchecked;
+    const batchSizeLimit = isBlockedRecovery ? 16 : CROSS_SOURCE_DISCOVERY_SOURCES_PER_TURN;
+    const sourceBatch = rotatedSources.slice(0, batchSizeLimit);
     const aliasesAdded = Math.max(0, Number(task.checkpoint.aliasesAdded || 0));
     const tagsAdded = Math.max(0, Number(task.checkpoint.tagsAdded || 0));
     if (!sourceBatch.length) {
@@ -6049,11 +6103,13 @@ export class ImporterLiteRuntime {
       return;
     }
     await this.queue.finish(task, workerId, {
-      state: 'RETRY_WAIT', reason: null,
+      state: isBlockedRecovery ? 'READY' : 'RETRY_WAIT', reason: null,
       nextRunAt: new Date(Date.now() + CROSS_SOURCE_DISCOVERY_TURN_DELAY_MS),
       resetAttempts: true,
       checkpoint: {
-        metadataCrossSourceDiscovery: true, checkedSources: [...checked], deferredSources: [...deferred],
+        metadataCrossSourceDiscovery: true,
+        ...(isBlockedRecovery ? { blockedWorkRecovery: true } : {}),
+        checkedSources: [...checked], deferredSources: [...deferred],
         matchedSources: matched.slice(0, 64), aliasesAdded: aliasesAdded + addedAliases, tagsAdded: tagsAdded + addedTags,
         aliasDiscoveryRounds: aliasDiscoveryRounds + (addedAliases > 0 ? 1 : 0),
         lastSource: sourceBatch.at(-1), checkedBatch: sourceBatch,
