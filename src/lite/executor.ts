@@ -1036,10 +1036,9 @@ export class LiteExecutor {
                AND split_part(cc.chapter_order_key,'|',3)=split_part(s.order_key,'|',3)
              )
              OR (
-               s.order_key ~ '^n\\|[0-9]+\\|[0-9]+'
-               AND cc.chapter_kind='chapter'
+               cc.chapter_kind='chapter'
                AND cc.number IS NOT NULL
-               AND cc.number=(split_part(s.order_key,'|',2)::bigint+(split_part(s.order_key,'|',3)::numeric/1000000000))
+               AND cc.number=(CASE WHEN s.order_key ~ '^n\\|[0-9]+\\|[0-9]+(\\||$)' THEN split_part(s.order_key,'|',2)::bigint+(split_part(s.order_key,'|',3)::numeric/1000000000) END)
              )
            )
          ORDER BY (cc.canonical_chapter_key=s.canonical_chapter_key) DESC, cc.published_at DESC
