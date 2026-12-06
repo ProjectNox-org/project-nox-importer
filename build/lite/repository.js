@@ -1863,13 +1863,17 @@ export class LiteRepository {
         WHERE t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
           AND t.state = 'READY'
           AND t.monitoring = false
-          AND t.priority IN (1, 2)
+          AND t.priority IN (0, 1, 2)
           AND t.task_type = 'CATALOG'
           AND (
             t.payload ? 'historicalP1Backfill'
             OR t.payload ? 'metadataCrossSourceP1Discovery'
+            OR t.payload ? 'orphanRouteSync'
+            OR t.payload ? 'blockedChapterAltSync'
+            OR t.checkpoint ? 'autoRecoveryRounds'
+            OR t.checkpoint ? 'manualRecoveryRunId'
             OR (
-              t.priority = 1
+              t.priority <= 1
               AND NOT (t.payload ? 'metadataEnrichmentVersion')
               AND NOT (t.payload ? 'metadataSourceRefresh')
             )
@@ -5479,9 +5483,9 @@ export class LiteRepository {
      * abandoned partial receipts from the failed source first so the alternative
      * restarts cleanly without mixed-edition corruption.
      */
-    async wakeBlockedChaptersWithHealthyAlternative(workId, workKey, limit = 100) {
+    async wakeBlockedChaptersWithHealthyAlternative(workId, workKey, limit = 100, recoveredSource) {
         const picked = await this.db.query(`WITH alt_ready AS (
-        SELECT t.id, t.work_key,
+        SELECT t.id, t.work_key, t.work_id,
           (COALESCE(t.reason, '') LIKE 'UPLOAD_OUTCOME_UNKNOWN%'
            OR COALESCE(t.reason, '') LIKE 'SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE%'
            OR COALESCE(t.reason, '') LIKE 'PARTIAL_UPLOAD_SOURCE_ROUTE_UNAVAILABLE%'
@@ -5494,6 +5498,7 @@ export class LiteRepository {
           AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_DISPLAY_NUMBER%'
           AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_NUMBER_COLLISION%'
           AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_OWNED_BY_OTHER_ORIGIN%'
+          AND COALESCE(t.reason, '') NOT LIKE 'WORK_PROSE_NOVEL%'
           AND EXISTS (
             SELECT 1
             FROM importer_lite_chapter_sources cs
@@ -5503,17 +5508,22 @@ export class LiteRepository {
               AND cs.canonical_chapter_key = t.chapter_key
               AND cs.confirmed = true
               AND COALESCE(cs.has_chapter, true) = true
-              AND cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+              AND (
+                $3::text IS NOT NULL AND cs.source = $3::text
+                OR cs.source <> COALESCE(t.checkpoint->>'selectedSource', '')
+                OR COALESCE(t.reason, '') ~ '^(?:ALL_ROUTES_UNHEALTHY|SOURCE_NOT_READY|SOURCE_MAINTENANCE_BLOCKED)'
+              )
               AND p.enabled = true
               AND COALESCE(p.status, 'ACTIVE') IN ('ACTIVE', 'RECOVERING')
               AND COALESCE(p.chapter_ingestion_enabled, true) = true
               AND COALESCE(h.health, 'HEALTHY') IN ('HEALTHY', 'RECOVERING')
+              AND (p.cooldown_until IS NULL OR p.cooldown_until <= now())
               AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
           )
         ORDER BY t.updated_at ASC NULLS FIRST
         LIMIT $2
       )
-      SELECT id, work_key, clear_uploads FROM alt_ready`, [workId || null, Math.max(1, limit)]);
+      SELECT id, work_key, work_id, clear_uploads FROM alt_ready`, [workId || null, Math.max(1, limit), recoveredSource || null]);
         const rows = picked.rows || [];
         if (!rows.length)
             return 0;
@@ -5521,17 +5531,23 @@ export class LiteRepository {
         if (clearIds.length > 0) {
             await this.db.query(`DELETE FROM importer_lite_uploads WHERE task_id = ANY($1::uuid[])`, [clearIds]);
         }
+        const workIdsToUnlock = [...new Set(rows.map((r) => r.work_id).filter((v) => Boolean(v)))];
+        if (workIdsToUnlock.length > 0) {
+            await this.db.query(`UPDATE importer_work_lifecycle SET p1_completed = false, updated_at = now()
+         WHERE work_id = ANY($1::uuid[]) AND p1_completed = true`, [workIdsToUnlock]).catch(() => { });
+        }
         const allIds = rows.map((r) => r.id);
         const updated = await this.db.query(`UPDATE importer_lite_tasks
        SET state = 'READY',
+           priority = LEAST(COALESCE(base_priority, priority, 2), 2),
            attempts = 0,
            reason = NULL,
            lease_owner = NULL,
            lease_until = NULL,
            next_run_at = now(),
            checkpoint = (COALESCE(checkpoint, '{}'::jsonb)
-             - 'selectedSource' - 'sourceChapterId' - 'pageManifestHash' - 'plannedPageCount' - 'lastUploadFailure')
-             || jsonb_build_object('reopenedForHealthyFallbackAt', now()::text),
+             - 'selectedSource' - 'sourceChapterId' - 'pageManifestHash' - 'plannedPageCount' - 'lastUploadFailure' - 'coolingSources' - 'failedSources')
+             || jsonb_build_object('reopenedForHealthyFallbackAt', now()::text, 'recoveryState', 'RECOVERING'),
            updated_at = now()
        WHERE id = ANY($1::uuid[]) AND state = 'BLOCKED'
        RETURNING work_key`, [allIds]);
@@ -5900,6 +5916,9 @@ export class LiteRepository {
                 nextEwma,
             ]).catch(() => { });
             this.invalidateSourcePolicyCache(source);
+            if (next.promotedToSteady) {
+                void this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 250, source).catch(() => 0);
+            }
             return;
         }
         await healthDb.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
@@ -5964,6 +5983,9 @@ export class LiteRepository {
             patch.learnedSafeRps,
             patch.learnedSafeConcurrency,
         ]).catch(() => { });
+        if (typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
+            void this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 250, source).catch(() => 0);
+        }
     }
     /** Loads persistent adaptive per-source limits/ceilings for hydration into HostRateLimiter & LiteExecutor. */
     async loadAdaptiveSourceProfiles() {
@@ -6061,6 +6083,7 @@ export class LiteRepository {
         const recoverUploadOutcomes = options.recoverUploadOutcomes !== false;
         const recoverSourceCooldowns = options.recoverSourceCooldowns !== false;
         const recoverLegacyMaintenance = options.recoverLegacyMaintenance !== false;
+        const runContinuousRecovery = options.runContinuousRecovery === true;
         const client = await this.db.connect();
         try {
             await client.query('BEGIN');
@@ -6081,7 +6104,7 @@ export class LiteRepository {
            updated_at=now()
          FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [limit]);
             const retries = await client.query(`WITH picked AS (
-           SELECT id,work_key,attempts,max_attempts,task_type,monitoring,payload FROM importer_lite_tasks
+           SELECT id,work_key,attempts,max_attempts,task_type,monitoring,payload,reason FROM importer_lite_tasks
            WHERE state='RETRY_WAIT' AND monitoring=false AND next_run_at<=now()
              -- Explicit provider cooldown work is admitted only by the
              -- per-source pass below. A later 429 may extend health cooldown
@@ -6094,7 +6117,17 @@ export class LiteRepository {
              THEN 'BLOCKED' ELSE 'READY' END,
            reason=CASE WHEN picked.attempts >= picked.max_attempts
              AND NOT (picked.task_type='DISCOVER' OR (picked.task_type='CATALOG' AND (picked.monitoring OR picked.payload ? 'metadataCrossSourceDiscovery')))
-             THEN 'MAX_ATTEMPTS_EXHAUSTED' ELSE t.reason END,
+             THEN CASE
+               WHEN NULLIF(btrim(COALESCE(picked.reason, '')), '') IS NOT NULL
+                AND picked.reason NOT LIKE 'MAX_ATTEMPTS_EXHAUSTED%'
+               THEN LEFT('MAX_ATTEMPTS_EXHAUSTED:' || picked.reason, 500)
+               ELSE 'MAX_ATTEMPTS_EXHAUSTED'
+             END
+             ELSE t.reason END,
+           checkpoint=CASE WHEN picked.attempts >= picked.max_attempts
+             AND NULLIF(btrim(COALESCE(picked.reason, '')), '') IS NOT NULL
+             THEN COALESCE(t.checkpoint, '{}'::jsonb) || jsonb_build_object('lastErrorReason', LEFT(picked.reason, 240))
+             ELSE t.checkpoint END,
            updated_at=now()
          FROM picked WHERE t.id=picked.id RETURNING picked.work_key,t.state,picked.monitoring`, [Math.max(limit, 1000)]);
             // Reopen due monitors in bounded sub-second batches so P0 stale backlog drains quickly.
@@ -6425,7 +6458,7 @@ export class LiteRepository {
            WHERE NOT EXISTS (
                SELECT 1 FROM importer_staff_requests sr
                WHERE sr.work_id = c.work_id
-                 AND sr.status IN ('QUEUED', 'IMPORTING', 'RETRYING', 'ACTIVE')
+                 AND sr.status IN ('QUEUED', 'IMPORTING', 'RETRYING', 'ACTIVE', 'BLOCKED')
              )
              AND EXISTS (
                SELECT 1
@@ -6483,8 +6516,12 @@ export class LiteRepository {
                 await this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 250).catch(() => 0);
             }
             let autoRecovery = null;
-            if (recoverSourceCooldowns || recoverLegacyMaintenance) {
-                autoRecovery = await runDeterministicAutoRecoveryCycle(this.db, (c, keys) => this.refreshReadyWorks(c, keys), { batchLimit: limit, crossSourceLimit: 15, runDeepMaintenance: recoverLegacyMaintenance }).catch(() => null);
+            if (runContinuousRecovery) {
+                autoRecovery = await runDeterministicAutoRecoveryCycle(this.db, (c, keys) => this.refreshReadyWorks(c, keys), {
+                    batchLimit: Math.max(limit, 150),
+                    crossSourceLimit: 25,
+                    runDeepMaintenance: recoverLegacyMaintenance || options.runContinuousRecovery === true,
+                }).catch(() => null);
             }
             const leaseRetries = leases.rows.filter((row) => row.state === 'RETRY_WAIT').length;
             const readyRetries = retries.rows.filter((row) => row.state === 'READY').length + (dueMonitors.rowCount || 0);

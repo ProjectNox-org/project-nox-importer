@@ -755,9 +755,55 @@ export class DeduplicationEngine {
           isAmbiguous = true;
         }
       } else {
-        // If second best match is very close (< 0.10 difference), consider ambiguous
+        // Deterministic canonical tie-breaker when multiple matches tie at >= 0.85:
+        // prefer published works and the canonical work holding published chapters rather than blocking forever.
         if (validMatches.length > 1 && secondScore >= highestScore - 0.10) {
-          isAmbiguous = true;
+          const nearTies = validMatches
+            .filter((w) => (w._score ?? 0) >= highestScore - 0.05)
+            .slice(0, 6);
+          let resolvedTie = false;
+          try {
+            const tieIds = nearTies.map((w) => w.id);
+            const { data: pubChapters } = await this.supabase
+              .from('chapters')
+              .select('work_id')
+              .in('work_id', tieIds)
+              .not('published_at', 'is', null);
+            const chapCounts = new Map<string, number>();
+            for (const row of pubChapters || []) {
+              const wid = String((row as any).work_id || '');
+              if (wid) chapCounts.set(wid, (chapCounts.get(wid) || 0) + 1);
+            }
+            const ranked = [...nearTies].sort((a, b) => {
+              const scoreDiff = (b._score ?? 0) - (a._score ?? 0);
+              if (Math.abs(scoreDiff) > 0.03) return scoreDiff;
+              const pubDiff = (b.published ? 1 : 0) - (a.published ? 1 : 0);
+              if (pubDiff !== 0) return pubDiff;
+              const chDiff = (chapCounts.get(b.id) || 0) - (chapCounts.get(a.id) || 0);
+              if (chDiff !== 0) return chDiff;
+              return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+            });
+            const top = ranked[0];
+            const runner = ranked[1];
+            const topCh = chapCounts.get(top.id) || 0;
+            const runnerCh = runner ? (chapCounts.get(runner.id) || 0) : 0;
+            if (
+              top && (
+                (top.published && !runner?.published)
+                || (topCh > 0 && runnerCh === 0)
+                || (topCh >= Math.max(3, runnerCh * 3))
+              )
+            ) {
+              bestMatch = top;
+              highestScore = Math.max(highestScore, top._score ?? highestScore);
+              resolvedTie = true;
+            }
+          } catch {
+            // Fall back conservatively when test double omits chapters table
+          }
+          if (!resolvedTie) {
+            isAmbiguous = true;
+          }
         }
       }
 

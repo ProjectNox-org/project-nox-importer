@@ -336,20 +336,42 @@ export class WpGalleryAdapter {
                 if (pages.length === 0) {
                     // Try div.listaImagens ul.post-fotos img or galeria img or all content imgs
                     const galleryImgs = html.matchAll(/(?:class=["'][^"']*(?:post-fotos|listaImagens|galeria|galeria-foto|entry-content)[^"']*["'][\s\S]*?)?<img[^>]+(?:data-src|src)=["']([^"']+)["']/gi);
+                    const candidatePairs = [];
                     for (const gm of galleryImgs) {
-                        let src = gm[1];
-                        // Strip WP thumbnail dimension suffix (-300x400.jpg -> .jpg)
-                        src = src.replace(/-\d+x\d+(?=\.\w+$)/, '');
-                        if (!src.toLowerCase().includes('avatar') &&
-                            !src.toLowerCase().includes('logo') &&
-                            !src.toLowerCase().includes('banner') &&
-                            !src.toLowerCase().includes('selo') &&
-                            !src.toLowerCase().endsWith('.gif') &&
-                            !src.toLowerCase().includes('live-action') &&
-                            (src.includes('wp-content/uploads') || src.match(/\.(jpe?g|png|webp|avif)/i))) {
-                            if (!pages.includes(src))
-                                pages.push(src);
+                        const rawSrc = gm[1];
+                        const strippedSrc = rawSrc.replace(/-\d+x\d+(?=\.\w+$)/, '');
+                        if (!strippedSrc.toLowerCase().includes('avatar') &&
+                            !strippedSrc.toLowerCase().includes('logo') &&
+                            !strippedSrc.toLowerCase().includes('banner') &&
+                            !strippedSrc.toLowerCase().includes('selo') &&
+                            !strippedSrc.toLowerCase().endsWith('.gif') &&
+                            !strippedSrc.toLowerCase().includes('live-action') &&
+                            (strippedSrc.includes('wp-content/uploads') || strippedSrc.match(/\.(jpe?g|png|webp|avif)/i))) {
+                            candidatePairs.push({ raw: rawSrc, stripped: strippedSrc });
                         }
+                    }
+                    // Probe the first stripped URL if -WxH was stripped; if 404/410, keep original URLs so valid scaled/thumbnail files are not lost.
+                    let useRawUrls = false;
+                    const firstStrippedDiff = candidatePairs.find((p) => p.raw !== p.stripped);
+                    if (firstStrippedDiff) {
+                        try {
+                            const probeRes = await this.transport(firstStrippedDiff.stripped, {
+                                method: 'HEAD',
+                                headers: this.getImageHeaders(firstStrippedDiff.stripped),
+                                signal: AbortSignal.timeout(5_000),
+                            });
+                            if (probeRes.status === 404 || probeRes.status === 410) {
+                                useRawUrls = true;
+                            }
+                        }
+                        catch {
+                            // Keep default stripped behavior on transient probe error
+                        }
+                    }
+                    for (const pair of candidatePairs) {
+                        const chosen = useRawUrls ? pair.raw : pair.stripped;
+                        if (!pages.includes(chosen))
+                            pages.push(chosen);
                     }
                 }
             }

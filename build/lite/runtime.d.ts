@@ -105,6 +105,7 @@ export declare class ImporterLiteRuntime {
     private lastUnknownUploadRecoverySeenAt;
     private lastSourceCooldownRecoveryAt;
     private lastColdReconcileMaintenanceAt;
+    private lastContinuousRecoveryAt;
     private nextDiscoverySeedRetryAt;
     private discoverySeed;
     private sourceMetadataNoCandidateUntil;

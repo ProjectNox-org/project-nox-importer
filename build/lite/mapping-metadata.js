@@ -187,8 +187,17 @@ function asTextList(value, objectKeys = [], depth = 0) {
         const record = entry;
         for (const key of objectKeys) {
             const nested = record[key];
-            if (nested !== undefined)
+            if (nested !== undefined && depth < 3)
                 return asTextList(nested, objectKeys, depth + 1);
+        }
+        if (depth < 3) {
+            for (const fallbackKey of ['genre', 'tag', 'category', 'taxonomy', 'term']) {
+                if (record[fallbackKey] && typeof record[fallbackKey] === 'object') {
+                    const nestedList = asTextList(record[fallbackKey], objectKeys, depth + 1);
+                    if (nestedList.length > 0)
+                        return nestedList;
+                }
+            }
         }
         return [];
     });

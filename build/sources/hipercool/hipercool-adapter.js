@@ -192,7 +192,9 @@ export class HipercoolAdapter {
             (Array.isArray(series.artists) && series.artists.length > 0
                 ? series.artists.filter(Boolean).join(', ')
                 : undefined);
-        const genres = (series.genres || []).map((g) => (typeof g === 'string' ? g : g.name)).filter(Boolean);
+        const genres = (series.genres || [])
+            .map((g) => (typeof g === 'string' ? g : (g?.name || g?.genre?.name || g?.tag?.name || g?.title || g?.nome)))
+            .filter((v) => typeof v === 'string' && v.trim().length > 0);
         const rawAlt = series.alternativeTitles ?? series.alternative_titles ?? series.aliases;
         let alternativeTitles = [];
         if (Array.isArray(rawAlt)) {

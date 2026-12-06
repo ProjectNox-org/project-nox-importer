@@ -24,6 +24,8 @@ const zeroDecimalChapterIdentityMigration = readFileSync(resolve(process.cwd(), 
 const postFixtureMigrations = [
   '20261205090000_v3_staff_overlay_rank_and_p2_due_probe.sql',
   '20261206030000_v3_staff_fairness_and_catalog_claim_fix.sql',
+  '20261206120000_importer_adaptive_health_and_recovery.sql',
+  '20261206180000_importer_continuous_recovery_and_panel_perf.sql',
 ]
   .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 
@@ -7264,5 +7266,56 @@ describe('LiteRepository against the additive Lite migration', () => {
     expect(row.reason).toBe('SOURCE_RATE_LIMITED');
     expect(row.checkpoint.rateLimitedSource).toBe('source-a');
     expect(row.checkpoint.lastFailedSource).toBe('source-a');
+  });
+
+  it('enforces strict cross-category priority order P0 > STAFF > P1 > P2 even with preferredCategory set', async () => {
+    const adultP0Id = '00000000-0000-4000-9100-000000000001';
+    const adultStaffId = '00000000-0000-4000-9100-000000000002';
+    const normalP1Id = '00000000-0000-4000-9100-000000000003';
+    const normalP2Id = '00000000-0000-4000-9100-000000000004';
+
+    await db.query(
+      `INSERT INTO works(id, title, slug, cover_id, content_rating, age_rating)
+       VALUES
+         ($1::uuid, 'Adult P0 Work', 'adult-p0-strict', $5::uuid, 'ADULT_18', 18),
+         ($2::uuid, 'Adult Staff Work', 'adult-staff-strict', $5::uuid, 'ADULT_18', 18),
+         ($3::uuid, 'Normal P1 Work', 'normal-p1-strict', $5::uuid, 'GENERAL', 0),
+         ($4::uuid, 'Normal P2 Work', 'normal-p2-strict', $5::uuid, 'GENERAL', 0)`,
+      [adultP0Id, adultStaffId, normalP1Id, normalP2Id, ids.cover],
+    );
+    await db.query(`INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`, [adultStaffId, ids.staff]);
+
+    const chKey = 'pt-br|default|chapter|1|-';
+    for (const [wid, prio, idk] of [
+      [normalP2Id, 'P2', 'strict-p2'],
+      [normalP1Id, 'P1', 'strict-p1'],
+      [adultStaffId, 'P1', 'strict-staff'],
+      [adultP0Id, 'P0', 'strict-p0'],
+    ] as const) {
+      await db.query(
+        `INSERT INTO importer_work_mappings(source, source_work_id, work_id) VALUES('source-a', $1, $2::uuid) ON CONFLICT DO NOTHING`,
+        [`map-${idk}`, wid],
+      );
+      await repo.enqueue({
+        taskType: 'IMPORT_CHAPTER',
+        workId: wid,
+        workKey: `work:${wid}`,
+        chapterKey: chKey,
+        priority: prio,
+        idempotencyKey: idk,
+        payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-a' },
+      });
+      await confirmChapterRoute(wid, chKey, 'source-a');
+    }
+
+    const c0 = await repo.claim('strict-worker-0', 120, { preferredCategory: 'NORMAL', chaptersOnly: true });
+    expect(c0?.idempotencyKey).toBe('strict-p0');
+    const c1 = await repo.claim('strict-worker-1', 120, { preferredCategory: 'NORMAL', chaptersOnly: true });
+    expect(c1?.idempotencyKey).toBe('strict-staff');
+    const c2 = await repo.claim('strict-worker-2', 120, { preferredCategory: 'NORMAL', chaptersOnly: true });
+    expect(c2?.idempotencyKey).toBe('strict-p1');
+    await repo.finish(c2!, 'strict-worker-2', { state: 'DONE', checkpoint: { mediaIds: [ids.page] } });
+    const c3 = await repo.claim('strict-worker-3', 120, { preferredCategory: 'NORMAL', chaptersOnly: true });
+    expect(c3?.idempotencyKey).toBe('strict-p2');
   });
 });

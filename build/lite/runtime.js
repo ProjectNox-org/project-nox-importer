@@ -371,6 +371,7 @@ export class ImporterLiteRuntime {
     lastUnknownUploadRecoverySeenAt = 0;
     lastSourceCooldownRecoveryAt = 0;
     lastColdReconcileMaintenanceAt = 0;
+    lastContinuousRecoveryAt = 0;
     // Source discovery rows are durable and idempotent. A transient YSQL
     // timeout while seeding them must never take down a freshly elected daemon;
     // retain the failed seed for a bounded retry after workers/heartbeats start.
@@ -2102,8 +2103,16 @@ export class ImporterLiteRuntime {
         const recoverLegacyMaintenance = now - this.lastColdReconcileMaintenanceAt >= coldMaintenanceIntervalMs;
         if (recoverLegacyMaintenance)
             this.lastColdReconcileMaintenanceAt = now;
+        const runContinuousRecovery = now - this.lastContinuousRecoveryAt >= 45_000 && this.pool.waitingCount === 0;
+        if (runContinuousRecovery)
+            this.lastContinuousRecoveryAt = now;
         try {
-            const recovery = await this.queue.reconcile(50, { recoverUploadOutcomes, recoverSourceCooldowns, recoverLegacyMaintenance });
+            const recovery = await this.queue.reconcile(50, {
+                recoverUploadOutcomes,
+                recoverSourceCooldowns,
+                recoverLegacyMaintenance,
+                runContinuousRecovery,
+            });
             if (recoverUploadOutcomes && Number(recovery.uploadReceiptRecoveries || 0) === 0 && newestUnknownUploadAt > 0) {
                 this.lastUnknownUploadRecoverySeenAt = newestUnknownUploadAt;
             }
@@ -4934,8 +4943,11 @@ export class ImporterLiteRuntime {
                 ? policy.cooldownUntil : new Date(Date.now() + (policy?.syncIntervalMs || 60 * 60_000));
             await this.queue.finish(task, workerId, {
                 state: 'RETRY_WAIT',
-                reason: `SOURCE_NOT_READY:${policy?.status || 'MISSING'}:${policy?.health || 'COOLDOWN'}`, nextRunAt,
-                priority: task.monitoring ? 'P2' : undefined, monitoring: task.monitoring || undefined,
+                reason: task.monitoring ? undefined : `SOURCE_NOT_READY:${policy?.status || 'MISSING'}:${policy?.health || 'COOLDOWN'}`,
+                nextRunAt,
+                resetAttempts: true,
+                priority: task.monitoring ? 'P2' : undefined,
+                monitoring: task.monitoring || undefined,
             });
             return;
         }
@@ -5561,8 +5573,12 @@ export class ImporterLiteRuntime {
             // A newly confirmed mapping (or repaired presentation metadata) is
             // evidence worth re-evaluating. This indexed, per-work wake-up replaces
             // the legacy global blocked-task sweeps.
-            if (policy.chapterIngestionEnabled)
+            if (policy.chapterIngestionEnabled) {
                 await this.queue.wakeCatalogBlocked(resolved.workId, `work:${resolved.workId}`);
+                if (typeof this.queue.wakeBlockedChaptersWithHealthyAlternative === 'function') {
+                    await this.queue.wakeBlockedChaptersWithHealthyAlternative(resolved.workId, `work:${resolved.workId}`, 100, source).catch(() => 0);
+                }
+            }
             // Active mapped works retain their persistent P0 monitor. Only explicitly
             // CANCELLED works drop monitoring. Completed works remain monitored so post-completion chapters and side
             // stories are detected on the same cadence as other eligible works.
@@ -5610,7 +5626,9 @@ export class ImporterLiteRuntime {
             // Keep a slow health write from occupying every P0 slot after an HTTP
             // timeout. Successful observations still own their durable finish.
             const errMsg = String(error?.message || '');
-            const shouldDegradeFromCatalog = /\b429\b|RATE_LIMIT|Too Many Requests|\b403\b|API_BLOCK|CLOUDFLARE/i.test(errMsg);
+            const isSingleWorkContentError = /-novel(?:\/|$)|\/novel\//i.test(errMsg) || /\bHTTP 404\b/i.test(errMsg);
+            const shouldDegradeFromCatalog = !isSingleWorkContentError
+                && /\b429\b|RATE_LIMIT|Too Many Requests|\b403\b|API_BLOCK|CLOUDFLARE/i.test(errMsg);
             if (!fetchedSnapshot && shouldDegradeFromCatalog) {
                 if (monitorRetry)
                     void this.queue.recordSourceFailure(source, error).catch((failure) => this.logger.warn('Monitor source health update deferred', { source, error: failure?.message }));
@@ -5781,7 +5799,6 @@ export class ImporterLiteRuntime {
                     },
                 }));
                 await this.queue.enqueueMany(p1Tasks);
-                await this.queue.wakeCatalogBlocked(target.id, `work:${target.id}`);
             }
             catch (error) {
                 this.logger.warn('Immediate cross-source monitor/P1 enrollment deferred', { workId: target.id, error: error?.message });

@@ -35,4 +35,13 @@ export declare function convertAnimatedWebpToStaticWebp(inputBytes: Uint8Array):
     bytes: Uint8Array;
     info: ImageInfo;
 }>;
+/**
+ * Normalizes oversized (>19 MB), extreme-dimension (>10k px or >80M px), or
+ * animated WebP/GIF buffers before `inspectImage()` runs so legitimate large
+ * comics never fail ingestion unnecessarily.
+ */
+export declare function normalizePageImageBeforeInspect(inputBytes: Uint8Array): Promise<{
+    bytes: Uint8Array;
+    info: ImageInfo;
+}>;
 export declare function optimizePageToWebp(inputBytes: Uint8Array, options?: WebpOptimizeOptions): Promise<WebpOptimizeResult>;
