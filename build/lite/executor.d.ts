@@ -109,6 +109,8 @@ export declare class LiteExecutor {
     private onTierChanged?;
     private onChapterPublished?;
     private mediocrePreferred;
+    private adaptiveSourceCaps;
+    setAdaptiveSourceCaps(caps: ReadonlyMap<string, number>): void;
     setOnChapterPublished(callback?: (task: LiteTask, outcome: 'INLINE_PUBLISHED' | 'PUBLISHED') => void): void;
     setMediocrePreferred(enabled: boolean): void;
     isMediocrePreferred(): boolean;

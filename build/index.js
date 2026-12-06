@@ -125,7 +125,15 @@ async function main() {
         await reconcileAuditedSources(directPool);
         const mediocreAdapter = registry.get('mediocretoons');
         if (mediocreAdapter instanceof MediocreToonsAdapter) {
-            void runMediocreStartupDiagnostic(directPool, mediocreAdapter).catch((err) => {
+            void directPool
+                .query(`SELECT enabled FROM public.importer_sources WHERE id = 'mediocretoons' LIMIT 1`)
+                .then((res) => {
+                if (res.rows[0]?.enabled) {
+                    return runMediocreStartupDiagnostic(directPool, mediocreAdapter);
+                }
+                return undefined;
+            })
+                .catch((err) => {
                 rootLogger.warn('Mediocre startup diagnostic deferred', { error: err?.message || 'diagnostic_failed' });
             });
         }

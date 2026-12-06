@@ -8484,7 +8484,50 @@ CREATE TABLE public.importer_lite_source_health (
     consecutive_failures integer DEFAULT 0 NOT NULL,
     last_error text,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT importer_lite_source_health_health_check CHECK ((health = ANY (ARRAY['HEALTHY'::text, 'DEGRADED'::text, 'RATE_LIMITED'::text, 'BROKEN'::text, 'DISABLED'::text])))
+    adaptive_rps numeric(6,3),
+    adaptive_concurrency integer,
+    min_interval_ms integer DEFAULT 0 NOT NULL,
+    batch_size_factor numeric(4,2) DEFAULT 1.00 NOT NULL,
+    recovery_stage text DEFAULT 'STEADY'::text NOT NULL,
+    recovery_success_streak integer DEFAULT 0 NOT NULL,
+    degradation_count_24h integer DEFAULT 0 NOT NULL,
+    last_degraded_at timestamp with time zone,
+    last_recovered_at timestamp with time zone,
+    last_ramp_at timestamp with time zone,
+    learned_safe_rps numeric(6,3),
+    learned_safe_concurrency integer,
+    paused_task_types text[] DEFAULT '{}'::text[] NOT NULL,
+    success_count_window integer DEFAULT 0 NOT NULL,
+    failure_count_window integer DEFAULT 0 NOT NULL,
+    ewma_latency_ms integer,
+    failure_patterns jsonb DEFAULT '{}'::jsonb NOT NULL,
+    next_probe_at timestamp with time zone,
+    CONSTRAINT importer_lite_source_health_health_check CHECK ((health = ANY (ARRAY['HEALTHY'::text, 'DEGRADED'::text, 'RATE_LIMITED'::text, 'RECOVERING'::text, 'BROKEN'::text, 'DISABLED'::text])))
+);
+
+CREATE TABLE public.importer_recovery_runs (
+    id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
+    trigger_type text NOT NULL,
+    scope jsonb DEFAULT '{}'::jsonb NOT NULL,
+    requested_by uuid,
+    status text DEFAULT 'PENDING'::text NOT NULL,
+    analyzed_count integer DEFAULT 0 NOT NULL,
+    eligible_count integer DEFAULT 0 NOT NULL,
+    dispatched_count integer DEFAULT 0 NOT NULL,
+    closed_resolved_count integer DEFAULT 0 NOT NULL,
+    orphans_requeued_count integer DEFAULT 0 NOT NULL,
+    cross_source_queued_count integer DEFAULT 0 NOT NULL,
+    human_review_count integer DEFAULT 0 NOT NULL,
+    external_blocked_count integer DEFAULT 0 NOT NULL,
+    completed_recovered_count integer DEFAULT 0 NOT NULL,
+    tracked_task_ids uuid[] DEFAULT '{}'::uuid[] NOT NULL,
+    summary jsonb DEFAULT '{}'::jsonb NOT NULL,
+    error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    dispatched_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 

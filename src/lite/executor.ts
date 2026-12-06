@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import { performance } from 'node:perf_hooks';
 import { MAX_IMAGE_BODY_BYTES, readImageBody } from '../core/bounded-body.js';
 import { calculateSha256, inspectImage } from '../storage/media.js';
-import { optimizePageToWebp } from '../storage/webp-optimizer.js';
+import { convertAnimatedWebpToStaticWebp, optimizePageToWebp } from '../storage/webp-optimizer.js';
 import type { StorageProvider } from '../storage/provider.js';
 import type { SourceRegistry } from '../sources/registry.js';
 import { LiteRepository, type UploadReceiptInput, type UploadReservationInput } from './repository.js';
@@ -441,6 +441,12 @@ export class LiteExecutor {
   private onTierChanged?: (source: string) => void;
   private onChapterPublished?: (task: LiteTask, outcome: 'INLINE_PUBLISHED' | 'PUBLISHED') => void;
   private mediocrePreferred = String(process.env.MEDIOCRE_PREFERRED || '').trim().toLowerCase() === 'true';
+  private adaptiveSourceCaps = new Map<string, number>();
+
+  public setAdaptiveSourceCaps(caps: ReadonlyMap<string, number>): void {
+    this.adaptiveSourceCaps = new Map(caps);
+    this.recomputeSourceCapacities();
+  }
 
   public setOnChapterPublished(callback?: (task: LiteTask, outcome: 'INLINE_PUBLISHED' | 'PUBLISHED') => void): void {
     this.onChapterPublished = callback;
@@ -599,7 +605,9 @@ export class LiteExecutor {
 
   private sourceCapacity(source: string): number {
     const baseCap = this.baseSourceCapacity(source);
-    return this.applyWorkConservingExpansion(source, baseCap);
+    const expanded = this.applyWorkConservingExpansion(source, baseCap);
+    const adaptiveCap = this.adaptiveSourceCaps.get(source);
+    return adaptiveCap != null ? Math.max(1, Math.min(expanded, adaptiveCap)) : expanded;
   }
 
   private baseSourceCapacity(source: string): number {
@@ -1350,11 +1358,15 @@ export class LiteExecutor {
       }
       return trackerRank;
     };
+    const failedSourcesList: string[] = Array.isArray((task.checkpoint as any)?.failedSources)
+      ? [...new Set(((task.checkpoint as any).failedSources as unknown[]).map((s) => String(s || '').trim()).filter(Boolean))].slice(-12)
+      : [];
     const selection = selectableChapterSources(
       routeSet,
       { language: String(task.payload.language || 'und'), edition: String(task.payload.edition || 'default') },
       new Date(),
       speedRank,
+      failedSourcesList,
     );
     if (!selection.routes.length) {
       const until = routeSet.map((route) => route.cooldownUntil?.getTime() || 0).filter(Boolean).sort()[0];
@@ -1418,6 +1430,13 @@ export class LiteExecutor {
     }
     let lastError: unknown = null;
     let lastAttemptedSource: string | null = null;
+    const leaseHeartbeat = typeof this.queue.renewLease === 'function'
+      ? setInterval(() => {
+          void this.queue.renewLease(task, workerId, 600).catch(() => {});
+        }, 120_000)
+      : null;
+    leaseHeartbeat?.unref();
+    try {
     // A failed preferred source must not make a canonical chapter wait for a
     // confirmed, healthy alternative.  This loop is bounded by its routes.
     for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
@@ -1510,25 +1529,49 @@ export class LiteExecutor {
           pageManifestHash,
           plannedPageCount: urls.length,
         };
-        const canCoalescePrepare = !legacy
-          && this.queue.checkpoint === LiteRepository.prototype.checkpoint
-          && !('mock' in (this.queue.checkpoint as object));
-        let chapterId: string;
-        if (canCoalescePrepare) {
-          chapterId = await this.prepareFreshChapterImport(task, workerId, checkpointPatch);
-        } else {
-          if (!await this.queue.checkpoint(task, workerId, checkpointPatch)) {
-            throw new Error('LEASE_LOST_BEFORE_MEDIA_STORAGE');
+        if (!await this.queue.checkpoint(task, workerId, checkpointPatch)) {
+          throw new Error('LEASE_LOST_BEFORE_MEDIA_STORAGE');
+        }
+        // Check existing chapter ownership BEFORE downloading/uploading any pages
+        // (B-122), WITHOUT creating a brand-new 0-page orphan draft in `chapters`.
+        const preDisplay = String(task.payload.displayNumber || '0');
+        const preNumeric = numericDisplayValue(preDisplay);
+        const preLanguage = String(task.payload.language || 'und');
+        const preEdition = String(task.payload.edition || 'default');
+        const preKind = String(task.payload.chapterKind || chapterKind({ displayNumber: preDisplay, title: String(task.payload.chapterTitle || '') }));
+        let existingChapterId: string | null = legacy?.chapterId ?? null;
+        if (!existingChapterId && typeof this.db?.query === 'function') {
+          const existingRes = await this.db.query<{ id: string; origin: string | null }>(
+            `SELECT c.id::text AS id, upper(c.origin) AS origin
+               FROM chapters c
+              WHERE c.work_id = $1::uuid
+                AND (
+                  c.id = (SELECT ilc.chapter_id FROM importer_lite_chapters ilc WHERE ilc.work_id = $1::uuid AND ilc.canonical_chapter_key = $2 LIMIT 1)
+                  OR (
+                    COALESCE(c.chapter_kind, 'chapter') = $4
+                    AND COALESCE(c.edition, 'default') = $5
+                    AND lower(COALESCE(c.language, 'und')) = lower($6)
+                    AND (
+                      c.canonical_chapter_key = $2
+                      OR ($3::numeric IS NOT NULL AND c.number = $3::numeric AND (
+                        c.canonical_chapter_key IS NULL OR c.canonical_chapter_key LIKE 'legacy:%' OR btrim(COALESCE(c.display_number,'')) = ''
+                        OR COALESCE(NULLIF(ltrim(lower(btrim(c.display_number)),'0'),''),'0') = COALESCE(NULLIF(ltrim(lower(btrim($7)),'0'),''),'0')
+                      ))
+                    )
+                  )
+                )
+              LIMIT 1`,
+            [task.workId, task.chapterKey, preNumeric, preKind, preEdition, preLanguage, preDisplay],
+          ).catch(() => ({ rows: [] as Array<{ id: string; origin: string | null }> }));
+          const foundExisting = existingRes.rows[0];
+          if (foundExisting) {
+            if (foundExisting.origin && foundExisting.origin !== 'IMPORTER') {
+              throw new Error(`CHAPTER_OWNED_BY_OTHER_ORIGIN: ${foundExisting.origin}`);
+            }
+            existingChapterId = foundExisting.id;
           }
-          chapterId = await this.createOrLoadChapter(task, legacy);
         }
-        // B-122: the canonical identity may resolve to a chapter another origin owns (a Scan draft or a
-        // Scan-published chapter). importer_replace_pages would refuse it only after every page was
-        // downloaded and uploaded, so stop here, before any media work, and do not retry.
-        const owner = await this.db.query<{ origin: string | null }>('SELECT upper(origin) AS origin FROM chapters WHERE id=$1::uuid', [chapterId]);
-        if (owner.rows[0] && owner.rows[0].origin !== 'IMPORTER') {
-          throw new Error(`CHAPTER_OWNED_BY_OTHER_ORIGIN: ${owner.rows[0].origin}`);
-        }
+        let chapterId = existingChapterId ?? canonicalChapterId(String(task.workId), String(task.chapterKey));
         dbPreparationMs = performance.now() - dbPreparationStartedAt;
         let mediaIds: string[];
         const mediaPipelineStartedAt = performance.now();
@@ -1624,17 +1667,25 @@ export class LiteExecutor {
                     error.retryAfter = Number(response.headers.get('retry-after') || 0);
                     throw error;
                   }
-                  const bytes = await readImageBody(response, { signal: transferSignal, reservation });
-                  // MangaFlix omits Content-Length.  Its stream must retain
-                  // the 20 MiB terminal reservation while chunks are being
-                  // assembled, but most completed pages are far smaller.
-                  // Once the exact validated body exists, retain only its
-                  // real bytes through Telegram and durable receipt storage.
-                  // `completeBody` also returns this response's terminal
-                  // headroom, so the next lengthless response keeps its own
-                  // bounded completion guarantee.
-                  reservation.completeBody(bytes.byteLength);
-                  const image = inspectImage(bytes);
+                  let pageBytes = await readImageBody(response, { signal: transferSignal, reservation });
+                  reservation.completeBody(pageBytes.byteLength);
+                  let image: ReturnType<typeof inspectImage>;
+                  try {
+                    image = inspectImage(pageBytes);
+                  } catch (inspectErr: any) {
+                    if (String(inspectErr?.message || '').includes('animadas')) {
+                      const converted = await withTimeout(
+                        convertAnimatedWebpToStaticWebp(pageBytes),
+                        15_000,
+                        'ANIMATED_WEBP_CONVERT_TIMEOUT',
+                      );
+                      pageBytes = Buffer.from(converted.bytes.buffer, converted.bytes.byteOffset, converted.bytes.byteLength);
+                      image = converted.info;
+                    } else {
+                      throw inspectErr;
+                    }
+                  }
+                  const bytes = pageBytes;
                   if (host) this.sourceRateLimiter.recordSuccess(host);
                   const pageElapsedMs = performance.now() - startedAt;
                   telemetryCollector.recordImageDownload(route.source, pageElapsedMs, bytes.length);
@@ -1777,6 +1828,9 @@ export class LiteExecutor {
           throw error;
         }
         await drainDeferredReceipts();
+        // Materialize or reuse `chapters` + `importer_lite_chapters` ONLY after all
+        // Telegram uploads and `media` receipts succeeded, preventing empty 0-page orphan drafts.
+        chapterId = await this.createOrLoadChapter(task, legacy);
         // A media wave is not complete until every Telegram receipt is
         // durably recorded; include that bounded drain in its wall time.
         const mediaPipelineWallMs = performance.now() - mediaPipelineStartedAt;
@@ -1852,17 +1906,23 @@ export class LiteExecutor {
           this.recomputeSourceCapacities();
           this.onTierChanged?.(route.source);
         }
+        if (typeof this.queue.recordSourceSuccess === 'function') {
+          await this.queue.recordSourceSuccess(route.source, originChapterWallMs).catch(() => {});
+        }
         return;
       } catch (error) {
         lastError = error;
+        if (!failedSourcesList.includes(route.source)) {
+          failedSourcesList.push(route.source);
+        }
         const errMessage = String((error as any)?.message || '');
         const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
-        const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA)/.test(errMessage)
+        const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED)/.test(errMessage)
           || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
         const isFallbackableContentOrUploadError =
           !isLeaseLost &&
           hasAlternativeFallback &&
-          /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED)/.test(errMessage);
+          /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|fetch failed|The operation was aborted due to timeout)/.test(errMessage);
         if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
           if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
             succeeded: false,
@@ -1903,23 +1963,28 @@ export class LiteExecutor {
         break;
       } finally { releaseSourcePermit(); }
     }
+    } finally {
+      if (leaseHeartbeat) clearInterval(leaseHeartbeat);
+    }
     const message = String((lastError as Error | null)?.message || 'IMPORT_FAILED');
     const permanent =
-      /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas|access denied \(LICENSED\)/.test(message)
-      || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404)/.test(message) && task.attempts >= 3);
+      /CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|UPLOAD_OUTCOME_UNKNOWN|access denied \(LICENSED\)/.test(message)
+      || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403)/.test(message) && task.attempts >= 3);
     const retryAfter = Number((lastError as SourceFailure | null)?.retryAfter || (lastError as any)?.parameters?.retry_after || 0);
     const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
+    const finalState = permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT';
     const nextRunAtDate = permanent ? undefined : new Date(Date.now() + (retryAfter > 0
       ? (retryAfter + 2) * 1_000
       : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts))));
     await this.queue.finish(task, workerId, {
-      state: permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT', reason: message.slice(0, 500),
+      state: finalState, reason: message.slice(0, 500),
       nextRunAt: nextRunAtDate,
-      ...(lastAttemptedSource
+      ...(lastAttemptedSource || failedSourcesList.length > 0
         ? {
             checkpoint: {
-              lastFailedSource: lastAttemptedSource,
-              ...(is429Like
+              ...(lastAttemptedSource ? { lastFailedSource: lastAttemptedSource } : {}),
+              ...(failedSourcesList.length > 0 ? { failedSources: failedSourcesList.slice(-12) } : {}),
+              ...(is429Like && lastAttemptedSource
                 ? {
                     rateLimitedSource: lastAttemptedSource,
                     ...(nextRunAtDate ? { rateLimitedUntil: nextRunAtDate.toISOString() } : {}),

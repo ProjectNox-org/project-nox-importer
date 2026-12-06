@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { MAX_IMAGE_BODY_BYTES, readImageBody } from '../core/bounded-body.js';
 import { calculateSha256, inspectImage } from '../storage/media.js';
-import { optimizePageToWebp } from '../storage/webp-optimizer.js';
+import { convertAnimatedWebpToStaticWebp, optimizePageToWebp } from '../storage/webp-optimizer.js';
 import { LiteRepository } from './repository.js';
 import { selectableChapterSources } from './source-selector.js';
 import { AsyncSemaphore, SOURCE_CONCURRENCY_LIMITS } from '../core/concurrency.js';
@@ -430,6 +430,11 @@ export class LiteExecutor {
     onTierChanged;
     onChapterPublished;
     mediocrePreferred = String(process.env.MEDIOCRE_PREFERRED || '').trim().toLowerCase() === 'true';
+    adaptiveSourceCaps = new Map();
+    setAdaptiveSourceCaps(caps) {
+        this.adaptiveSourceCaps = new Map(caps);
+        this.recomputeSourceCapacities();
+    }
     setOnChapterPublished(callback) {
         this.onChapterPublished = callback;
     }
@@ -577,7 +582,9 @@ export class LiteExecutor {
     }
     sourceCapacity(source) {
         const baseCap = this.baseSourceCapacity(source);
-        return this.applyWorkConservingExpansion(source, baseCap);
+        const expanded = this.applyWorkConservingExpansion(source, baseCap);
+        const adaptiveCap = this.adaptiveSourceCaps.get(source);
+        return adaptiveCap != null ? Math.max(1, Math.min(expanded, adaptiveCap)) : expanded;
     }
     baseSourceCapacity(source) {
         const sourceLimits = SOURCE_CONCURRENCY_LIMITS[source];
@@ -1310,7 +1317,10 @@ export class LiteExecutor {
             }
             return trackerRank;
         };
-        const selection = selectableChapterSources(routeSet, { language: String(task.payload.language || 'und'), edition: String(task.payload.edition || 'default') }, new Date(), speedRank);
+        const failedSourcesList = Array.isArray(task.checkpoint?.failedSources)
+            ? [...new Set(task.checkpoint.failedSources.map((s) => String(s || '').trim()).filter(Boolean))].slice(-12)
+            : [];
+        const selection = selectableChapterSources(routeSet, { language: String(task.payload.language || 'und'), edition: String(task.payload.edition || 'default') }, new Date(), speedRank, failedSourcesList);
         if (!selection.routes.length) {
             const until = routeSet.map((route) => route.cooldownUntil?.getTime() || 0).filter(Boolean).sort()[0];
             const primarySource = routeSet[0]?.source ?? null;
@@ -1376,481 +1386,87 @@ export class LiteExecutor {
         }
         let lastError = null;
         let lastAttemptedSource = null;
-        // A failed preferred source must not make a canonical chapter wait for a
-        // confirmed, healthy alternative.  This loop is bounded by its routes.
-        for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
-            const route = routes[routeIdx];
-            lastAttemptedSource = route.source;
-            const hasAlternativeFallback = routeIdx + 1 < routes.length;
-            const routeAttemptStartedAt = performance.now();
-            let sourcePermitWaitMs = 0;
-            let sourceFetchMs = 0;
-            let dbPreparationMs = 0;
-            let pageDownloadDemandMs = 0;
-            let encodeDemandMs = 0;
-            let telegramUploadDemandMs = 0;
-            let rateLimitWaitMs = 0;
-            let totalBytes = 0;
-            let persistedDuringAttempt = false;
-            let manifestResetAttempted = false;
-            this.onRouteSelected?.(task.id, route.source);
-            const adapter = this.registry.get(route.source);
-            if (!adapter) {
-                lastError = new Error('SOURCE_ADAPTER_UNAVAILABLE');
-                continue;
-            }
-            if (adapter.isChapterOwnedByWork && (!route.sourceWorkId || !adapter.isChapterOwnedByWork(route.sourceWorkId, route.sourceChapterId))) {
-                lastError = new Error('SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED');
-                continue;
-            }
-            // A hot source must not keep a worker parked when the bounded runtime
-            // sample has a healthy alternative ready. Normal work remains a durable
-            // yield; one STAFF/P0 task instead reserves the next source slot.
-            const sourcePermit = await this.acquireSourcePermit(task, workerId, route.source, hasAlternativeFallback);
-            if (!sourcePermit) {
-                if (hasAlternativeFallback) {
-                    lastError = new Error(`SOURCE_CAPACITY_SATURATED:${route.source}`);
+        const leaseHeartbeat = typeof this.queue.renewLease === 'function'
+            ? setInterval(() => {
+                void this.queue.renewLease(task, workerId, 600).catch(() => { });
+            }, 120_000)
+            : null;
+        leaseHeartbeat?.unref();
+        try {
+            // A failed preferred source must not make a canonical chapter wait for a
+            // confirmed, healthy alternative.  This loop is bounded by its routes.
+            for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
+                const route = routes[routeIdx];
+                lastAttemptedSource = route.source;
+                const hasAlternativeFallback = routeIdx + 1 < routes.length;
+                const routeAttemptStartedAt = performance.now();
+                let sourcePermitWaitMs = 0;
+                let sourceFetchMs = 0;
+                let dbPreparationMs = 0;
+                let pageDownloadDemandMs = 0;
+                let encodeDemandMs = 0;
+                let telegramUploadDemandMs = 0;
+                let rateLimitWaitMs = 0;
+                let totalBytes = 0;
+                let persistedDuringAttempt = false;
+                let manifestResetAttempted = false;
+                this.onRouteSelected?.(task.id, route.source);
+                const adapter = this.registry.get(route.source);
+                if (!adapter) {
+                    lastError = new Error('SOURCE_ADAPTER_UNAVAILABLE');
                     continue;
                 }
-                return;
-            }
-            const { release: releaseSourcePermit } = sourcePermit;
-            sourcePermitWaitMs = sourcePermit.waitMs;
-            try {
-                // Telegram has accepted these pages, but their durable receipts still
-                // need the small YSQL pool. Do not make every page worker idle behind
-                // that write: queue the scalar receipt, continue the bounded wave,
-                // and drain every receipt before the chapter can advance. A crash in
-                // this interval leaves its pre-Telegram intent durable and recovery
-                // treats the result as UNKNOWN rather than sending the page again.
-                const deferredReceipts = [];
-                const drainDeferredReceipts = async () => {
-                    const settled = await Promise.allSettled(deferredReceipts);
-                    const rejected = settled.find((result) => result.status === 'rejected');
-                    if (rejected)
-                        throw rejected.reason;
-                };
-                let urls;
+                if (adapter.isChapterOwnedByWork && (!route.sourceWorkId || !adapter.isChapterOwnedByWork(route.sourceWorkId, route.sourceChapterId))) {
+                    lastError = new Error('SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED');
+                    continue;
+                }
+                // A hot source must not keep a worker parked when the bounded runtime
+                // sample has a healthy alternative ready. Normal work remains a durable
+                // yield; one STAFF/P0 task instead reserves the next source slot.
+                const sourcePermit = await this.acquireSourcePermit(task, workerId, route.source, hasAlternativeFallback);
+                if (!sourcePermit) {
+                    if (hasAlternativeFallback) {
+                        lastError = new Error(`SOURCE_CAPACITY_SATURATED:${route.source}`);
+                        continue;
+                    }
+                    return;
+                }
+                const { release: releaseSourcePermit } = sourcePermit;
+                sourcePermitWaitMs = sourcePermit.waitMs;
                 try {
-                    const sourceFetchStartedAt = performance.now();
-                    urls = await withTimeout(adapter.fetchChapterPages(route.sourceChapterId, Number(task.payload.displayNumber)), this.chapterManifestTimeoutMs, 'CHAPTER_MANIFEST_TIMEOUT');
-                    sourceFetchMs = performance.now() - sourceFetchStartedAt;
-                    if (!urls.length || urls.length > 1000)
-                        throw new Error('INVALID_PAGE_MANIFEST');
-                }
-                catch (error) {
-                    throw sourceFailure(error);
-                }
-                const pageManifestHash = calculateSha256(Buffer.from(JSON.stringify(urls)));
-                const previousManifestHash = typeof task.checkpoint.pageManifestHash === 'string' ? task.checkpoint.pageManifestHash : null;
-                if (effectiveHasPersistedUpload && previousManifestHash && previousManifestHash !== pageManifestHash) {
-                    // Rotating CDN tokens or chapter republishes can change manifest URLs between retries.
-                    // Purge partial uploads first and restart cleanly from page 0 so mixed-edition bytes are impossible.
-                    if (!manifestResetAttempted && typeof this.queue.clearPartialUploadForFallback === 'function') {
-                        manifestResetAttempted = true;
-                        await this.queue.clearPartialUploadForFallback(task.id, route.source, 'SOURCE_PAGE_MANIFEST_CHANGED_CLEAN_RESTART');
-                        effectiveHasPersistedUpload = false;
-                        uploadReceipts.clear();
-                        if (task.checkpoint && typeof task.checkpoint === 'object') {
-                            delete task.checkpoint.selectedSource;
-                            delete task.checkpoint.sourceChapterId;
-                            delete task.checkpoint.pageManifestHash;
-                            delete task.checkpoint.plannedPageCount;
-                        }
-                    }
-                    else {
-                        throw new Error('SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE');
-                    }
-                }
-                // Persist the chosen source and manifest before storing page bytes.
-                // From this point a partial chapter can only resume from the exact
-                // same route; otherwise a valid alternative could create a mixed
-                // edition without any detectable corruption.
-                const dbPreparationStartedAt = performance.now();
-                const checkpointPatch = {
-                    selectedSource: route.source,
-                    sourceChapterId: route.sourceChapterId,
-                    pageManifestHash,
-                    plannedPageCount: urls.length,
-                };
-                const canCoalescePrepare = !legacy
-                    && this.queue.checkpoint === LiteRepository.prototype.checkpoint
-                    && !('mock' in this.queue.checkpoint);
-                let chapterId;
-                if (canCoalescePrepare) {
-                    chapterId = await this.prepareFreshChapterImport(task, workerId, checkpointPatch);
-                }
-                else {
-                    if (!await this.queue.checkpoint(task, workerId, checkpointPatch)) {
-                        throw new Error('LEASE_LOST_BEFORE_MEDIA_STORAGE');
-                    }
-                    chapterId = await this.createOrLoadChapter(task, legacy);
-                }
-                // B-122: the canonical identity may resolve to a chapter another origin owns (a Scan draft or a
-                // Scan-published chapter). importer_replace_pages would refuse it only after every page was
-                // downloaded and uploaded, so stop here, before any media work, and do not retry.
-                const owner = await this.db.query('SELECT upper(origin) AS origin FROM chapters WHERE id=$1::uuid', [chapterId]);
-                if (owner.rows[0] && owner.rows[0].origin !== 'IMPORTER') {
-                    throw new Error(`CHAPTER_OWNED_BY_OTHER_ORIGIN: ${owner.rows[0].origin}`);
-                }
-                dbPreparationMs = performance.now() - dbPreparationStartedAt;
-                let mediaIds;
-                const mediaPipelineStartedAt = performance.now();
-                try {
-                    mediaIds = await mapBounded(urls, this.getPageConcurrencyForSource(route.source, urls.length), async (url, index) => {
-                        const position = index + 1;
-                        const receipt = uploadReceipts.get(position);
-                        if (receipt?.state === 'PERSISTED' && receipt.storageReady === true && Number(receipt.bytes) > 0 &&
-                            String(receipt.mime || '').startsWith('image/') && receipt.mediaSha256 === receipt.sha256)
-                            return receipt.mediaId;
-                        if (receipt?.state === 'UNKNOWN')
-                            throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                        const host = hostFor(url);
-                        // A count permit owns only the active HTTP body/validation phase.
-                        // Reserve bounded room before taking the global request slot. A
-                        // provider can omit Content-Length (MangaFlix does in production),
-                        // and waiting for bytes after its headers had arrived previously
-                        // stranded global request permits on non-reading responses. The
-                        // one-MiB initial reservation is upgraded by readImageBody before
-                        // an oversized chunk is accepted, with the same 20-MiB terminal
-                        // headroom as the former header-first admission.
-                        // Do not spend the origin transfer timeout while this page is
-                        // waiting for our own rate, byte, body, or global-download gates.
-                        // Under a full media wave that made a healthy source look slow and
-                        // incorrectly degraded it after the shared queue delay.
-                        const admissionController = new AbortController();
-                        const admissionTimer = setTimeout(() => {
-                            admissionController.abort(new PageAdmissionTimeoutError());
-                        }, this.pageAdmissionTimeoutMs);
-                        let transferStarted = false;
-                        let pageBufferHeld = false;
-                        const releasePageBuffer = () => {
-                            if (!pageBufferHeld)
-                                return;
-                            pageBufferHeld = false;
-                            this.bufferedPages.release();
-                        };
-                        // A holder keeps the pre-admitted reservation visible to the outer
-                        // cleanup through download, upload, and receipt persistence.
-                        const byteReservation = { value: null };
-                        try {
-                            let downloaded;
-                            try {
-                                if (host) {
-                                    const rateLimitStartedAt = performance.now();
-                                    await this.sourceRateLimiter.acquire(host, admissionController.signal);
-                                    rateLimitWaitMs += performance.now() - rateLimitStartedAt;
-                                }
-                                const initialReservationBytes = unknownPageInitialReservationBytes(this.pageBytes.capacityBytes);
-                                // In production, 99.5% of pages are <= 3.68 MiB (p50: 0.29 MiB, avg: 0.49 MiB).
-                                // Reserving a 1 MiB virtual headroom ensures that unknown-length responses
-                                // can stream safely while preventing virtual over-reservation from blocking
-                                // concurrent page admissions.
-                                const completionHeadroomBytes = Math.min(1 * 1024 * 1024, MAX_IMAGE_BODY_BYTES - initialReservationBytes);
-                                const reservation = await this.pageBytes.reserve(initialReservationBytes, admissionController.signal, { completionHeadroomBytes });
-                                byteReservation.value = reservation;
-                                // A task awaiting page bytes owns neither a global HTTP slot
-                                // nor a page-body count permit. Once admitted, the count gate
-                                // still bounds active response bodies independently of uploads.
-                                await this.bufferedPages.acquire(admissionController.signal);
-                                pageBufferHeld = true;
-                                downloaded = await this.downloads.runExclusive(async () => {
-                                    // The shared download permit is the boundary between local
-                                    // admission and the real origin operation.  Clear the local
-                                    // queue deadline before starting the source transfer timer.
-                                    admissionController.signal.throwIfAborted();
-                                    transferStarted = true;
-                                    clearTimeout(admissionTimer);
-                                    const transferSignal = AbortSignal.timeout(this.pageTransferTimeoutMs);
-                                    const startedAt = performance.now();
-                                    telemetryCollector.trackActiveDownload(1);
-                                    try {
-                                        const adapterHeaders = adapter.getImageHeaders
-                                            ? await withTimeout(Promise.resolve(adapter.getImageHeaders(url)), 8_000, 'IMAGE_HEADERS_TIMEOUT').catch(() => undefined)
-                                            : undefined;
-                                        const imageHeaders = {
-                                            Referer: adapter.baseUrl ? `${adapter.baseUrl}/` : (host ? `https://${host}/` : ''),
-                                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-                                            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-                                            'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-                                            ...(adapterHeaders || {}),
-                                        };
-                                        const response = await fetch(url, { headers: imageHeaders, signal: transferSignal });
-                                        if (!response.ok) {
-                                            void response.body?.cancel().catch(() => { });
-                                            if (response.status === 429 && host)
-                                                this.sourceRateLimiter.handle429(host, response.headers.get('retry-after'));
-                                            const error = sourceFailure(new Error(`PAGE_HTTP_${response.status}`));
-                                            error.retryAfter = Number(response.headers.get('retry-after') || 0);
-                                            throw error;
-                                        }
-                                        const bytes = await readImageBody(response, { signal: transferSignal, reservation });
-                                        // MangaFlix omits Content-Length.  Its stream must retain
-                                        // the 20 MiB terminal reservation while chunks are being
-                                        // assembled, but most completed pages are far smaller.
-                                        // Once the exact validated body exists, retain only its
-                                        // real bytes through Telegram and durable receipt storage.
-                                        // `completeBody` also returns this response's terminal
-                                        // headroom, so the next lengthless response keeps its own
-                                        // bounded completion guarantee.
-                                        reservation.completeBody(bytes.byteLength);
-                                        const image = inspectImage(bytes);
-                                        if (host)
-                                            this.sourceRateLimiter.recordSuccess(host);
-                                        const pageElapsedMs = performance.now() - startedAt;
-                                        telemetryCollector.recordImageDownload(route.source, pageElapsedMs, bytes.length);
-                                        if (this.performanceTracker?.recordPageDownload(route.source, pageElapsedMs, bytes.length)) {
-                                            this.recomputeSourceCapacities();
-                                            this.onTierChanged?.(route.source);
-                                        }
-                                        return { bytes, image };
-                                    }
-                                    finally {
-                                        pageDownloadDemandMs += performance.now() - startedAt;
-                                        telemetryCollector.trackActiveDownload(-1);
-                                    }
-                                }, admissionController.signal);
-                            }
-                            catch (error) {
-                                if (!transferStarted && admissionController.signal.aborted) {
-                                    const reason = admissionController.signal.reason;
-                                    throw reason instanceof PageAdmissionTimeoutError ? reason : new PageAdmissionTimeoutError();
-                                }
-                                throw sourceFailure(error);
-                            }
-                            finally {
-                                clearTimeout(admissionTimer);
-                            }
-                            let { bytes, image } = downloaded;
-                            const preSha = calculateSha256(bytes);
-                            if (urls.length === 1 && KNOWN_PLACEHOLDER_HASHES.has(preSha)) {
-                                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
-                            }
-                            try {
-                                const opt = await withTimeout(optimizePageToWebp(bytes, { pageCount: urls.length }), 15_000, 'WEBP_OPTIMIZE_TIMEOUT');
-                                encodeDemandMs += opt.encodeMs;
-                                bytes = opt.bytes;
-                                image = opt.info;
-                            }
-                            catch {
-                                // Preserve pre-validated bytes on timeout or minimal synthetic fixtures so pageBufferLimiter never deadlocks
-                            }
-                            totalBytes += bytes.byteLength;
-                            const sha256 = calculateSha256(bytes);
-                            // The page body has finished its only count-bound phase: HTTP
-                            // read and image validation.  It remains fully byte-reserved
-                            // until its receipt is durable, so a slow pre-upload intent
-                            // cannot raise retained media beyond PageByteBudget.  Releasing
-                            // the count permit here prevents a contended YSQL reservation
-                            // batch from idling unrelated page downloads behind a body that
-                            // is no longer being read.
-                            releasePageBuffer();
-                            const reserved = await this.reservationBatcher.reserve({ taskId: task.id, pagePosition: position, sha256 });
-                            if (reserved.state === 'PERSISTED') {
-                                persistedDuringAttempt = true;
-                                return reserved.mediaId;
-                            }
-                            if (reserved.state === 'UNKNOWN')
-                                throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                            try {
-                                const uploadStartedAt = performance.now();
-                                telemetryCollector.trackActiveTelegramUpload(1);
-                                let providerKey;
-                                try {
-                                    const uploadSignal = AbortSignal.timeout(65_000);
-                                    providerKey = await this.storage.upload(bytes, image.mime, reserved.mediaId, chapterId, uploadSignal);
-                                    telemetryCollector.recordTelegramUpload(performance.now() - uploadStartedAt, bytes.length);
-                                }
-                                finally {
-                                    telegramUploadDemandMs += performance.now() - uploadStartedAt;
-                                    telemetryCollector.trackActiveTelegramUpload(-1);
-                                }
-                                // Once the image payload has been durably accepted by Telegram,
-                                // the raw bytes in memory are no longer needed. Release the byte
-                                // reservation immediately so other awaiting pages can begin downloading
-                                // without waiting for the database receipt batch to flush.
-                                byteReservation.value?.release();
-                                byteReservation.value = null;
-                                const pageByteLength = bytes.length;
-                                const pageMime = image.mime;
-                                const pageWidth = image.width;
-                                const pageHeight = image.height;
-                                // Eagerly release memory references so V8 GC can collect the raw image buffer immediately
-                                bytes = null;
-                                downloaded.bytes = null;
-                                image.data = null;
-                                const receipt = this.receiptBatcher.persist({
-                                    taskId: task.id, pagePosition: position, mediaId: reserved.mediaId, sha256,
-                                    bytes: pageByteLength, mime: pageMime, width: pageWidth, height: pageHeight, providerKey,
-                                    botReference: this.storage.getLastBotReference?.(reserved.mediaId) || null,
-                                    shardId: this.storage.getLastShardId?.(reserved.mediaId) || null,
-                                    channelId: this.storage.getLastChannelId?.(reserved.mediaId) || null, createdBy: this.importerUserId,
-                                    messageId: this.storage.getLastMessageId?.(reserved.mediaId) || null,
-                                }).catch(async (error) => {
-                                    await this.queue.checkpoint(task, workerId, {
-                                        lastUploadFailure: {
-                                            position, phase: 'RECEIPT_PERSISTENCE', class: uploadFailureClass(error), at: new Date().toISOString(),
-                                        },
-                                    });
-                                    await this.queue.markUploadUnknown(task.id, position);
-                                    throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                                });
-                                // A rejected promise can happen while sibling page work is
-                                // still running. Attach a no-op handler now; the durable
-                                // drain below remains the authority that propagates it.
-                                void receipt.catch(() => { });
-                                persistedDuringAttempt = true;
-                                deferredReceipts.push(receipt);
-                                return reserved.mediaId;
-                            }
-                            catch (error) {
-                                // A confirmed Telegram success followed by a DB failure is
-                                // ambiguous. Network failures without an explicit Telegram HTTP
-                                // rejection are ambiguous too: a response can be lost after the
-                                // server accepted the upload. Only known HTTP rejections (notably
-                                // 429) may retry with the reserved media ID.
-                                if (!error?.statusCode) {
-                                    // UNKNOWN is intentionally terminal for this page: retain a
-                                    // redacted, durable stage/class so production can distinguish
-                                    // Telegram transport from post-upload receipt persistence
-                                    // without logging provider responses or credentials.
-                                    await this.queue.checkpoint(task, workerId, {
-                                        lastUploadFailure: {
-                                            position,
-                                            phase: 'TELEGRAM_TRANSPORT',
-                                            class: uploadFailureClass(error),
-                                            at: new Date().toISOString(),
-                                        },
-                                    });
-                                    await this.queue.markUploadUnknown(task.id, position);
-                                    throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                                }
-                                await this.queue.markUploadRetryable(task.id, position);
-                                throw error;
-                            }
-                        }
-                        finally {
-                            byteReservation.value?.release();
-                            releasePageBuffer();
-                        }
-                    });
-                }
-                catch (error) {
-                    // Do not let source fallback inspect an incomplete durable receipt
-                    // wave. If a receipt failed, its UNKNOWN fence is more important
-                    // than the source error that happened alongside it.
+                    // Telegram has accepted these pages, but their durable receipts still
+                    // need the small YSQL pool. Do not make every page worker idle behind
+                    // that write: queue the scalar receipt, continue the bounded wave,
+                    // and drain every receipt before the chapter can advance. A crash in
+                    // this interval leaves its pre-Telegram intent durable and recovery
+                    // treats the result as UNKNOWN rather than sending the page again.
+                    const deferredReceipts = [];
+                    const drainDeferredReceipts = async () => {
+                        const settled = await Promise.allSettled(deferredReceipts);
+                        const rejected = settled.find((result) => result.status === 'rejected');
+                        if (rejected)
+                            throw rejected.reason;
+                    };
+                    let urls;
                     try {
-                        await drainDeferredReceipts();
+                        const sourceFetchStartedAt = performance.now();
+                        urls = await withTimeout(adapter.fetchChapterPages(route.sourceChapterId, Number(task.payload.displayNumber)), this.chapterManifestTimeoutMs, 'CHAPTER_MANIFEST_TIMEOUT');
+                        sourceFetchMs = performance.now() - sourceFetchStartedAt;
+                        if (!urls.length || urls.length > 1000)
+                            throw new Error('INVALID_PAGE_MANIFEST');
                     }
-                    catch (receiptError) {
-                        throw receiptError;
+                    catch (error) {
+                        throw sourceFailure(error);
                     }
-                    throw error;
-                }
-                await drainDeferredReceipts();
-                // A media wave is not complete until every Telegram receipt is
-                // durably recorded; include that bounded drain in its wall time.
-                const mediaPipelineWallMs = performance.now() - mediaPipelineStartedAt;
-                const dbPublishStartedAt = performance.now();
-                const completionPayload = {
-                    chapterId,
-                    mediaIds,
-                    pageCount: urls.length,
-                    selectedSource: route.source,
-                    mediaStoredAt: new Date().toISOString(),
-                };
-                const canInlinePublish = options?.inlinePublish === true
-                    && typeof this.queue.completeImportAndPublish === 'function'
-                    && this.queue.completeImportAndEnqueuePublish === LiteRepository.prototype.completeImportAndEnqueuePublish
-                    && !('mock' in this.queue.completeImportAndEnqueuePublish);
-                const completed = canInlinePublish
-                    ? await this.queue.completeImportAndPublish(task, workerId, completionPayload, task.priority === 'P0' || task.priority === 'STAFF')
-                    : await this.queue.completeImportAndEnqueuePublish(task, workerId, completionPayload);
-                if (!completed)
-                    throw new Error('LEASE_LOST_AFTER_MEDIA_STORAGE');
-                if (canInlinePublish) {
-                    this.onChapterPublished?.(task, 'INLINE_PUBLISHED');
-                }
-                const dbPublishMs = performance.now() - dbPublishStartedAt;
-                const routeDurationMs = performance.now() - routeAttemptStartedAt;
-                const priorAttemptMs = Math.max(0, (performance.now() - taskStartedAt) - routeDurationMs - routeLookupMs);
-                const accountedMs = routeLookupMs + sourceFetchMs + mediaPipelineWallMs + dbPreparationMs + dbPublishMs + sourcePermitWaitMs;
-                telemetryCollector.recordChapterMetric({
-                    jobId: task.id,
-                    source: route.source,
-                    chapterNumber: Number.isFinite(Number(task.payload.displayNumber)) ? Number(task.payload.displayNumber) : 0,
-                    pageCount: urls.length,
-                    totalBytes,
-                    totalDurationMs: Math.round(routeDurationMs + routeLookupMs),
-                    totalSlotOccupancyMs: Math.round(performance.now() - taskStartedAt),
-                    claim_acquire_ms: 0,
-                    mutex_wait_ms: Math.round(priorAttemptMs),
-                    claim_db_ms: 0,
-                    metadata_load_ms: 0,
-                    source_fetch_ms: Math.round(sourceFetchMs),
-                    page_resolution_ms: Math.round(routeLookupMs),
-                    download_ms: Math.round(pageDownloadDemandMs),
-                    encode_ms: Math.round(encodeDemandMs),
-                    telegram_upload_ms: Math.round(telegramUploadDemandMs),
-                    media_pipeline_wall_ms: Math.round(mediaPipelineWallMs),
-                    db_wait_ms: 0,
-                    db_publish_ms: Math.round(dbPreparationMs + dbPublishMs),
-                    rate_limit_wait_ms: Math.round(rateLimitWaitMs),
-                    semaphore_wait_ms: Math.round(sourcePermitWaitMs),
-                    other_wait_ms: Math.max(0, Math.round(routeDurationMs + routeLookupMs - accountedMs)),
-                    timestamp: new Date().toISOString(),
-                });
-                const effectiveWaveConcurrency = this.getPageConcurrencyForSource(route.source, urls.length);
-                const estimatedWaveCount = urls.length > 0
-                    ? Math.max(1, Math.ceil(urls.length / Math.max(1, effectiveWaveConcurrency)))
-                    : 0;
-                const originChapterWallMs = Math.max(250, sourceFetchMs
-                    + rateLimitWaitMs
-                    + (urls.length > 0 ? (pageDownloadDemandMs / urls.length) * estimatedWaveCount : 0));
-                if (this.performanceTracker?.recordChapterOutcome(route.source, {
-                    succeeded: true,
-                    durationMs: originChapterWallMs,
-                    pageCount: urls.length,
-                    totalBytes,
-                })) {
-                    this.recomputeSourceCapacities();
-                    this.onTierChanged?.(route.source);
-                }
-                return;
-            }
-            catch (error) {
-                lastError = error;
-                const errMessage = String(error?.message || '');
-                const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
-                const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA)/.test(errMessage)
-                    || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
-                const isFallbackableContentOrUploadError = !isLeaseLost &&
-                    hasAlternativeFallback &&
-                    /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED)/.test(errMessage);
-                if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
-                    if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
-                        succeeded: false,
-                        durationMs: performance.now() - taskStartedAt,
-                        pageCount: 0,
-                        totalBytes,
-                    })) {
-                        this.recomputeSourceCapacities();
-                        this.onTierChanged?.(route.source);
-                    }
-                    // Single-chapter 404/manifest/image-format defects must trigger fallback without poisoning source health for P1 focus.
-                    if (!isContentDefect) {
-                        await this.queue.recordSourceFailure(route.source, error);
-                    }
-                    const shouldCheckReceipts = effectiveHasPersistedUpload
-                        || persistedDuringAttempt
-                        || (typeof this.queue.uploadReceipts === 'function' && 'mock' in this.queue.uploadReceipts);
-                    const anyPersisted = shouldCheckReceipts
-                        && [...(await this.queue.uploadReceipts(task.id)).values()].some((receipt) => receipt.state === 'PERSISTED');
-                    if (anyPersisted) {
-                        if (hasAlternativeFallback && typeof this.queue.clearPartialUploadForFallback === 'function') {
-                            await this.queue.clearPartialUploadForFallback(task.id, route.source, errMessage);
+                    const pageManifestHash = calculateSha256(Buffer.from(JSON.stringify(urls)));
+                    const previousManifestHash = typeof task.checkpoint.pageManifestHash === 'string' ? task.checkpoint.pageManifestHash : null;
+                    if (effectiveHasPersistedUpload && previousManifestHash && previousManifestHash !== pageManifestHash) {
+                        // Rotating CDN tokens or chapter republishes can change manifest URLs between retries.
+                        // Purge partial uploads first and restart cleanly from page 0 so mixed-edition bytes are impossible.
+                        if (!manifestResetAttempted && typeof this.queue.clearPartialUploadForFallback === 'function') {
+                            manifestResetAttempted = true;
+                            await this.queue.clearPartialUploadForFallback(task.id, route.source, 'SOURCE_PAGE_MANIFEST_CHANGED_CLEAN_RESTART');
                             effectiveHasPersistedUpload = false;
-                            persistedDuringAttempt = false;
                             uploadReceipts.clear();
                             if (task.checkpoint && typeof task.checkpoint === 'object') {
                                 delete task.checkpoint.selectedSource;
@@ -1858,34 +1474,477 @@ export class LiteExecutor {
                                 delete task.checkpoint.pageManifestHash;
                                 delete task.checkpoint.plannedPageCount;
                             }
-                            continue;
                         }
-                        break;
+                        else {
+                            throw new Error('SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE');
+                        }
                     }
-                    continue;
+                    // Persist the chosen source and manifest before storing page bytes.
+                    // From this point a partial chapter can only resume from the exact
+                    // same route; otherwise a valid alternative could create a mixed
+                    // edition without any detectable corruption.
+                    const dbPreparationStartedAt = performance.now();
+                    const checkpointPatch = {
+                        selectedSource: route.source,
+                        sourceChapterId: route.sourceChapterId,
+                        pageManifestHash,
+                        plannedPageCount: urls.length,
+                    };
+                    if (!await this.queue.checkpoint(task, workerId, checkpointPatch)) {
+                        throw new Error('LEASE_LOST_BEFORE_MEDIA_STORAGE');
+                    }
+                    // Check existing chapter ownership BEFORE downloading/uploading any pages
+                    // (B-122), WITHOUT creating a brand-new 0-page orphan draft in `chapters`.
+                    const preDisplay = String(task.payload.displayNumber || '0');
+                    const preNumeric = numericDisplayValue(preDisplay);
+                    const preLanguage = String(task.payload.language || 'und');
+                    const preEdition = String(task.payload.edition || 'default');
+                    const preKind = String(task.payload.chapterKind || chapterKind({ displayNumber: preDisplay, title: String(task.payload.chapterTitle || '') }));
+                    let existingChapterId = legacy?.chapterId ?? null;
+                    if (!existingChapterId && typeof this.db?.query === 'function') {
+                        const existingRes = await this.db.query(`SELECT c.id::text AS id, upper(c.origin) AS origin
+               FROM chapters c
+              WHERE c.work_id = $1::uuid
+                AND (
+                  c.id = (SELECT ilc.chapter_id FROM importer_lite_chapters ilc WHERE ilc.work_id = $1::uuid AND ilc.canonical_chapter_key = $2 LIMIT 1)
+                  OR (
+                    COALESCE(c.chapter_kind, 'chapter') = $4
+                    AND COALESCE(c.edition, 'default') = $5
+                    AND lower(COALESCE(c.language, 'und')) = lower($6)
+                    AND (
+                      c.canonical_chapter_key = $2
+                      OR ($3::numeric IS NOT NULL AND c.number = $3::numeric AND (
+                        c.canonical_chapter_key IS NULL OR c.canonical_chapter_key LIKE 'legacy:%' OR btrim(COALESCE(c.display_number,'')) = ''
+                        OR COALESCE(NULLIF(ltrim(lower(btrim(c.display_number)),'0'),''),'0') = COALESCE(NULLIF(ltrim(lower(btrim($7)),'0'),''),'0')
+                      ))
+                    )
+                  )
+                )
+              LIMIT 1`, [task.workId, task.chapterKey, preNumeric, preKind, preEdition, preLanguage, preDisplay]).catch(() => ({ rows: [] }));
+                        const foundExisting = existingRes.rows[0];
+                        if (foundExisting) {
+                            if (foundExisting.origin && foundExisting.origin !== 'IMPORTER') {
+                                throw new Error(`CHAPTER_OWNED_BY_OTHER_ORIGIN: ${foundExisting.origin}`);
+                            }
+                            existingChapterId = foundExisting.id;
+                        }
+                    }
+                    let chapterId = existingChapterId ?? canonicalChapterId(String(task.workId), String(task.chapterKey));
+                    dbPreparationMs = performance.now() - dbPreparationStartedAt;
+                    let mediaIds;
+                    const mediaPipelineStartedAt = performance.now();
+                    try {
+                        mediaIds = await mapBounded(urls, this.getPageConcurrencyForSource(route.source, urls.length), async (url, index) => {
+                            const position = index + 1;
+                            const receipt = uploadReceipts.get(position);
+                            if (receipt?.state === 'PERSISTED' && receipt.storageReady === true && Number(receipt.bytes) > 0 &&
+                                String(receipt.mime || '').startsWith('image/') && receipt.mediaSha256 === receipt.sha256)
+                                return receipt.mediaId;
+                            if (receipt?.state === 'UNKNOWN')
+                                throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                            const host = hostFor(url);
+                            // A count permit owns only the active HTTP body/validation phase.
+                            // Reserve bounded room before taking the global request slot. A
+                            // provider can omit Content-Length (MangaFlix does in production),
+                            // and waiting for bytes after its headers had arrived previously
+                            // stranded global request permits on non-reading responses. The
+                            // one-MiB initial reservation is upgraded by readImageBody before
+                            // an oversized chunk is accepted, with the same 20-MiB terminal
+                            // headroom as the former header-first admission.
+                            // Do not spend the origin transfer timeout while this page is
+                            // waiting for our own rate, byte, body, or global-download gates.
+                            // Under a full media wave that made a healthy source look slow and
+                            // incorrectly degraded it after the shared queue delay.
+                            const admissionController = new AbortController();
+                            const admissionTimer = setTimeout(() => {
+                                admissionController.abort(new PageAdmissionTimeoutError());
+                            }, this.pageAdmissionTimeoutMs);
+                            let transferStarted = false;
+                            let pageBufferHeld = false;
+                            const releasePageBuffer = () => {
+                                if (!pageBufferHeld)
+                                    return;
+                                pageBufferHeld = false;
+                                this.bufferedPages.release();
+                            };
+                            // A holder keeps the pre-admitted reservation visible to the outer
+                            // cleanup through download, upload, and receipt persistence.
+                            const byteReservation = { value: null };
+                            try {
+                                let downloaded;
+                                try {
+                                    if (host) {
+                                        const rateLimitStartedAt = performance.now();
+                                        await this.sourceRateLimiter.acquire(host, admissionController.signal);
+                                        rateLimitWaitMs += performance.now() - rateLimitStartedAt;
+                                    }
+                                    const initialReservationBytes = unknownPageInitialReservationBytes(this.pageBytes.capacityBytes);
+                                    // In production, 99.5% of pages are <= 3.68 MiB (p50: 0.29 MiB, avg: 0.49 MiB).
+                                    // Reserving a 1 MiB virtual headroom ensures that unknown-length responses
+                                    // can stream safely while preventing virtual over-reservation from blocking
+                                    // concurrent page admissions.
+                                    const completionHeadroomBytes = Math.min(1 * 1024 * 1024, MAX_IMAGE_BODY_BYTES - initialReservationBytes);
+                                    const reservation = await this.pageBytes.reserve(initialReservationBytes, admissionController.signal, { completionHeadroomBytes });
+                                    byteReservation.value = reservation;
+                                    // A task awaiting page bytes owns neither a global HTTP slot
+                                    // nor a page-body count permit. Once admitted, the count gate
+                                    // still bounds active response bodies independently of uploads.
+                                    await this.bufferedPages.acquire(admissionController.signal);
+                                    pageBufferHeld = true;
+                                    downloaded = await this.downloads.runExclusive(async () => {
+                                        // The shared download permit is the boundary between local
+                                        // admission and the real origin operation.  Clear the local
+                                        // queue deadline before starting the source transfer timer.
+                                        admissionController.signal.throwIfAborted();
+                                        transferStarted = true;
+                                        clearTimeout(admissionTimer);
+                                        const transferSignal = AbortSignal.timeout(this.pageTransferTimeoutMs);
+                                        const startedAt = performance.now();
+                                        telemetryCollector.trackActiveDownload(1);
+                                        try {
+                                            const adapterHeaders = adapter.getImageHeaders
+                                                ? await withTimeout(Promise.resolve(adapter.getImageHeaders(url)), 8_000, 'IMAGE_HEADERS_TIMEOUT').catch(() => undefined)
+                                                : undefined;
+                                            const imageHeaders = {
+                                                Referer: adapter.baseUrl ? `${adapter.baseUrl}/` : (host ? `https://${host}/` : ''),
+                                                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+                                                Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                                                'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+                                                ...(adapterHeaders || {}),
+                                            };
+                                            const response = await fetch(url, { headers: imageHeaders, signal: transferSignal });
+                                            if (!response.ok) {
+                                                void response.body?.cancel().catch(() => { });
+                                                if (response.status === 429 && host)
+                                                    this.sourceRateLimiter.handle429(host, response.headers.get('retry-after'));
+                                                const error = sourceFailure(new Error(`PAGE_HTTP_${response.status}`));
+                                                error.retryAfter = Number(response.headers.get('retry-after') || 0);
+                                                throw error;
+                                            }
+                                            let pageBytes = await readImageBody(response, { signal: transferSignal, reservation });
+                                            reservation.completeBody(pageBytes.byteLength);
+                                            let image;
+                                            try {
+                                                image = inspectImage(pageBytes);
+                                            }
+                                            catch (inspectErr) {
+                                                if (String(inspectErr?.message || '').includes('animadas')) {
+                                                    const converted = await withTimeout(convertAnimatedWebpToStaticWebp(pageBytes), 15_000, 'ANIMATED_WEBP_CONVERT_TIMEOUT');
+                                                    pageBytes = Buffer.from(converted.bytes.buffer, converted.bytes.byteOffset, converted.bytes.byteLength);
+                                                    image = converted.info;
+                                                }
+                                                else {
+                                                    throw inspectErr;
+                                                }
+                                            }
+                                            const bytes = pageBytes;
+                                            if (host)
+                                                this.sourceRateLimiter.recordSuccess(host);
+                                            const pageElapsedMs = performance.now() - startedAt;
+                                            telemetryCollector.recordImageDownload(route.source, pageElapsedMs, bytes.length);
+                                            if (this.performanceTracker?.recordPageDownload(route.source, pageElapsedMs, bytes.length)) {
+                                                this.recomputeSourceCapacities();
+                                                this.onTierChanged?.(route.source);
+                                            }
+                                            return { bytes, image };
+                                        }
+                                        finally {
+                                            pageDownloadDemandMs += performance.now() - startedAt;
+                                            telemetryCollector.trackActiveDownload(-1);
+                                        }
+                                    }, admissionController.signal);
+                                }
+                                catch (error) {
+                                    if (!transferStarted && admissionController.signal.aborted) {
+                                        const reason = admissionController.signal.reason;
+                                        throw reason instanceof PageAdmissionTimeoutError ? reason : new PageAdmissionTimeoutError();
+                                    }
+                                    throw sourceFailure(error);
+                                }
+                                finally {
+                                    clearTimeout(admissionTimer);
+                                }
+                                let { bytes, image } = downloaded;
+                                const preSha = calculateSha256(bytes);
+                                if (urls.length === 1 && KNOWN_PLACEHOLDER_HASHES.has(preSha)) {
+                                    throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
+                                }
+                                try {
+                                    const opt = await withTimeout(optimizePageToWebp(bytes, { pageCount: urls.length }), 15_000, 'WEBP_OPTIMIZE_TIMEOUT');
+                                    encodeDemandMs += opt.encodeMs;
+                                    bytes = opt.bytes;
+                                    image = opt.info;
+                                }
+                                catch {
+                                    // Preserve pre-validated bytes on timeout or minimal synthetic fixtures so pageBufferLimiter never deadlocks
+                                }
+                                totalBytes += bytes.byteLength;
+                                const sha256 = calculateSha256(bytes);
+                                // The page body has finished its only count-bound phase: HTTP
+                                // read and image validation.  It remains fully byte-reserved
+                                // until its receipt is durable, so a slow pre-upload intent
+                                // cannot raise retained media beyond PageByteBudget.  Releasing
+                                // the count permit here prevents a contended YSQL reservation
+                                // batch from idling unrelated page downloads behind a body that
+                                // is no longer being read.
+                                releasePageBuffer();
+                                const reserved = await this.reservationBatcher.reserve({ taskId: task.id, pagePosition: position, sha256 });
+                                if (reserved.state === 'PERSISTED') {
+                                    persistedDuringAttempt = true;
+                                    return reserved.mediaId;
+                                }
+                                if (reserved.state === 'UNKNOWN')
+                                    throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                                try {
+                                    const uploadStartedAt = performance.now();
+                                    telemetryCollector.trackActiveTelegramUpload(1);
+                                    let providerKey;
+                                    try {
+                                        const uploadSignal = AbortSignal.timeout(65_000);
+                                        providerKey = await this.storage.upload(bytes, image.mime, reserved.mediaId, chapterId, uploadSignal);
+                                        telemetryCollector.recordTelegramUpload(performance.now() - uploadStartedAt, bytes.length);
+                                    }
+                                    finally {
+                                        telegramUploadDemandMs += performance.now() - uploadStartedAt;
+                                        telemetryCollector.trackActiveTelegramUpload(-1);
+                                    }
+                                    // Once the image payload has been durably accepted by Telegram,
+                                    // the raw bytes in memory are no longer needed. Release the byte
+                                    // reservation immediately so other awaiting pages can begin downloading
+                                    // without waiting for the database receipt batch to flush.
+                                    byteReservation.value?.release();
+                                    byteReservation.value = null;
+                                    const pageByteLength = bytes.length;
+                                    const pageMime = image.mime;
+                                    const pageWidth = image.width;
+                                    const pageHeight = image.height;
+                                    // Eagerly release memory references so V8 GC can collect the raw image buffer immediately
+                                    bytes = null;
+                                    downloaded.bytes = null;
+                                    image.data = null;
+                                    const receipt = this.receiptBatcher.persist({
+                                        taskId: task.id, pagePosition: position, mediaId: reserved.mediaId, sha256,
+                                        bytes: pageByteLength, mime: pageMime, width: pageWidth, height: pageHeight, providerKey,
+                                        botReference: this.storage.getLastBotReference?.(reserved.mediaId) || null,
+                                        shardId: this.storage.getLastShardId?.(reserved.mediaId) || null,
+                                        channelId: this.storage.getLastChannelId?.(reserved.mediaId) || null, createdBy: this.importerUserId,
+                                        messageId: this.storage.getLastMessageId?.(reserved.mediaId) || null,
+                                    }).catch(async (error) => {
+                                        await this.queue.checkpoint(task, workerId, {
+                                            lastUploadFailure: {
+                                                position, phase: 'RECEIPT_PERSISTENCE', class: uploadFailureClass(error), at: new Date().toISOString(),
+                                            },
+                                        });
+                                        await this.queue.markUploadUnknown(task.id, position);
+                                        throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                                    });
+                                    // A rejected promise can happen while sibling page work is
+                                    // still running. Attach a no-op handler now; the durable
+                                    // drain below remains the authority that propagates it.
+                                    void receipt.catch(() => { });
+                                    persistedDuringAttempt = true;
+                                    deferredReceipts.push(receipt);
+                                    return reserved.mediaId;
+                                }
+                                catch (error) {
+                                    // A confirmed Telegram success followed by a DB failure is
+                                    // ambiguous. Network failures without an explicit Telegram HTTP
+                                    // rejection are ambiguous too: a response can be lost after the
+                                    // server accepted the upload. Only known HTTP rejections (notably
+                                    // 429) may retry with the reserved media ID.
+                                    if (!error?.statusCode) {
+                                        // UNKNOWN is intentionally terminal for this page: retain a
+                                        // redacted, durable stage/class so production can distinguish
+                                        // Telegram transport from post-upload receipt persistence
+                                        // without logging provider responses or credentials.
+                                        await this.queue.checkpoint(task, workerId, {
+                                            lastUploadFailure: {
+                                                position,
+                                                phase: 'TELEGRAM_TRANSPORT',
+                                                class: uploadFailureClass(error),
+                                                at: new Date().toISOString(),
+                                            },
+                                        });
+                                        await this.queue.markUploadUnknown(task.id, position);
+                                        throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                                    }
+                                    await this.queue.markUploadRetryable(task.id, position);
+                                    throw error;
+                                }
+                            }
+                            finally {
+                                byteReservation.value?.release();
+                                releasePageBuffer();
+                            }
+                        });
+                    }
+                    catch (error) {
+                        // Do not let source fallback inspect an incomplete durable receipt
+                        // wave. If a receipt failed, its UNKNOWN fence is more important
+                        // than the source error that happened alongside it.
+                        try {
+                            await drainDeferredReceipts();
+                        }
+                        catch (receiptError) {
+                            throw receiptError;
+                        }
+                        throw error;
+                    }
+                    await drainDeferredReceipts();
+                    // Materialize or reuse `chapters` + `importer_lite_chapters` ONLY after all
+                    // Telegram uploads and `media` receipts succeeded, preventing empty 0-page orphan drafts.
+                    chapterId = await this.createOrLoadChapter(task, legacy);
+                    // A media wave is not complete until every Telegram receipt is
+                    // durably recorded; include that bounded drain in its wall time.
+                    const mediaPipelineWallMs = performance.now() - mediaPipelineStartedAt;
+                    const dbPublishStartedAt = performance.now();
+                    const completionPayload = {
+                        chapterId,
+                        mediaIds,
+                        pageCount: urls.length,
+                        selectedSource: route.source,
+                        mediaStoredAt: new Date().toISOString(),
+                    };
+                    const canInlinePublish = options?.inlinePublish === true
+                        && typeof this.queue.completeImportAndPublish === 'function'
+                        && this.queue.completeImportAndEnqueuePublish === LiteRepository.prototype.completeImportAndEnqueuePublish
+                        && !('mock' in this.queue.completeImportAndEnqueuePublish);
+                    const completed = canInlinePublish
+                        ? await this.queue.completeImportAndPublish(task, workerId, completionPayload, task.priority === 'P0' || task.priority === 'STAFF')
+                        : await this.queue.completeImportAndEnqueuePublish(task, workerId, completionPayload);
+                    if (!completed)
+                        throw new Error('LEASE_LOST_AFTER_MEDIA_STORAGE');
+                    if (canInlinePublish) {
+                        this.onChapterPublished?.(task, 'INLINE_PUBLISHED');
+                    }
+                    const dbPublishMs = performance.now() - dbPublishStartedAt;
+                    const routeDurationMs = performance.now() - routeAttemptStartedAt;
+                    const priorAttemptMs = Math.max(0, (performance.now() - taskStartedAt) - routeDurationMs - routeLookupMs);
+                    const accountedMs = routeLookupMs + sourceFetchMs + mediaPipelineWallMs + dbPreparationMs + dbPublishMs + sourcePermitWaitMs;
+                    telemetryCollector.recordChapterMetric({
+                        jobId: task.id,
+                        source: route.source,
+                        chapterNumber: Number.isFinite(Number(task.payload.displayNumber)) ? Number(task.payload.displayNumber) : 0,
+                        pageCount: urls.length,
+                        totalBytes,
+                        totalDurationMs: Math.round(routeDurationMs + routeLookupMs),
+                        totalSlotOccupancyMs: Math.round(performance.now() - taskStartedAt),
+                        claim_acquire_ms: 0,
+                        mutex_wait_ms: Math.round(priorAttemptMs),
+                        claim_db_ms: 0,
+                        metadata_load_ms: 0,
+                        source_fetch_ms: Math.round(sourceFetchMs),
+                        page_resolution_ms: Math.round(routeLookupMs),
+                        download_ms: Math.round(pageDownloadDemandMs),
+                        encode_ms: Math.round(encodeDemandMs),
+                        telegram_upload_ms: Math.round(telegramUploadDemandMs),
+                        media_pipeline_wall_ms: Math.round(mediaPipelineWallMs),
+                        db_wait_ms: 0,
+                        db_publish_ms: Math.round(dbPreparationMs + dbPublishMs),
+                        rate_limit_wait_ms: Math.round(rateLimitWaitMs),
+                        semaphore_wait_ms: Math.round(sourcePermitWaitMs),
+                        other_wait_ms: Math.max(0, Math.round(routeDurationMs + routeLookupMs - accountedMs)),
+                        timestamp: new Date().toISOString(),
+                    });
+                    const effectiveWaveConcurrency = this.getPageConcurrencyForSource(route.source, urls.length);
+                    const estimatedWaveCount = urls.length > 0
+                        ? Math.max(1, Math.ceil(urls.length / Math.max(1, effectiveWaveConcurrency)))
+                        : 0;
+                    const originChapterWallMs = Math.max(250, sourceFetchMs
+                        + rateLimitWaitMs
+                        + (urls.length > 0 ? (pageDownloadDemandMs / urls.length) * estimatedWaveCount : 0));
+                    if (this.performanceTracker?.recordChapterOutcome(route.source, {
+                        succeeded: true,
+                        durationMs: originChapterWallMs,
+                        pageCount: urls.length,
+                        totalBytes,
+                    })) {
+                        this.recomputeSourceCapacities();
+                        this.onTierChanged?.(route.source);
+                    }
+                    if (typeof this.queue.recordSourceSuccess === 'function') {
+                        await this.queue.recordSourceSuccess(route.source, originChapterWallMs).catch(() => { });
+                    }
+                    return;
                 }
-                break;
-            }
-            finally {
-                releaseSourcePermit();
+                catch (error) {
+                    lastError = error;
+                    if (!failedSourcesList.includes(route.source)) {
+                        failedSourcesList.push(route.source);
+                    }
+                    const errMessage = String(error?.message || '');
+                    const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
+                    const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED)/.test(errMessage)
+                        || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
+                    const isFallbackableContentOrUploadError = !isLeaseLost &&
+                        hasAlternativeFallback &&
+                        /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|fetch failed|The operation was aborted due to timeout)/.test(errMessage);
+                    if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
+                        if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
+                            succeeded: false,
+                            durationMs: performance.now() - taskStartedAt,
+                            pageCount: 0,
+                            totalBytes,
+                        })) {
+                            this.recomputeSourceCapacities();
+                            this.onTierChanged?.(route.source);
+                        }
+                        // Single-chapter 404/manifest/image-format defects must trigger fallback without poisoning source health for P1 focus.
+                        if (!isContentDefect) {
+                            await this.queue.recordSourceFailure(route.source, error);
+                        }
+                        const shouldCheckReceipts = effectiveHasPersistedUpload
+                            || persistedDuringAttempt
+                            || (typeof this.queue.uploadReceipts === 'function' && 'mock' in this.queue.uploadReceipts);
+                        const anyPersisted = shouldCheckReceipts
+                            && [...(await this.queue.uploadReceipts(task.id)).values()].some((receipt) => receipt.state === 'PERSISTED');
+                        if (anyPersisted) {
+                            if (hasAlternativeFallback && typeof this.queue.clearPartialUploadForFallback === 'function') {
+                                await this.queue.clearPartialUploadForFallback(task.id, route.source, errMessage);
+                                effectiveHasPersistedUpload = false;
+                                persistedDuringAttempt = false;
+                                uploadReceipts.clear();
+                                if (task.checkpoint && typeof task.checkpoint === 'object') {
+                                    delete task.checkpoint.selectedSource;
+                                    delete task.checkpoint.sourceChapterId;
+                                    delete task.checkpoint.pageManifestHash;
+                                    delete task.checkpoint.plannedPageCount;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                finally {
+                    releaseSourcePermit();
+                }
             }
         }
+        finally {
+            if (leaseHeartbeat)
+                clearInterval(leaseHeartbeat);
+        }
         const message = String(lastError?.message || 'IMPORT_FAILED');
-        const permanent = /UPLOAD_OUTCOME_UNKNOWN|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|LEASE_LOST_BEFORE_MEDIA_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|Imagens animadas|access denied \(LICENSED\)/.test(message)
-            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404)/.test(message) && task.attempts >= 3);
+        const permanent = /CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|UPLOAD_OUTCOME_UNKNOWN|access denied \(LICENSED\)/.test(message)
+            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403)/.test(message) && task.attempts >= 3);
         const retryAfter = Number(lastError?.retryAfter || lastError?.parameters?.retry_after || 0);
         const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
+        const finalState = permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT';
         const nextRunAtDate = permanent ? undefined : new Date(Date.now() + (retryAfter > 0
             ? (retryAfter + 2) * 1_000
             : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts))));
         await this.queue.finish(task, workerId, {
-            state: permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT', reason: message.slice(0, 500),
+            state: finalState, reason: message.slice(0, 500),
             nextRunAt: nextRunAtDate,
-            ...(lastAttemptedSource
+            ...(lastAttemptedSource || failedSourcesList.length > 0
                 ? {
                     checkpoint: {
-                        lastFailedSource: lastAttemptedSource,
-                        ...(is429Like
+                        ...(lastAttemptedSource ? { lastFailedSource: lastAttemptedSource } : {}),
+                        ...(failedSourcesList.length > 0 ? { failedSources: failedSourcesList.slice(-12) } : {}),
+                        ...(is429Like && lastAttemptedSource
                             ? {
                                 rateLimitedSource: lastAttemptedSource,
                                 ...(nextRunAtDate ? { rateLimitedUntil: nextRunAtDate.toISOString() } : {}),

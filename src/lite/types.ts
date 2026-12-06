@@ -43,7 +43,7 @@ export interface LiteTask {
   createdAt?: Date;
 }
 
-export type SourceHealth = 'HEALTHY' | 'DEGRADED' | 'RATE_LIMITED' | 'BROKEN' | 'DISABLED';
+export type SourceHealth = 'HEALTHY' | 'DEGRADED' | 'RATE_LIMITED' | 'RECOVERING' | 'BROKEN' | 'DISABLED';
 
 export interface ChapterSourceRoute {
   source: string;

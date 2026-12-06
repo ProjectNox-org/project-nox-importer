@@ -29,6 +29,8 @@ interface Bucket {
   consecutiveSuccesses: number;
   blockedUntil: number;
   lastUsedAt: number;
+  minIntervalMs?: number;
+  lastAcquireAt?: number;
 }
 
 export class HostRateLimiter {
@@ -52,23 +54,41 @@ export class HostRateLimiter {
     ratePerSecond: number,
     capacity?: number,
     maxRatePerSecond?: number,
-    minRatePerSecond?: number
+    minRatePerSecond?: number,
+    minIntervalMs?: number
   ): void {
-    const minRate = minRatePerSecond ?? Math.max(1.0, ratePerSecond * 0.5);
+    const minRate = minRatePerSecond ?? Math.max(0.25, ratePerSecond * 0.5);
     const maxRate = maxRatePerSecond ?? Math.max(ratePerSecond * 2.5, 16.0);
     const cap = capacity ?? Math.max(2, Math.ceil(ratePerSecond * 2));
+    const existing = this.buckets.get(host);
     this.ensureBucketCapacity(host);
     this.buckets.set(host, {
-      tokens: cap,
+      tokens: Math.min(cap, existing ? existing.tokens : cap),
       lastRefill: Date.now(),
       capacity: cap,
       ratePerSecond,
       maxRatePerSecond: maxRate,
       minRatePerSecond: minRate,
       consecutiveSuccesses: 0,
-      blockedUntil: 0,
+      blockedUntil: existing?.blockedUntil || 0,
       lastUsedAt: Date.now(),
+      minIntervalMs: Math.max(0, minIntervalMs ?? existing?.minIntervalMs ?? 0),
+      lastAcquireAt: existing?.lastAcquireAt || 0,
     });
+  }
+
+  /**
+   * Apply a learned persistent ceiling + minimum request spacing without
+   * letting per-host AIMD drift above the learned sustainable cap.
+   */
+  public applyAdaptiveCeiling(host: string, ceilingRps: number, minIntervalMs = 0): void {
+    const safeCeiling = Math.max(0.25, Number(ceilingRps) || 1.0);
+    const bucket = this.getBucket(host);
+    bucket.minRatePerSecond = Math.min(bucket.minRatePerSecond, safeCeiling);
+    bucket.maxRatePerSecond = Math.min(bucket.maxRatePerSecond, safeCeiling);
+    bucket.ratePerSecond = Math.min(bucket.ratePerSecond, safeCeiling);
+    bucket.capacity = Math.max(1, Math.min(bucket.capacity, Math.ceil(safeCeiling * 2)));
+    bucket.minIntervalMs = Math.max(0, Math.floor(minIntervalMs || 0));
   }
 
   private ensureBucketCapacity(incomingHost: string): void {
@@ -170,6 +190,16 @@ export class HostRateLimiter {
         continue;
       }
 
+      // Check minIntervalMs pacing floor
+      if (bucket.minIntervalMs && bucket.minIntervalMs > 0 && bucket.lastAcquireAt) {
+        const sinceLast = now - bucket.lastAcquireAt;
+        if (sinceLast < bucket.minIntervalMs) {
+          const waitMs = Math.min(bucket.minIntervalMs - sinceLast, Math.max(1, maxWaitMs - (performance.now() - t0)));
+          await abortableDelay(waitMs, signal);
+          continue;
+        }
+      }
+
       // Refill tokens
       const elapsedSeconds = (now - bucket.lastRefill) / 1000;
       bucket.tokens = Math.min(bucket.capacity, bucket.tokens + elapsedSeconds * bucket.ratePerSecond);
@@ -177,6 +207,7 @@ export class HostRateLimiter {
 
       if (bucket.tokens >= 1) {
         bucket.tokens -= 1;
+        bucket.lastAcquireAt = now;
         const actualWaitMs = performance.now() - t0;
         telemetryCollector.recordRateLimitWait(host, actualWaitMs);
         return;

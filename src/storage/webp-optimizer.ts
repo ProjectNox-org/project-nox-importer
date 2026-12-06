@@ -174,6 +174,18 @@ export function isAnimatedGif(bytes: Uint8Array): boolean {
   return false;
 }
 
+export async function convertAnimatedWebpToStaticWebp(
+  inputBytes: Uint8Array,
+): Promise<{ bytes: Uint8Array; info: ImageInfo }> {
+  return withSharpSlot(async () => {
+    const out = await sharp(Buffer.from(inputBytes), { animated: false, limitInputPixels: 32_000_000 })
+      .webp({ quality: 82 })
+      .toBuffer();
+    const outBytes = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    return { bytes: outBytes, info: inspectImage(outBytes) };
+  });
+}
+
 export async function optimizePageToWebp(
   inputBytes: Uint8Array,
   options: WebpOptimizeOptions = {},
@@ -208,20 +220,21 @@ export async function optimizePageToWebp(
   try {
     preInfo = inspectImage(inputBytes);
   } catch (err: any) {
-    // Check animated WebP explicitly before failing
+    // Convert animated WebP frame 0 to static WebP cleanly instead of failing with 'Imagens animadas'
     if (String(err?.message || '').includes('animadas')) {
+      const converted = await convertAnimatedWebpToStaticWebp(inputBytes);
       return {
-        bytes: inputBytes,
-        info: { mime: 'image/webp', width: 0, height: 0 },
+        bytes: converted.bytes,
+        info: converted.info,
         mime: 'image/webp',
         bytesIn,
-        bytesOut: bytesIn,
+        bytesOut: converted.bytes.byteLength,
         encodeMs: 0,
-        qualityUsed: null,
-        reencoded: false,
-        hasAlpha: true,
-        animated: true,
-        skippedReason: 'ANIMATED_WEBP_PRESERVED',
+        qualityUsed: 82,
+        reencoded: true,
+        hasAlpha: false,
+        animated: false,
+        skippedReason: null,
       };
     }
     throw err;

@@ -964,6 +964,14 @@ export class ImporterLiteRuntime {
         const healthTimer = setInterval(() => void this.probeSharedResources(), 120_000);
         healthTimer.unref();
         this.timers.push(healthTimer);
+        if (typeof this.syncAdaptiveSourceLimits === 'function') {
+            void this.syncAdaptiveSourceLimits().catch(() => { });
+            const adaptiveLimitsTimer = setInterval(() => {
+                void this.syncAdaptiveSourceLimits().catch(() => { });
+            }, 60_000);
+            adaptiveLimitsTimer.unref();
+            this.timers.push(adaptiveLimitsTimer);
+        }
         const metricsTimer = setInterval(() => void this.emitOperationalSnapshot().catch(() => { }), 120_000);
         metricsTimer.unref();
         this.timers.push(metricsTimer);
@@ -2124,6 +2132,7 @@ export class ImporterLiteRuntime {
             await this.seedDiscovery();
         }
         await this.refreshSourceFairness();
+        await this.syncAdaptiveSourceLimits().catch(() => { });
         await this.refillHistoricalP1Catalog();
         await this.refillManifestProvenP1Imports();
         await this.refreshP1FocusGroupNow();
@@ -2134,11 +2143,33 @@ export class ImporterLiteRuntime {
         // merge on each eligible recovery turn as well.
         await this.runStoredMetadataReplay();
     }
+    async syncAdaptiveSourceLimits() {
+        if (typeof this.queue.loadAdaptiveSourceProfiles !== 'function')
+            return;
+        const profiles = await this.queue.loadAdaptiveSourceProfiles();
+        const caps = new Map();
+        for (const profile of profiles) {
+            caps.set(profile.source, profile.adaptiveConcurrency);
+            const adapter = this.registry.get(profile.source);
+            if (adapter?.baseUrl) {
+                try {
+                    const host = new URL(adapter.baseUrl).hostname;
+                    if (host) {
+                        this.sourceRateLimiter.applyAdaptiveCeiling(host, profile.adaptiveRps, profile.minIntervalMs);
+                    }
+                }
+                catch { /* ignore invalid baseUrl */ }
+            }
+        }
+        if (typeof this.executor.setAdaptiveSourceCaps === 'function') {
+            this.executor.setAdaptiveSourceCaps(caps);
+        }
+    }
     /**
      * Probe one expired source cooldown per recovery turn using the same
      * six-stage production admission gate as the legacy runtime. It never
      * bypasses a challenge or rate limit: failures remain parked with a new
-     * durable cooldown, while a full PASS explicitly releases the source.
+     * durable cooldown, while a full PASS enters gradual RAMP_1 recovery.
      */
     async probeDueSourceRecovery() {
         if (!this.isRuntimeLeader || Date.now() - this.lastSourceRecoveryProbeAt < SOURCE_RECOVERY_PROBE_INTERVAL_MS)
@@ -2152,7 +2183,6 @@ export class ImporterLiteRuntime {
              s.blocked_reason IS NOT NULL
              OR (
                COALESCE(health.consecutive_failures,0) >= 4
-               AND COALESCE(health.consecutive_failures,0) < 25
                AND (health.cooldown_until IS NULL OR health.cooldown_until<=now())
              )
            ))
@@ -2203,8 +2233,14 @@ export class ImporterLiteRuntime {
                 if (typeof this.queue.invalidateSourcePolicyCache === 'function') {
                     this.queue.invalidateSourcePolicyCache(source.id);
                 }
-                await this.queue.recordSourceSuccess(source.id);
-                this.logger.info('Source passed bounded recovery admission probe', { source: source.id });
+                if (typeof this.queue.recordSourceProbeRecovered === 'function') {
+                    await this.queue.recordSourceProbeRecovered(source.id);
+                }
+                else {
+                    await this.queue.recordSourceSuccess(source.id);
+                }
+                await this.syncAdaptiveSourceLimits().catch(() => { });
+                this.logger.info('Source passed bounded recovery admission probe (entering RAMP_1)', { source: source.id });
                 return;
             }
             const classification = report.classification || 'UNKNOWN_CLOUDFLARE';
@@ -4897,7 +4933,7 @@ export class ImporterLiteRuntime {
             const nextRunAt = policy?.cooldownUntil && policy.cooldownUntil > new Date()
                 ? policy.cooldownUntil : new Date(Date.now() + (policy?.syncIntervalMs || 60 * 60_000));
             await this.queue.finish(task, workerId, {
-                state: task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT',
+                state: 'RETRY_WAIT',
                 reason: `SOURCE_NOT_READY:${policy?.status || 'MISSING'}:${policy?.health || 'COOLDOWN'}`, nextRunAt,
                 priority: task.monitoring ? 'P2' : undefined, monitoring: task.monitoring || undefined,
             });

@@ -14,7 +14,7 @@ export function selectChapterSource(routes, expected, now = new Date(), sourceSp
  * this list to fail over in the same claim after a source-only failure; task
  * priority is intentionally absent from this decision.
  */
-export function selectableChapterSources(routes, expected, now = new Date(), sourceSpeedRank) {
+export function selectableChapterSources(routes, expected, now = new Date(), sourceSpeedRank, failedSources) {
     const matching = routes.filter((route) => route.confirmed && route.hasChapter &&
         (!expected.language || !route.language || route.language === expected.language) &&
         (!expected.edition || !route.edition || route.edition === expected.edition));
@@ -26,6 +26,9 @@ export function selectableChapterSources(routes, expected, now = new Date(), sou
         const anyCooldown = matching.some((route) => route.cooldownUntil && route.cooldownUntil > now);
         return { routes: [], reason: anyCooldown ? 'ALL_ROUTES_COOLDOWN' : 'ALL_ROUTES_UNHEALTHY' };
     }
+    const failedSet = failedSources instanceof Set
+        ? failedSources
+        : new Set((failedSources ? [...failedSources] : []).map((s) => String(s || '').trim()).filter(Boolean));
     const healthRank = (health) => {
         switch (String(health || 'HEALTHY').toUpperCase()) {
             case 'HEALTHY': return 0;
@@ -35,7 +38,8 @@ export function selectableChapterSources(routes, expected, now = new Date(), sou
             default: return 4;
         }
     };
-    eligible.sort((a, b) => (healthRank(a.health) - healthRank(b.health)) ||
+    eligible.sort((a, b) => ((failedSet.has(a.source) ? 1 : 0) - (failedSet.has(b.source) ? 1 : 0)) ||
+        (healthRank(a.health) - healthRank(b.health)) ||
         (sourceSpeedRank ? sourceSpeedRank(a.source) - sourceSpeedRank(b.source) : 0) ||
         a.sourceRank - b.sourceRank ||
         a.source.localeCompare(b.source));
