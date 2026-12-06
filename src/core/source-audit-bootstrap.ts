@@ -13,6 +13,26 @@ export const KURO_RETIREMENT_RELEASE = '2026-10-18';
 export const BLOCKED_SOURCE_RETIREMENT_RELEASE = '2026-11-30';
 export const PTBR_21_EXPANSION_RELEASE = '2026-11-30';
 
+/** 16 permanently retired/unviable sources removed from active Importer operations. */
+export const PERMANENTLY_RETIRED_SOURCES = new Set<string>([
+  'acervohentai',
+  'amuy',
+  'arthurscan',
+  'geasscomics',
+  'hentaitokyo',
+  'inkapk',
+  'kuro',
+  'maidscan',
+  'mangaonline',
+  'mangastop',
+  'megahentai',
+  'osakascan',
+  'pointzerotoons',
+  'vegitoons',
+  'yaoifanclub',
+  'yuriverso',
+]);
+
 type Queryable = Pick<pg.Pool, 'query'>;
 
 const logger = new Logger('SourceAuditBootstrap');
@@ -112,9 +132,7 @@ export async function reconcileAuditedSources(pool: Queryable): Promise<void> {
     [SOURCE_AUDIT_RELEASE, ...RECOVERED_SOURCES.flat()],
   );
 
-  // Kuro is permanently retired from the importer.  This guard runs on every
-  // boot until the retirement marker is present, so an old row cannot be
-  // re-enabled by a stale configuration or a future scheduler change.
+  // Guard only rows that may still remain in DB during rolling upgrades; never re-insert retired sources.
   const kuro = await pool.query(
     `UPDATE public.importer_sources
        SET enabled = false,

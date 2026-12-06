@@ -295,11 +295,12 @@ export declare class ImporterLiteRuntime {
     private runRecoveryTurn;
     private refreshMediocrePreferredMode;
     private runRecoveryTurnSingleFlight;
+    private syncAdaptiveSourceLimits;
     /**
      * Probe one expired source cooldown per recovery turn using the same
      * six-stage production admission gate as the legacy runtime. It never
      * bypasses a challenge or rate limit: failures remain parked with a new
-     * durable cooldown, while a full PASS explicitly releases the source.
+     * durable cooldown, while a full PASS enters gradual RAMP_1 recovery.
      */
     private probeDueSourceRecovery;
     /** Existing positive manifests may outlive an older completed catalog task. */

@@ -10,6 +10,25 @@ export const SOURCE_AUDIT_RELEASE = '2026-10-17';
 export const KURO_RETIREMENT_RELEASE = '2026-10-18';
 export const BLOCKED_SOURCE_RETIREMENT_RELEASE = '2026-11-30';
 export const PTBR_21_EXPANSION_RELEASE = '2026-11-30';
+/** 16 permanently retired/unviable sources removed from active Importer operations. */
+export const PERMANENTLY_RETIRED_SOURCES = new Set([
+    'acervohentai',
+    'amuy',
+    'arthurscan',
+    'geasscomics',
+    'hentaitokyo',
+    'inkapk',
+    'kuro',
+    'maidscan',
+    'mangaonline',
+    'mangastop',
+    'megahentai',
+    'osakascan',
+    'pointzerotoons',
+    'vegitoons',
+    'yaoifanclub',
+    'yuriverso',
+]);
 const logger = new Logger('SourceAuditBootstrap');
 /**
  * These adapters passed the same catalog → work → chapter → Reader/image
@@ -95,9 +114,7 @@ export async function reconcileAuditedSources(pool) {
        FROM recovered
       WHERE source.id = recovered.id
         AND COALESCE(source.config, '{}'::jsonb)->>'sourceAuditActivation' IS DISTINCT FROM $1::text`, [SOURCE_AUDIT_RELEASE, ...RECOVERED_SOURCES.flat()]);
-    // Kuro is permanently retired from the importer.  This guard runs on every
-    // boot until the retirement marker is present, so an old row cannot be
-    // re-enabled by a stale configuration or a future scheduler change.
+    // Guard only rows that may still remain in DB during rolling upgrades; never re-insert retired sources.
     const kuro = await pool.query(`UPDATE public.importer_sources
        SET enabled = false,
            status = 'DISABLED',

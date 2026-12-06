@@ -12,6 +12,15 @@ import {
 import { STORED_MAPPING_ALIAS_FIELDS, STORED_MAPPING_TAG_FIELDS } from './mapping-metadata.js';
 import { ADULT_ONLY_SOURCES } from '../core/content-rating.js';
 import {
+  classifySourceFailure,
+  computeAdaptiveFailurePatch,
+  computeProbeRecoveredPatch,
+  computeSuccessTransition,
+  type AdaptiveSourceProfile,
+  type RecoveryStage,
+} from './adaptive-health.js';
+import { runDeterministicAutoRecoveryCycle, type AutoRecoveryCycleSummary } from './error-recovery.js';
+import {
   ADULT_ONLY_SOURCES_SQL,
   buildAdultTagPredicateSql,
   buildWorkIsAdultSql,
@@ -1781,7 +1790,10 @@ export class LiteRepository {
           AND COALESCE(src.chapter_ingestion_enabled,true)=true
           AND NOT EXISTS (
             SELECT 1 FROM importer_lite_chapters chapter
-            WHERE chapter.work_id=cs.work_id AND chapter.canonical_chapter_key=cs.canonical_chapter_key
+            JOIN chapters ch ON ch.id = chapter.chapter_id
+            WHERE chapter.work_id=cs.work_id
+              AND chapter.canonical_chapter_key=cs.canonical_chapter_key
+              AND NOT (upper(COALESCE(ch.origin, 'IMPORTER')) = 'IMPORTER' AND ch.published_at IS NULL)
           )
           AND NOT EXISTS (
             SELECT 1 FROM chapters pub_ch
@@ -3920,11 +3932,27 @@ export class LiteRepository {
     const mappedSources = Array.isArray(row.mapped_sources) ? row.mapped_sources : [];
     const totalSources = Number(row.enabled_sources_cnt || 64);
 
+    const queueMissingCrossSource = async (): Promise<void> => {
+      if (row.cs_state) return;
+      await metaDb.query(
+        `INSERT INTO importer_lite_tasks (
+           task_type, work_id, work_key, priority, base_priority, idempotency_key, next_run_at, max_attempts, payload, checkpoint, monitoring
+         )
+         VALUES ('CATALOG', $1::uuid, ('work:' || $1::text), 3, 3, $2, now(), 16,
+                 '{"metadataCrossSourceDiscovery":true,"metadataEnrichmentVersion":7,"cohortP1Verification":true}'::jsonb,
+                 '{}'::jsonb, false)
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [workId, `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}${workId}`],
+      ).catch(() => {});
+    };
+
     if (Number(row.blocked_p1_cnt || 0) > 0) {
+      await queueMissingCrossSource();
       await markBlocked('BLOCKED_CHAPTER_TASKS', { mappedSources, totalEnabledSources: totalSources, blockedTasks: row.blocked_p1_cnt });
       return 'P1_BLOCKED';
     }
     if (Number(row.pub_cnt || 0) <= 0 || Number(row.missing_pages_cnt || 0) > 0) {
+      await queueMissingCrossSource();
       await markBlocked('MISSING_CHAPTERS_OR_PAGES', { mappedSources, pubCount: row.pub_cnt, missingPages: row.missing_pages_cnt });
       return 'P1_BLOCKED';
     }
@@ -3936,16 +3964,7 @@ export class LiteRepository {
     const coverageStatus = String(cp.coverage || '');
 
     if (!row.cs_state) {
-      await metaDb.query(
-        `INSERT INTO importer_lite_tasks (
-           task_type, work_id, work_key, priority, base_priority, idempotency_key, next_run_at, max_attempts, payload, checkpoint, monitoring
-         )
-         VALUES ('CATALOG', $1::uuid, ('work:' || $1::text), 3, 3, $2, now(), 16,
-                 '{"metadataCrossSourceDiscovery":true,"metadataEnrichmentVersion":7,"cohortP1Verification":true}'::jsonb,
-                 '{}'::jsonb, false)
-         ON CONFLICT (idempotency_key) DO NOTHING`,
-        [workId, `${METADATA_CROSS_SOURCE_DISCOVERY_V7_PREFIX}${workId}`],
-      );
+      await queueMissingCrossSource();
       return 'NEEDS_CROSS_SOURCE';
     }
     if (row.cs_state !== 'DONE') {
@@ -4172,8 +4191,16 @@ export class LiteRepository {
         ) cs_idx
         WHERE NOT EXISTS (
           SELECT 1 FROM importer_lite_chapters ch
+          JOIN chapters c ON c.id = ch.chapter_id
           WHERE ch.work_id = $1::uuid
             AND ch.canonical_chapter_key = cs_idx.canonical_chapter_key
+            AND NOT (upper(COALESCE(c.origin, 'IMPORTER')) = 'IMPORTER' AND c.published_at IS NULL)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM chapters c
+          WHERE c.work_id = $1::uuid
+            AND c.canonical_chapter_key = cs_idx.canonical_chapter_key
+            AND c.published_at IS NOT NULL
         )
       )
       SELECT (
@@ -5264,7 +5291,7 @@ export class LiteRepository {
     const metaDb = this.sourceMetadataDb || this.db;
     const result = await metaDb.query<{ id: string }>(`
       SELECT id FROM importer_sources
-      WHERE enabled = true
+      WHERE enabled = true AND COALESCE(status, 'ACTIVE') <> 'DISABLED'
       ORDER BY id`);
     return (result.rows || []).map((row) => String(row.id));
   }
@@ -5932,6 +5959,7 @@ export class LiteRepository {
           AND t.monitoring = false
           AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_DISPLAY_NUMBER%'
           AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_NUMBER_COLLISION%'
+          AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_OWNED_BY_OTHER_ORIGIN%'
           AND EXISTS (
             SELECT 1
             FROM importer_lite_chapter_sources cs
@@ -6029,7 +6057,8 @@ export class LiteRepository {
     const detail = error as { retryAfter?: unknown; parameters?: { retry_after?: unknown }; message?: unknown } | undefined;
     const retryAfter = Number(detail?.retryAfter || detail?.parameters?.retry_after || 0);
     const message = String(detail?.message || 'SOURCE_FAILURE').slice(0, 500);
-    const isMaintenance = /^SOURCE_MAINTENANCE_BLOCKED/.test(message);
+    const cls = classifySourceFailure(message, retryAfter);
+    const isMaintenance = cls.isMaintenance;
     const cooldownSeconds = retryAfter > 0 ? Math.min(3600, retryAfter + 2) : (isMaintenance ? 1800 : 60);
     const health = retryAfter > 0 ? 'RATE_LIMITED' : 'DEGRADED';
     if (retryAfter > 0) {
@@ -6040,23 +6069,21 @@ export class LiteRepository {
         rateLimited: true,
       });
     }
+    const baseConc = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2;
     if (!(retryAfter > 0)) {
-      const isChapterContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED)/.test(message)
-        || /Cada página deve ter no máximo|Formato não permitido|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter|access denied \(/i.test(message);
+      const isChapterContentDefect = cls.isContentDefect;
       const healthDb = this.sourceMetadataDb || this.db;
       const hRes = await healthDb.query<Row>(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
-        VALUES($1,$2,CASE WHEN $6::boolean THEN now()+($4 || ' seconds')::interval ELSE NULL END,CASE WHEN $5::boolean THEN 0 ELSE 1 END,$3)
-        ON CONFLICT(source) DO UPDATE SET health=excluded.health,
+        VALUES($1,CASE WHEN $5::boolean THEN 'HEALTHY' ELSE $2 END,CASE WHEN $6::boolean THEN now()+($4 || ' seconds')::interval ELSE NULL END,CASE WHEN $5::boolean THEN 0 ELSE 1 END,CASE WHEN $5::boolean THEN NULL ELSE $3 END)
+        ON CONFLICT(source) DO UPDATE SET
+          health=CASE WHEN $5::boolean THEN importer_lite_source_health.health ELSE excluded.health END,
           cooldown_until=CASE
             WHEN $5::boolean THEN importer_lite_source_health.cooldown_until
             WHEN $6::boolean THEN now()+($4 || ' seconds')::interval
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 2000 THEN now() + interval '14400 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 1000 THEN now() + interval '7200 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 500 THEN now() + interval '3600 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 100 THEN now() + interval '1800 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 50 THEN now() + interval '900 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 25 THEN now() + interval '300 seconds'
-            WHEN importer_lite_source_health.consecutive_failures + 1 >= 10 THEN now() + interval '120 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 25 THEN now() + interval '3600 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 10 THEN now() + interval '1800 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 6 THEN now() + interval '600 seconds'
+            WHEN importer_lite_source_health.consecutive_failures + 1 >= 4 THEN now() + interval '180 seconds'
             WHEN importer_lite_source_health.consecutive_failures + 1 >= 3 THEN now()+($4 || ' seconds')::interval
             ELSE importer_lite_source_health.cooldown_until
           END,
@@ -6064,9 +6091,16 @@ export class LiteRepository {
             WHEN $5::boolean THEN importer_lite_source_health.consecutive_failures
             ELSE importer_lite_source_health.consecutive_failures+1
           END,
-          last_error=excluded.last_error,updated_at=now()
+          last_error=CASE WHEN $5::boolean THEN importer_lite_source_health.last_error ELSE excluded.last_error END,
+          updated_at=now()
         RETURNING cooldown_until`,
       [source, health, message, String(cooldownSeconds), isChapterContentDefect, isMaintenance]).catch(() => ({ rows: [] as Row[] }));
+
+      // Persist adaptive learned limits & pattern histogram only on real DB rows
+      if ((hRes.rows || []).length > 0) {
+        await this.persistAdaptiveFailureUpdate(healthDb, source, baseConc, message, retryAfter, cls.isContentDefect).catch(() => {});
+      }
+
       const non429Cooldown = hRes.rows[0]?.cooldown_until;
       if (!isChapterContentDefect && non429Cooldown && (isMaintenance || new Date(non429Cooldown).getTime() - Date.now() >= 3_600_000)) {
         await this.deferReadyTasksForCoolingSource(source, non429Cooldown, isMaintenance ? 'SOURCE_MAINTENANCE_BLOCKED' : 'SOURCE_DEGRADED_COOLDOWN');
@@ -6086,6 +6120,9 @@ export class LiteRepository {
           consecutive_failures=importer_lite_source_health.consecutive_failures+1,
           last_error=excluded.last_error,updated_at=now()
         RETURNING cooldown_until`, [source, String(cooldownSeconds), message]);
+      if ((healthRow.rows || []).length > 0) {
+        await this.persistAdaptiveFailureUpdate(client, source, baseConc, message, retryAfter, false).catch(() => {});
+      }
       await client.query('COMMIT');
       const cooldownUntil = healthRow.rows[0]?.cooldown_until;
       if (cooldownUntil && cooldownSeconds >= 120) {
@@ -6095,6 +6132,97 @@ export class LiteRepository {
       await client.query('ROLLBACK').catch(() => {});
     } finally {
       client.release();
+    }
+  }
+
+  private async persistAdaptiveFailureUpdate(
+    db: Pick<Pool, 'query'>,
+    source: string,
+    baseConcurrency: number,
+    message: string,
+    retryAfterSeconds: number,
+    isContentDefect: boolean,
+  ): Promise<void> {
+    const curRes = await db.query<Row>(
+      `SELECT h.health, h.consecutive_failures, h.cooldown_until, h.adaptive_rps, h.adaptive_concurrency,
+              h.min_interval_ms, h.batch_size_factor, h.recovery_stage, h.recovery_success_streak,
+              h.degradation_count_24h, h.last_degraded_at, h.learned_safe_rps, h.learned_safe_concurrency,
+              h.failure_patterns, COALESCE(s.rate_limit_per_second, 2.0)::float8 AS base_rps
+         FROM importer_lite_source_health h
+         LEFT JOIN importer_sources s ON s.id = h.source
+        WHERE h.source = $1`,
+      [source],
+    ).catch(() => ({ rows: [] as Row[] }));
+    const row = curRes.rows[0];
+    if (!row) return;
+    const baseRps = Math.max(0.25, Number(row.base_rps || 2.0));
+    const patch = computeAdaptiveFailurePatch({
+      source,
+      baseRps,
+      baseConcurrency,
+      current: {
+        health: row.health,
+        consecutiveFailures: Math.max(0, Number(row.consecutive_failures || 1) - 1),
+        cooldownUntil: row.cooldown_until ? new Date(row.cooldown_until) : null,
+        adaptiveRps: row.adaptive_rps != null ? Number(row.adaptive_rps) : null,
+        adaptiveConcurrency: row.adaptive_concurrency != null ? Number(row.adaptive_concurrency) : null,
+        minIntervalMs: Number(row.min_interval_ms || 0),
+        batchSizeFactor: Number(row.batch_size_factor || 1.0),
+        recoveryStage: (row.recovery_stage || 'STEADY') as RecoveryStage,
+        recoverySuccessStreak: Number(row.recovery_success_streak || 0),
+        degradationCount24h: Number(row.degradation_count_24h || 0),
+        lastDegradedAt: row.last_degraded_at ? new Date(row.last_degraded_at) : null,
+        learnedSafeRps: row.learned_safe_rps != null ? Number(row.learned_safe_rps) : null,
+        learnedSafeConcurrency: row.learned_safe_concurrency != null ? Number(row.learned_safe_concurrency) : null,
+      },
+      message,
+      retryAfterSeconds,
+    });
+    const patterns: Record<string, number> = (row.failure_patterns && typeof row.failure_patterns === 'object')
+      ? { ...row.failure_patterns }
+      : {};
+    patterns[patch.patternKey] = Number(patterns[patch.patternKey] || 0) + 1;
+    await db.query(
+      `UPDATE importer_lite_source_health
+          SET health = CASE WHEN $7::boolean THEN health ELSE $12 END,
+              adaptive_rps = $2,
+              adaptive_concurrency = $3,
+              min_interval_ms = $4,
+              batch_size_factor = $5,
+              recovery_stage = $6,
+              recovery_success_streak = CASE WHEN $7::boolean THEN recovery_success_streak ELSE 0 END,
+              degradation_count_24h = $8,
+              last_degraded_at = CASE WHEN $7::boolean THEN last_degraded_at ELSE now() END,
+              learned_safe_rps = COALESCE($9, learned_safe_rps),
+              learned_safe_concurrency = COALESCE($10, learned_safe_concurrency),
+              failure_count_window = failure_count_window + 1,
+              failure_patterns = $11::jsonb,
+              updated_at = now()
+        WHERE source = $1`,
+      [
+        source,
+        patch.adaptiveRps,
+        patch.adaptiveConcurrency,
+        patch.minIntervalMs,
+        patch.batchSizeFactor,
+        patch.recoveryStage,
+        isContentDefect,
+        patch.degradationCount24h,
+        patch.learnedSafeRps,
+        patch.learnedSafeConcurrency,
+        JSON.stringify(patterns),
+        patch.health,
+      ],
+    );
+    if (!isContentDefect && patch.cooldownSeconds >= 60) {
+      await db.query(
+        `UPDATE importer_sources
+            SET status = CASE WHEN status IN ('ACTIVE','RECOVERING','DEGRADED','PROBING') THEN 'COOLDOWN' ELSE status END,
+                cooldown_until = GREATEST(COALESCE(cooldown_until, now()), now() + ($2 || ' seconds')::interval),
+                updated_at = now()
+          WHERE id = $1 AND enabled = true AND COALESCE(status, 'ACTIVE') <> 'DISABLED'`,
+        [source, String(patch.cooldownSeconds)],
+      ).catch(() => {});
     }
   }
 
@@ -6178,9 +6306,26 @@ export class LiteRepository {
     }
   }
 
-  async recordSourceSuccess(source: string): Promise<void> {
+  async recordSourceSuccess(source: string, latencyMs?: number): Promise<void> {
     this.clearNonRateLimitedCoolingSource(source);
-    const throttleMs = (process.env.NODE_ENV === 'test' || process.env.VITEST) ? 0 : 60_000;
+    const healthDb = this.sourceMetadataDb || this.db;
+    const baseConc = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2;
+    const curRes = await healthDb.query<Row>(
+      `SELECT h.health, h.cooldown_until, h.recovery_stage, h.recovery_success_streak,
+              h.adaptive_rps, h.adaptive_concurrency, h.min_interval_ms, h.batch_size_factor,
+              h.learned_safe_rps, h.learned_safe_concurrency, h.last_ramp_at, h.last_degraded_at,
+              h.ewma_latency_ms, COALESCE(s.rate_limit_per_second, 2.0)::float8 AS base_rps
+         FROM importer_lite_source_health h
+         LEFT JOIN importer_sources s ON s.id = h.source
+        WHERE h.source = $1`,
+      [source],
+    ).catch(() => ({ rows: [] as Row[] }));
+    const cur = curRes.rows[0];
+    const isSteppedRecovery = Boolean(
+      cur && ['COOLING', 'PROBING', 'RAMP_1', 'RAMP_2'].includes(String(cur.recovery_stage || 'STEADY')),
+    );
+
+    const throttleMs = (process.env.NODE_ENV === 'test' || process.env.VITEST || isSteppedRecovery) ? 0 : 60_000;
     const nowMs = Date.now();
     if (throttleMs > 0) {
       const lastWrite = this.lastHealthyRecordAt.get(source) || 0;
@@ -6193,17 +6338,211 @@ export class LiteRepository {
       }
       this.lastHealthyRecordAt.set(source, nowMs);
     }
-    const healthDb = this.sourceMetadataDb || this.db;
+
+    if (cur && isSteppedRecovery) {
+      if (cur.health === 'RATE_LIMITED' && cur.cooldown_until && new Date(cur.cooldown_until).getTime() > nowMs) {
+        return;
+      }
+      const next = computeSuccessTransition({
+        baseRps: Number(cur.base_rps || 2.0),
+        baseConcurrency: baseConc,
+        current: {
+          health: cur.health,
+          recoveryStage: cur.recovery_stage as RecoveryStage,
+          recoverySuccessStreak: Number(cur.recovery_success_streak || 0),
+          adaptiveRps: cur.adaptive_rps != null ? Number(cur.adaptive_rps) : null,
+          adaptiveConcurrency: cur.adaptive_concurrency != null ? Number(cur.adaptive_concurrency) : null,
+          minIntervalMs: Number(cur.min_interval_ms || 0),
+          batchSizeFactor: Number(cur.batch_size_factor || 1.0),
+          learnedSafeRps: cur.learned_safe_rps != null ? Number(cur.learned_safe_rps) : null,
+          learnedSafeConcurrency: cur.learned_safe_concurrency != null ? Number(cur.learned_safe_concurrency) : null,
+          lastRampAt: cur.last_ramp_at ? new Date(cur.last_ramp_at) : null,
+          lastDegradedAt: cur.last_degraded_at ? new Date(cur.last_degraded_at) : null,
+        },
+        nowMs,
+      });
+      const nextEwma = latencyMs != null && Number.isFinite(latencyMs)
+        ? (cur.ewma_latency_ms != null ? Math.round(Number(cur.ewma_latency_ms) * 0.8 + latencyMs * 0.2) : Math.round(latencyMs))
+        : (cur.ewma_latency_ms ?? null);
+      await healthDb.query(
+        `UPDATE importer_lite_source_health
+            SET health = $2,
+                cooldown_until = NULL,
+                consecutive_failures = 0,
+                last_error = CASE WHEN $2 = 'HEALTHY' THEN NULL ELSE last_error END,
+                recovery_stage = $3,
+                recovery_success_streak = $4,
+                adaptive_rps = $5,
+                adaptive_concurrency = $6,
+                min_interval_ms = $7,
+                batch_size_factor = $8,
+                learned_safe_rps = $9,
+                learned_safe_concurrency = $10,
+                last_ramp_at = CASE WHEN $11::boolean THEN now() ELSE last_ramp_at END,
+                last_recovered_at = CASE WHEN $12::boolean THEN now() ELSE last_recovered_at END,
+                success_count_window = success_count_window + 1,
+                ewma_latency_ms = COALESCE($13, ewma_latency_ms),
+                updated_at = now()
+          WHERE source = $1
+            AND NOT (health = 'RATE_LIMITED' AND cooldown_until > now())`,
+        [
+          source,
+          next.health,
+          next.recoveryStage,
+          next.recoverySuccessStreak,
+          next.adaptiveRps,
+          next.adaptiveConcurrency,
+          next.minIntervalMs,
+          next.batchSizeFactor,
+          next.learnedSafeRps,
+          next.learnedSafeConcurrency,
+          next.advancedRamp,
+          next.promotedToSteady,
+          nextEwma,
+        ],
+      ).catch(() => {});
+      this.invalidateSourcePolicyCache(source);
+      return;
+    }
+
     await healthDb.query(`INSERT INTO importer_lite_source_health(source,health,cooldown_until,consecutive_failures,last_error)
       VALUES($1,'HEALTHY',NULL,0,NULL)
       ON CONFLICT(source) DO UPDATE SET health='HEALTHY',cooldown_until=NULL,
         consecutive_failures=0,last_error=NULL,updated_at=now()
-      -- A completion which started before another worker received a provider
-      -- 429 must not erase that newer, durable retry boundary. Once the
-      -- bounded rate-limit cooldown expires, a later success resumes normal
-      -- health clearing as before.
       WHERE NOT (importer_lite_source_health.health='RATE_LIMITED'
         AND importer_lite_source_health.cooldown_until>now())`, [source]).catch(() => {});
+  }
+
+  /**
+   * Transitions a cooled source that passed the bounded admission probe into
+   * RAMP_1 (`RECOVERING`) rather than unleashing 100% concurrency immediately.
+   */
+  async recordSourceProbeRecovered(source: string): Promise<void> {
+    this.clearNonRateLimitedCoolingSource(source);
+    this.invalidateSourcePolicyCache(source);
+    const healthDb = this.sourceMetadataDb || this.db;
+    const baseConc = SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2;
+    const curRes = await healthDb.query<Row>(
+      `SELECT h.min_interval_ms, h.learned_safe_rps, h.learned_safe_concurrency,
+              COALESCE(s.rate_limit_per_second, 2.0)::float8 AS base_rps
+         FROM importer_sources s
+         LEFT JOIN importer_lite_source_health h ON h.source = s.id
+        WHERE s.id = $1`,
+      [source],
+    ).catch(() => ({ rows: [] as Row[] }));
+    const row = curRes.rows[0];
+    const patch = computeProbeRecoveredPatch({
+      baseRps: Number(row?.base_rps || 2.0),
+      baseConcurrency: baseConc,
+      current: row ? {
+        minIntervalMs: Number(row.min_interval_ms || 0),
+        learnedSafeRps: row.learned_safe_rps != null ? Number(row.learned_safe_rps) : null,
+        learnedSafeConcurrency: row.learned_safe_concurrency != null ? Number(row.learned_safe_concurrency) : null,
+      } : null,
+    });
+    await healthDb.query(
+      `INSERT INTO importer_lite_source_health(
+         source, health, cooldown_until, consecutive_failures, last_error,
+         recovery_stage, recovery_success_streak, adaptive_rps, adaptive_concurrency,
+         min_interval_ms, batch_size_factor, learned_safe_rps, learned_safe_concurrency,
+         last_ramp_at, updated_at
+       ) VALUES ($1,$2,NULL,0,NULL,$3,0,$4,$5,$6,$7,$8,$9,now(),now())
+       ON CONFLICT(source) DO UPDATE SET
+         health = excluded.health,
+         cooldown_until = NULL,
+         consecutive_failures = 0,
+         last_error = NULL,
+         recovery_stage = excluded.recovery_stage,
+         recovery_success_streak = 0,
+         adaptive_rps = excluded.adaptive_rps,
+         adaptive_concurrency = excluded.adaptive_concurrency,
+         min_interval_ms = excluded.min_interval_ms,
+         batch_size_factor = excluded.batch_size_factor,
+         learned_safe_rps = COALESCE(importer_lite_source_health.learned_safe_rps, excluded.learned_safe_rps),
+         learned_safe_concurrency = COALESCE(importer_lite_source_health.learned_safe_concurrency, excluded.learned_safe_concurrency),
+         last_ramp_at = now(),
+         updated_at = now()`,
+      [
+        source,
+        patch.health,
+        patch.recoveryStage,
+        patch.adaptiveRps,
+        patch.adaptiveConcurrency,
+        patch.minIntervalMs,
+        patch.batchSizeFactor,
+        patch.learnedSafeRps,
+        patch.learnedSafeConcurrency,
+      ],
+    ).catch(() => {});
+  }
+
+  /** Loads persistent adaptive per-source limits/ceilings for hydration into HostRateLimiter & LiteExecutor. */
+  async loadAdaptiveSourceProfiles(): Promise<AdaptiveSourceProfile[]> {
+    const healthDb = this.sourceMetadataDb || this.db;
+    const res = await healthDb.query<Row>(
+      `SELECT s.id AS source,
+              COALESCE(s.rate_limit_per_second, 2.0)::float8 AS base_rps,
+              h.health,
+              h.cooldown_until,
+              h.adaptive_rps::float8 AS adaptive_rps,
+              h.adaptive_concurrency,
+              COALESCE(h.min_interval_ms, 0) AS min_interval_ms,
+              COALESCE(h.batch_size_factor, 1.0)::float8 AS batch_size_factor,
+              h.learned_safe_rps::float8 AS learned_safe_rps,
+              h.learned_safe_concurrency,
+              COALESCE(h.recovery_stage, 'STEADY') AS recovery_stage,
+              COALESCE(h.recovery_success_streak, 0) AS recovery_success_streak,
+              COALESCE(h.degradation_count_24h, 0) AS degradation_count_24h,
+              COALESCE(h.paused_task_types, '{}'::text[]) AS paused_task_types
+         FROM importer_sources s
+         LEFT JOIN importer_lite_source_health h ON h.source = s.id
+        WHERE s.enabled = true AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'`,
+    ).catch(() => ({ rows: [] as Row[] }));
+    return res.rows.map((r) => {
+      const baseRps = Math.max(0.25, Number(r.base_rps || 2.0));
+      const baseConc = SOURCE_CONCURRENCY_LIMITS[String(r.source)]?.maxChapters ?? 2;
+      const stage = String(r.recovery_stage || 'STEADY') as RecoveryStage;
+      const safeRps = r.learned_safe_rps != null ? Math.min(baseRps, Math.max(0.25, Number(r.learned_safe_rps))) : null;
+      const safeConc = r.learned_safe_concurrency != null ? Math.min(baseConc, Math.max(1, Number(r.learned_safe_concurrency))) : null;
+      let effRps = r.adaptive_rps != null ? Math.min(baseRps, Math.max(0.25, Number(r.adaptive_rps))) : (safeRps ?? baseRps);
+      let effConc = r.adaptive_concurrency != null ? Math.min(baseConc, Math.max(1, Number(r.adaptive_concurrency))) : (safeConc ?? baseConc);
+      if (stage === 'COOLING' || stage === 'PROBING' || stage === 'RAMP_1') {
+        effConc = 1;
+        effRps = Math.min(effRps, Math.max(0.25, (safeRps ?? baseRps) * 0.35));
+      } else if (stage === 'RAMP_2') {
+        effConc = Math.min(effConc, Math.max(1, Math.ceil((safeConc ?? baseConc) * 0.5)));
+        effRps = Math.min(effRps, Math.max(0.35, (safeRps ?? baseRps) * 0.65));
+      }
+      return {
+        source: String(r.source),
+        baseRps,
+        baseConcurrency: baseConc,
+        adaptiveRps: effRps,
+        adaptiveConcurrency: effConc,
+        minIntervalMs: Math.max(0, Number(r.min_interval_ms || 0)),
+        batchSizeFactor: Math.max(0.25, Math.min(1.0, Number(r.batch_size_factor || 1.0))),
+        learnedSafeRps: safeRps,
+        learnedSafeConcurrency: safeConc,
+        recoveryStage: stage,
+        recoverySuccessStreak: Number(r.recovery_success_streak || 0),
+        degradationCount24h: Number(r.degradation_count_24h || 0),
+        pausedTaskTypes: Array.isArray(r.paused_task_types) ? r.paused_task_types.map(String) : [],
+        health: String(r.health || 'HEALTHY'),
+        cooldownUntil: r.cooldown_until ? new Date(r.cooldown_until) : null,
+      };
+    });
+  }
+
+  /** Clears only unconfirmed upload slots without touching valid PERSISTED rows. */
+  async clearUnconfirmedUploadsForTask(taskId: string): Promise<number> {
+    const res = await this.db.query(
+      `DELETE FROM importer_lite_uploads u
+        WHERE u.task_id = $1::uuid
+          AND u.state IN ('UNKNOWN', 'INTENT', 'RETRYABLE')
+          AND NOT EXISTS (SELECT 1 FROM media m WHERE m.id = u.media_id)`,
+      [taskId],
+    ).catch(() => ({ rowCount: 0 }));
+    return res.rowCount || 0;
   }
 
   /**
@@ -6239,7 +6578,7 @@ export class LiteRepository {
   }
 
   /** One bounded recovery turn; it cannot consume the claim path or scan works. */
-  async reconcile(limit = 50, options: { recoverUploadOutcomes?: boolean; recoverSourceCooldowns?: boolean; recoverLegacyMaintenance?: boolean } = {}): Promise<{ leases: number; retries: number; exhausted: number; uploads: number; uploadReceiptRecoveries: number; publishable: number; publishRepairs: number; sourceCooldownRecoveries: number }> {
+  async reconcile(limit = 50, options: { recoverUploadOutcomes?: boolean; recoverSourceCooldowns?: boolean; recoverLegacyMaintenance?: boolean } = {}): Promise<{ leases: number; retries: number; exhausted: number; uploads: number; uploadReceiptRecoveries: number; publishable: number; publishRepairs: number; sourceCooldownRecoveries: number; autoRecovery?: AutoRecoveryCycleSummary | null }> {
     const recoverUploadOutcomes = options.recoverUploadOutcomes !== false;
     const recoverSourceCooldowns = options.recoverSourceCooldowns !== false;
     const recoverLegacyMaintenance = options.recoverLegacyMaintenance !== false;
@@ -6691,8 +7030,16 @@ export class LiteRepository {
       );
       await client.query('COMMIT');
       this.invalidateP1BacklogCache();
-      if (recoverSourceCooldowns && recoverLegacyMaintenance && typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
+      if (typeof this.wakeBlockedChaptersWithHealthyAlternative === 'function') {
         await this.wakeBlockedChaptersWithHealthyAlternative(undefined, undefined, 250).catch(() => 0);
+      }
+      let autoRecovery: AutoRecoveryCycleSummary | null = null;
+      if (recoverSourceCooldowns || recoverLegacyMaintenance) {
+        autoRecovery = await runDeterministicAutoRecoveryCycle(
+          this.db,
+          (c, keys) => this.refreshReadyWorks(c, keys),
+          { batchLimit: limit, crossSourceLimit: 15, runDeepMaintenance: recoverLegacyMaintenance },
+        ).catch(() => null);
       }
       const leaseRetries = leases.rows.filter((row) => row.state === 'RETRY_WAIT').length;
       const readyRetries = retries.rows.filter((row) => row.state === 'READY').length + (dueMonitors.rowCount || 0);
@@ -6700,7 +7047,8 @@ export class LiteRepository {
       return { leases: leaseRetries, retries: readyRetries, exhausted, uploads: uploads.rowCount || 0,
         uploadReceiptRecoveries: provenUploadReceipts.rowCount || 0,
         publishable: ready.rowCount || 0, publishRepairs: repairedPublishes.rowCount || 0,
-        sourceCooldownRecoveries: sourceCooldownRecovery.rowCount || 0 };
+        sourceCooldownRecoveries: sourceCooldownRecovery.rowCount || 0,
+        autoRecovery };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       throw error;

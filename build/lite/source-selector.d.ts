@@ -16,7 +16,7 @@ export declare function selectChapterSource(routes: ChapterSourceRoute[], expect
 export declare function selectableChapterSources(routes: ChapterSourceRoute[], expected: {
     language?: string | null;
     edition?: string | null;
-}, now?: Date, sourceSpeedRank?: (source: string) => number): {
+}, now?: Date, sourceSpeedRank?: (source: string) => number, failedSources?: ReadonlySet<string> | string[]): {
     routes: ChapterSourceRoute[];
     reason?: SourceSelection['reason'];
 };

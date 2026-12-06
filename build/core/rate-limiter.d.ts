@@ -5,7 +5,12 @@ export declare class HostRateLimiter {
     private logger;
     private readonly maxBuckets;
     constructor(defaultRatePerSecond?: number);
-    setHostRate(host: string, ratePerSecond: number, capacity?: number, maxRatePerSecond?: number, minRatePerSecond?: number): void;
+    setHostRate(host: string, ratePerSecond: number, capacity?: number, maxRatePerSecond?: number, minRatePerSecond?: number, minIntervalMs?: number): void;
+    /**
+     * Apply a learned persistent ceiling + minimum request spacing without
+     * letting per-host AIMD drift above the learned sustainable cap.
+     */
+    applyAdaptiveCeiling(host: string, ceilingRps: number, minIntervalMs?: number): void;
     private ensureBucketCapacity;
     private getBucket;
     recordSuccess(host: string): void;

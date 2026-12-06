@@ -26,6 +26,7 @@ export function selectableChapterSources(
   expected: { language?: string | null; edition?: string | null },
   now = new Date(),
   sourceSpeedRank?: (source: string) => number,
+  failedSources?: ReadonlySet<string> | string[],
 ): { routes: ChapterSourceRoute[]; reason?: SourceSelection['reason'] } {
   const matching = routes.filter((route) =>
     route.confirmed && route.hasChapter &&
@@ -41,6 +42,9 @@ export function selectableChapterSources(
     const anyCooldown = matching.some((route) => route.cooldownUntil && route.cooldownUntil > now);
     return { routes: [], reason: anyCooldown ? 'ALL_ROUTES_COOLDOWN' : 'ALL_ROUTES_UNHEALTHY' };
   }
+  const failedSet = failedSources instanceof Set
+    ? failedSources
+    : new Set((failedSources ? [...failedSources] : []).map((s) => String(s || '').trim()).filter(Boolean));
   const healthRank = (health: string): number => {
     switch (String(health || 'HEALTHY').toUpperCase()) {
       case 'HEALTHY': return 0;
@@ -51,6 +55,7 @@ export function selectableChapterSources(
     }
   };
   eligible.sort((a, b) =>
+    ((failedSet.has(a.source) ? 1 : 0) - (failedSet.has(b.source) ? 1 : 0)) ||
     (healthRank(a.health) - healthRank(b.health)) ||
     (sourceSpeedRank ? sourceSpeedRank(a.source) - sourceSpeedRank(b.source) : 0) ||
     a.sourceRank - b.sourceRank ||

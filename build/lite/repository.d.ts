@@ -1,6 +1,8 @@
 import type { Pool } from 'pg';
 import { type LitePriority, type LiteTask, type LiteTaskState, type LiteTaskType } from './types.js';
 import { DiversitySelectionHistory } from './dynamic-diversity-history.js';
+import { type AdaptiveSourceProfile } from './adaptive-health.js';
+import { type AutoRecoveryCycleSummary } from './error-recovery.js';
 import { type PublicationCategory } from './category-balancer.js';
 type Db = Pick<Pool, 'query' | 'connect'>;
 /**
@@ -662,8 +664,18 @@ export declare class LiteRepository {
      * confirmed healthy alternative.
      */
     recordSourceFailure(source: string, error: unknown): Promise<void>;
+    private persistAdaptiveFailureUpdate;
     private deferReadyTasksForCoolingSource;
-    recordSourceSuccess(source: string): Promise<void>;
+    recordSourceSuccess(source: string, latencyMs?: number): Promise<void>;
+    /**
+     * Transitions a cooled source that passed the bounded admission probe into
+     * RAMP_1 (`RECOVERING`) rather than unleashing 100% concurrency immediately.
+     */
+    recordSourceProbeRecovered(source: string): Promise<void>;
+    /** Loads persistent adaptive per-source limits/ceilings for hydration into HostRateLimiter & LiteExecutor. */
+    loadAdaptiveSourceProfiles(): Promise<AdaptiveSourceProfile[]>;
+    /** Clears only unconfirmed upload slots without touching valid PERSISTED rows. */
+    clearUnconfirmedUploadsForTask(taskId: string): Promise<number>;
     /**
      * The UNKNOWN receipt proof is deliberately expensive: it must join the
      * durable upload intent to a Telegram media row before any task can reopen.
@@ -686,6 +698,7 @@ export declare class LiteRepository {
         publishable: number;
         publishRepairs: number;
         sourceCooldownRecoveries: number;
+        autoRecovery?: AutoRecoveryCycleSummary | null;
     }>;
     operationalSnapshot(): Promise<Array<{
         priority: LitePriority;

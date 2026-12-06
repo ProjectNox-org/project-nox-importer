@@ -31,4 +31,8 @@ export interface WebpOptimizeResult {
     skippedReason: string | null;
 }
 export declare function isAnimatedGif(bytes: Uint8Array): boolean;
+export declare function convertAnimatedWebpToStaticWebp(inputBytes: Uint8Array): Promise<{
+    bytes: Uint8Array;
+    info: ImageInfo;
+}>;
 export declare function optimizePageToWebp(inputBytes: Uint8Array, options?: WebpOptimizeOptions): Promise<WebpOptimizeResult>;
