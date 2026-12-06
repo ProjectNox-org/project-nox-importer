@@ -79,6 +79,7 @@ export declare class ImporterLiteRuntime {
     private emptyClaimCooldownUntil;
     private readonly crossSourceMetadataGate;
     private readonly crossSourceDiscoveryLaneGate;
+    private readonly blockedRecoveryDiscoveryGate;
     private sourceMetadataPoolWaitStartedAt;
     private readonly sourceAdmissionGate;
     private lastMetadataEnrichmentAt;

@@ -403,7 +403,9 @@ export declare class LiteRepository {
      * P1 reserve.  It owns one explicit, low-rate source-metadata lane; the
      * normal task claim remains the authority for all chapter/catalog work.
      */
-    claimCrossSourceMetadataDiscovery(workerId: string, leaseSeconds: number): Promise<LiteTask | null>;
+    claimCrossSourceMetadataDiscovery(workerId: string, leaseSeconds: number, options?: {
+        blockedOnly?: boolean;
+    }): Promise<LiteTask | null>;
     /**
      * One first-pass catalog claim is kept independent from the chapter queue.
      * It is limited by the runtime to a single slot and only applies before a
@@ -631,7 +633,7 @@ export declare class LiteRepository {
     /** Persist successful unchanged observations in one owner-fenced SQL write. */
     finishUnchangedMonitors(batch: import('./monitor-finish-batcher.js').MonitorFinish[]): Promise<Set<string>>;
     finish(task: LiteTask, workerId: string, outcome: {
-        state: Extract<LiteTaskState, 'DONE' | 'RETRY_WAIT' | 'BLOCKED'>;
+        state: Extract<LiteTaskState, 'DONE' | 'READY' | 'RETRY_WAIT' | 'BLOCKED'>;
         reason?: string | null;
         nextRunAt?: Date;
         checkpoint?: Record<string, unknown>;

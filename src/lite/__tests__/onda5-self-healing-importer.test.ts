@@ -537,4 +537,97 @@ describe('Onda 5 Self-Healing Autonomous Importer', () => {
     expect(finished[0].reason).toContain('SECOND_ROUTE_REACHED');
     expect(finished[0].checkpoint.failedSources).toEqual(['src-fail', 'src-ok']);
   });
+
+  it('closes display_number published and obsolete catalog tasks, promotes RETRY_WAIT/READY v7, and reconstructs defective tasks with traceability', async () => {
+    const db = new PGlite();
+    await db.exec(schemaV3);
+    await db.exec(adaptiveMigration);
+    await db.exec(continuousRecoveryMigration);
+    const pool = poolFor(db);
+    const repo = new LiteRepository(pool);
+
+    const wId = '00000000-0000-4000-8000-0000000000e1';
+    const wLegacy = '00000000-0000-4000-8000-0000000000e2';
+    const userId = '00000000-0000-4000-8000-000000000001';
+    const mediaId = '00000000-0000-4000-8000-0000000000e9';
+    const chId = '00000000-0000-4000-8000-0000000000ec';
+
+    await db.query(`INSERT INTO importer_sources(id, name, base_url, enabled, status, rate_limit_per_second)
+      VALUES ('src-bad','Bad','https://bad.example',true,'ACTIVE',2.0),
+             ('src-alt','Alt','https://alt.example',true,'ACTIVE',2.0),
+             ('src-off','Off','https://off.example',false,'DISABLED',2.0)`);
+    await db.query(`INSERT INTO importer_lite_source_health(source, health, consecutive_failures)
+      VALUES ('src-bad','DEGRADED',4), ('src-alt','HEALTHY',0)`);
+
+    await db.query(`INSERT INTO works(id, title, slug, content_rating, published)
+      VALUES ($1::uuid, 'Recon Work', 'recon-work', 'GENERAL', true),
+             ($2::uuid, 'Obsolete Work', 'obsolete-work', 'GENERAL', true)`, [wId, wLegacy]);
+    await db.query(`INSERT INTO media(id, provider, provider_key, mime, width, height, bytes, sha256, created_by, storage_ready, purpose)
+      VALUES ($1::uuid, 'telegram', 'pk-rec', 'image/webp', 800, 1200, 1200, 'sha-rec', $2::uuid, true, 'chapter')`, [mediaId, userId]);
+
+    // Published chapter matched via display_number='77' even if canonical_chapter_key differs slightly
+    await db.query(`INSERT INTO chapters(id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, origin, published_at)
+      VALUES ($1::uuid, $2::uuid, 77, '77', 'en|default|chapter|77|-', 'n|0|0000000077', 'MANUAL', now())`, [chId, wId]);
+    await db.query(`INSERT INTO pages(chapter_id, position, media_id, width, height) VALUES ($1::uuid, 1, $2::uuid, 800, 1200)`, [chId, mediaId]);
+
+    await db.query(`INSERT INTO importer_work_mappings(work_id, source, source_work_id, source_slug, source_title, sync_status)
+      VALUES ($1::uuid, 'src-alt', 'sw-alt', 'recon-work', 'Recon Work', 'SYNCED')`, [wId]);
+    await db.query(`INSERT INTO importer_lite_chapter_sources(work_id, canonical_chapter_key, source, source_work_id, source_chapter_id, confirmed, has_chapter)
+      VALUES ($1::uuid, 'pt-br|default|chapter|88|-', 'src-alt', 'sw-alt', 'sc88', true, true)`, [wId]);
+
+    const oldTs = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+    await db.query(`INSERT INTO importer_lite_tasks(task_type, work_id, work_key, chapter_key, state, priority, base_priority, idempotency_key, attempts, max_attempts, reason, payload, checkpoint, next_run_at, updated_at)
+      VALUES
+        ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|77|-', 'BLOCKED', 2, 2, 't-disp', 3, 8, 'MAX_ATTEMPTS_EXHAUSTED', '{}'::jsonb, '{}'::jsonb, $3::timestamptz, $3::timestamptz),
+        ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|88|-', 'BLOCKED', 2, 2, 't-col', 5, 8, 'CHAPTER_NUMBER_COLLISION_REQUIRES_READER_MIGRATION', '{}'::jsonb, '{"lastFailedSource":"src-bad","selectedSource":"src-bad"}'::jsonb, $3::timestamptz, now() - interval '2 minutes'),
+        ('IMPORT_CHAPTER', $1::uuid, 'work:'||$1::text, 'pt-br|default|chapter|89|-', 'BLOCKED', 2, 2, 't-missing-alt', 8, 8, 'PAGE_HTTP_403', '{}'::jsonb, '{"lastFailedSource":"src-bad","selectedSource":"src-bad"}'::jsonb, $3::timestamptz, $3::timestamptz),
+        ('CATALOG', $2::uuid, 'work:'||$2::text, NULL, 'BLOCKED', 2, 2, 't-dis', 3, 8, 'SOURCE_DISABLED', '{"source":"src-off"}'::jsonb, '{}'::jsonb, $3::timestamptz, $3::timestamptz),
+        ('CATALOG', $2::uuid, 'work:'||$2::text, NULL, 'BLOCKED', 2, 2, 't-amb', 3, 8, 'Marked as AMBIGUOUS in mapping table', '{"source":"src-alt"}'::jsonb, '{}'::jsonb, $3::timestamptz, $3::timestamptz),
+        ('CATALOG', $1::uuid, 'work:'||$1::text, NULL, 'BLOCKED', 2, 2, 't-cat', 4, 8, 'MANHASTRO_INVALID_CHAPTER_RESPONSE', '{"source":"src-alt"}'::jsonb, '{}'::jsonb, $3::timestamptz, now() - interval '2 minutes'),
+        ('CATALOG', $1::uuid, 'work:'||$1::text, NULL, 'RETRY_WAIT', 3, 3, 'lite:catalog:src-alt:sw-alt', 1, 8, 'RETRY', '{"source":"src-alt"}'::jsonb, '{}'::jsonb, $3::timestamptz, $3::timestamptz),
+        ('CATALOG', $1::uuid, 'work:'||$1::text, NULL, 'READY', 3, 3, 'lite:metadata:cross-source:v7:'||$1::text, 0, 16, NULL, '{}'::jsonb, '{}'::jsonb, $3::timestamptz, $3::timestamptz)`,
+      [wId, wLegacy, oldTs]);
+
+    // Verify blockedOnly filter ignores generic P2 READY task before Strategy 5b promotes it
+    expect(await repo.claimCrossSourceMetadataDiscovery('w-blocked-only', 90, { blockedOnly: true })).toBeNull();
+
+    const res = await runDeterministicAutoRecoveryCycle(
+      pool,
+      async () => {},
+      { batchLimit: 50, crossSourceLimit: 50, runDeepMaintenance: true },
+    );
+    expect(res.closedResolved).toBe(2); // t-disp (by display_number) + t-dis (SOURCE_DISABLED)
+    expect(res.reconstructedTasks).toBeGreaterThanOrEqual(2); // t-col + t-cat
+
+    const rows = (await db.query<{ idempotency_key: string; state: string; priority: number; attempts: number; payload: any; checkpoint: any }>(
+      `SELECT idempotency_key, state, priority, attempts, payload, checkpoint FROM importer_lite_tasks`,
+    )).rows;
+    const byKey = new Map(rows.map((r) => [r.idempotency_key, r]));
+
+    expect(byKey.get('t-disp')?.state).toBe('DONE');
+    expect(byKey.get('t-dis')?.state).toBe('DONE');
+    expect(byKey.get('t-dis')?.checkpoint?.closedAsObsolete).toBe(true);
+    expect(byKey.get('t-amb')?.state).toBe('BLOCKED'); // AMBIGUOUS stays untouched for human review
+
+    expect(byKey.get('t-col')?.state).toBe('READY');
+    expect(byKey.get('t-col')?.attempts).toBe(0);
+    expect(byKey.get('t-col')?.checkpoint?.reconstructedFrom?.previousReason).toContain('CHAPTER_NUMBER_COLLISION');
+    expect(byKey.get('t-col')?.checkpoint?.failedSources).toEqual(['src-bad']);
+
+    expect(byKey.get('t-cat')?.state).toBe('READY');
+    expect(byKey.get('t-cat')?.checkpoint?.reconstructedFrom?.previousReason).toBe('MANHASTRO_INVALID_CHAPTER_RESPONSE');
+
+    // Strategy 5a woke RETRY_WAIT mapped catalog & Strategy 5b promoted READY P2 v7 task
+    expect(byKey.get('lite:catalog:src-alt:sw-alt')).toMatchObject({ state: 'READY', priority: 2 });
+    const v7 = byKey.get(`lite:metadata:cross-source:v7:${wId}`)!;
+    expect(v7.state).toBe('READY');
+    expect(v7.priority).toBe(2);
+    expect(v7.payload.blockedWorkRecovery).toBe(true);
+
+    // blockedOnly claim now immediately picks the promoted v7 task
+    const claimed = await repo.claimCrossSourceMetadataDiscovery('w-blocked-only', 90, { blockedOnly: true });
+    expect(claimed?.idempotencyKey).toBe(`lite:metadata:cross-source:v7:${wId}`);
+
+    await db.close();
+  }, 30_000);
 });
