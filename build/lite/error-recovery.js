@@ -76,9 +76,9 @@ function nextReevaluationExprSql() {
   END`;
 }
 export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, options = {}) {
-    const limit = Math.max(10, Math.min(300, options.batchLimit ?? 200));
-    const crossSourceLimit = Math.max(1, Math.min(80, options.crossSourceLimit ?? 40));
-    const maxInFlightRecoveryReady = Math.max(200, options.maxInFlightRecoveryReady ?? 600);
+    const limit = Math.max(10, Math.min(350, options.batchLimit ?? 250));
+    const crossSourceLimit = Math.max(1, Math.min(150, options.crossSourceLimit ?? 100));
+    const maxInFlightRecoveryReady = Math.max(200, options.maxInFlightRecoveryReady ?? 1600);
     const summary = {
         closedResolved: 0,
         healedFalseDegradedSources: 0,
@@ -244,13 +244,14 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
          )
     `).catch(() => ({ rowCount: 0 }));
         summary.healedFalseDegradedSources = (healedNovel.rowCount || 0) + (healed.rowCount || 0);
-        // Strategy 3: Check current in-flight P1 recovery backlog (never count P0 tasks!)
+        // Strategy 3: Check current in-flight P1 recovery chapter backlog (never count P0 or CATALOG tasks!)
         const inFlightRes = await client.query(`
       SELECT count(*)::int AS cnt
       FROM importer_lite_tasks
       WHERE state = 'READY'
         AND priority = 2
         AND monitoring = false
+        AND task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
         AND (checkpoint ? 'recoveryAttempts' OR checkpoint ? 'autoRecoveryRounds' OR checkpoint ? 'manualRecoveryRunId')
     `).catch(() => ({ rows: [{ cnt: 0 }] }));
         const currentRecoveryReady = Number(inFlightRes.rows[0]?.cnt || 0);
@@ -261,13 +262,40 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
             // Clear p1_completed traps and wake ALL recoverable BLOCKED / stuck RETRY_WAIT tasks across
             // IMPORT_CHAPTER, CATALOG, and PUBLISH — ZERO permanent abandonment wall!
             const woken = await client.query(`
-        WITH candidates AS MATERIALIZED (
+        WITH raw_candidates AS (
           SELECT t.id,
                  t.work_key,
                  t.work_id,
                  t.task_type,
+                 t.priority,
+                 t.updated_at,
                  COALESCE((t.checkpoint->>'recoveryAttempts')::int, (t.checkpoint->>'autoRecoveryRounds')::int, 0) AS prev_rounds,
-                 t.reason AS prev_reason
+                 t.reason AS prev_reason,
+                 CASE WHEN t.task_type = 'CATALOG' THEN 0 WHEN t.task_type = 'PUBLISH' THEN 1 ELSE 2 END AS task_type_rank,
+                 COALESCE(
+                   (
+                     SELECT cs.source
+                     FROM importer_lite_chapter_sources cs
+                     JOIN importer_sources s ON s.id = cs.source
+                     LEFT JOIN importer_lite_source_health h ON h.source = cs.source
+                     WHERE t.task_type = 'IMPORT_CHAPTER'
+                       AND t.work_id IS NOT NULL
+                       AND cs.work_id = t.work_id
+                       AND cs.canonical_chapter_key = t.chapter_key
+                       AND cs.confirmed = true
+                       AND COALESCE(cs.has_chapter, true) = true
+                       AND s.enabled = true
+                       AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                       AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                       AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                       AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                       AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+                     ORDER BY COALESCE(h.consecutive_failures, 0) ASC, cs.source ASC
+                     LIMIT 1
+                   ),
+                   NULLIF(t.payload->>'source', ''),
+                   t.work_key
+                 ) AS primary_source
           FROM importer_lite_tasks t
           WHERE t.task_type IN ('IMPORT_CHAPTER', 'CATALOG', 'PUBLISH')
             AND (
@@ -281,6 +309,18 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
             AND (
               COALESCE(t.reason, '') NOT LIKE 'Conflict or low confidence%'
               OR COALESCE((t.checkpoint->>'recoveryAttempts')::int, (t.checkpoint->>'autoRecoveryRounds')::int, 0) < 1
+            )
+            AND NOT (
+              t.task_type = 'IMPORT_CHAPTER'
+              AND (
+                SELECT count(*)
+                FROM importer_lite_tasks ex
+                WHERE ex.work_key = t.work_key
+                  AND ex.state = 'READY'
+                  AND ex.priority = 2
+                  AND ex.monitoring = false
+                  AND (ex.checkpoint ? 'manualRecoveryRunId' OR ex.checkpoint ? 'recoveryAttempts')
+              ) >= 10
             )
             AND (
               t.task_type <> 'PUBLISH'
@@ -329,8 +369,31 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
             t.priority ASC,
             t.updated_at ASC,
             t.id ASC
+          LIMIT GREATEST($1 * 8, 1200)
+        ),
+        per_work AS (
+          SELECT *,
+                 ROW_NUMBER() OVER (PARTITION BY work_key ORDER BY task_type_rank ASC, priority ASC, updated_at ASC, id ASC) AS work_rn
+          FROM raw_candidates
+        ),
+        fair_interleaved AS (
+          SELECT *,
+                 ROW_NUMBER() OVER (PARTITION BY primary_source ORDER BY task_type_rank ASC, priority ASC, updated_at ASC, id ASC) AS src_rn
+          FROM per_work
+          WHERE work_rn <= 8
+        ),
+        ranked AS (
+          SELECT id, work_key, work_id, task_type, prev_rounds, prev_reason, src_rn, task_type_rank, priority, updated_at
+          FROM fair_interleaved
+          ORDER BY src_rn ASC, task_type_rank ASC, priority ASC, updated_at ASC, id ASC
           LIMIT $1
-          FOR UPDATE OF t SKIP LOCKED
+        ),
+        candidates AS MATERIALIZED (
+          SELECT locked.id, r.work_key, r.work_id, r.task_type, r.prev_rounds, r.prev_reason
+          FROM ranked r
+          JOIN importer_lite_tasks locked ON locked.id = r.id
+          ORDER BY r.src_rn ASC, r.task_type_rank ASC, r.priority ASC, r.updated_at ASC, locked.id ASC
+          FOR UPDATE OF locked SKIP LOCKED
         ),
         numbered AS (
           SELECT id, work_key, work_id, task_type, prev_rounds, prev_reason, row_number() OVER () AS rn
@@ -596,9 +659,24 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
                 touchedWorkKeys.push(r.work_key);
                 newlyDispatchedTaskIds.push(r.id);
             }
+        }
+        // Strategy 5a/5b: Check recovery catalog queue budget independently so cross-source discovery
+        // never stalls while IMPORT_CHAPTER recovery capacity is saturated.
+        if (options.runDeepMaintenance !== false) {
+            const inFlightCatalogRecRes = await client.query(`
+        SELECT count(*)::int AS cnt
+        FROM importer_lite_tasks
+        WHERE state = 'READY'
+          AND task_type = 'CATALOG'
+          AND priority = 2
+          AND monitoring = false
+          AND (checkpoint ? 'blockedChapterAltSync' OR checkpoint ? 'orphanRouteSync' OR payload ? 'blockedWorkRecovery')
+      `).catch(() => ({ rows: [{ cnt: 0 }] }));
+            const catalogBudget = Math.max(0, Math.min(crossSourceLimit, 250 - Number(inFlightCatalogRecRes.rows[0]?.cnt || 0)));
             // Strategy 5a: Sync already-mapped alternative active sources FIRST for works whose chapter
             // is blocked on a failing source (e.g. egotoons/hanamiheaven/neotoons multi-mapped works).
-            const syncMapped = await client.query(`
+            const syncMapped = catalogBudget > 0
+                ? await client.query(`
         WITH blocked_works AS MATERIALIZED (
           SELECT DISTINCT t.work_id, t.chapter_key
           FROM importer_lite_tasks t
@@ -660,9 +738,11 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
         WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
           AND importer_lite_tasks.updated_at < now() - interval '30 minutes'
         RETURNING id::text AS id, work_key
-      `, [crossSourceLimit]).catch(() => ({ rowCount: 0, rows: [] }));
+      `, [catalogBudget]).catch(() => ({ rowCount: 0, rows: [] }))
+                : { rowCount: 0, rows: [] };
             // Strategy 5b: Queue bounded P2 cross-source discovery for single-source BLOCKED works
-            const crossSource = await client.query(`
+            const crossSource = catalogBudget > 0
+                ? await client.query(`
         WITH target_works AS (
           SELECT DISTINCT t.work_id
           FROM importer_lite_tasks t
@@ -714,7 +794,8 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
         WHERE importer_lite_tasks.state IN ('DONE', 'BLOCKED')
           AND importer_lite_tasks.updated_at < now() - interval '1 hour'
         RETURNING id::text AS id, work_key
-      `, [crossSourceLimit]).catch(() => ({ rowCount: 0, rows: [] }));
+      `, [catalogBudget]).catch(() => ({ rowCount: 0, rows: [] }))
+                : { rowCount: 0, rows: [] };
             batchCrossSourceCount = (syncMapped.rowCount || 0) + (crossSource.rowCount || 0);
             summary.queuedCrossSourceDiscovery = batchCrossSourceCount;
             for (const r of [...syncMapped.rows, ...crossSource.rows]) {
