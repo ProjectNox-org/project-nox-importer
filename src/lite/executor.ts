@@ -1138,14 +1138,24 @@ export class LiteExecutor {
   private async mapCanonicalChapter(client: Pick<Pool, 'query'>, task: LiteTask, chapterId: string): Promise<string> {
     const display = String(task.payload.displayNumber || '0');
     const mapped = await client.query<{ chapter_id: string }>(
-      `INSERT INTO importer_lite_chapters(work_id,canonical_chapter_key,chapter_id,display_number,order_key,edition,language)
-       VALUES($1::uuid,$2,$3::uuid,$4,$5,$6,$7)
-       ON CONFLICT(work_id,canonical_chapter_key) DO UPDATE SET chapter_id=importer_lite_chapters.chapter_id
-       RETURNING chapter_id`,
+      `WITH inserted AS (
+         INSERT INTO importer_lite_chapters(work_id,canonical_chapter_key,chapter_id,display_number,order_key,edition,language)
+         SELECT $1::uuid,$2,$3::uuid,$4,$5,$6,$7
+         WHERE NOT EXISTS (
+           SELECT 1 FROM importer_lite_chapters ilc_dup WHERE ilc_dup.chapter_id=$3::uuid
+         )
+         ON CONFLICT(work_id,canonical_chapter_key) DO UPDATE SET chapter_id=importer_lite_chapters.chapter_id
+         RETURNING chapter_id
+       )
+       SELECT COALESCE(
+         (SELECT chapter_id FROM inserted LIMIT 1),
+         (SELECT chapter_id FROM importer_lite_chapters WHERE work_id=$1::uuid AND canonical_chapter_key=$2 LIMIT 1),
+         (SELECT chapter_id FROM importer_lite_chapters WHERE chapter_id=$3::uuid LIMIT 1)
+       ) AS chapter_id`,
       [task.workId, task.chapterKey, chapterId, display, String(task.payload.orderKey || display),
         String(task.payload.edition || 'default'), String(task.payload.language || 'und')],
     );
-    return mapped.rows[0].chapter_id;
+    return mapped.rows[0]?.chapter_id ?? chapterId;
   }
 
   private async createOrLoadChapter(task: LiteTask, knownLegacy?: LegacyMappedChapter | null): Promise<string> {
@@ -1228,11 +1238,20 @@ export class LiteExecutor {
             SELECT chapter_id FROM existing_mapping
             UNION ALL
             SELECT id AS chapter_id FROM durable_chapter
+          ), mapped AS (
+            INSERT INTO importer_lite_chapters(work_id,canonical_chapter_key,chapter_id,display_number,order_key,edition,language)
+            SELECT $2::uuid,$5,chapter_id,$4,$6,$8,$9 FROM chosen_chapter
+            WHERE NOT EXISTS (
+              SELECT 1 FROM importer_lite_chapters ilc_dup WHERE ilc_dup.chapter_id = chosen_chapter.chapter_id
+            )
+            ON CONFLICT(work_id,canonical_chapter_key) DO UPDATE SET chapter_id=importer_lite_chapters.chapter_id
+            RETURNING chapter_id
           )
-          INSERT INTO importer_lite_chapters(work_id,canonical_chapter_key,chapter_id,display_number,order_key,edition,language)
-          SELECT $2::uuid,$5,chapter_id,$4,$6,$8,$9 FROM chosen_chapter
-          ON CONFLICT(work_id,canonical_chapter_key) DO UPDATE SET chapter_id=importer_lite_chapters.chapter_id
-          RETURNING chapter_id`, [chapterId, task.workId, numeric, display, task.chapterKey, orderKey, kind, edition, language, title, fallbackChapterId]);
+          SELECT COALESCE(
+            (SELECT chapter_id FROM mapped LIMIT 1),
+            (SELECT chapter_id FROM importer_lite_chapters WHERE work_id=$2::uuid AND canonical_chapter_key=$5 LIMIT 1),
+            (SELECT ilc.chapter_id FROM importer_lite_chapters ilc JOIN chosen_chapter cc ON cc.chapter_id = ilc.chapter_id LIMIT 1)
+          ) AS chapter_id`, [chapterId, task.workId, numeric, display, task.chapterKey, orderKey, kind, edition, language, title, fallbackChapterId]);
       } catch (error: any) {
         const msgAndConstraint = `${String(error?.message || '')} ${String(error?.constraint || '')}`;
         if (error?.code === '23505' && /importer_lite_chapters_chapter_id_key/i.test(msgAndConstraint)) {
@@ -1255,11 +1274,20 @@ export class LiteExecutor {
                SELECT chapter_id FROM existing_key
                UNION ALL
                SELECT id AS chapter_id FROM inserted_chapter
+             ), mapped AS (
+               INSERT INTO importer_lite_chapters(work_id, canonical_chapter_key, chapter_id, display_number, order_key, edition, language)
+               SELECT $2::uuid, $5, chapter_id, $4, $6, $8, $9 FROM chosen
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM importer_lite_chapters ilc_dup WHERE ilc_dup.chapter_id = chosen.chapter_id
+               )
+               ON CONFLICT (work_id, canonical_chapter_key) DO UPDATE SET chapter_id = importer_lite_chapters.chapter_id
+               RETURNING chapter_id
              )
-             INSERT INTO importer_lite_chapters(work_id, canonical_chapter_key, chapter_id, display_number, order_key, edition, language)
-             SELECT $2::uuid, $5, chapter_id, $4, $6, $8, $9 FROM chosen
-             ON CONFLICT (work_id, canonical_chapter_key) DO UPDATE SET chapter_id = importer_lite_chapters.chapter_id
-             RETURNING chapter_id`,
+             SELECT COALESCE(
+               (SELECT chapter_id FROM mapped LIMIT 1),
+               (SELECT chapter_id FROM importer_lite_chapters WHERE work_id = $2::uuid AND canonical_chapter_key = $5 LIMIT 1),
+               (SELECT ilc.chapter_id FROM importer_lite_chapters ilc JOIN chosen ch ON ch.chapter_id = ilc.chapter_id LIMIT 1)
+             ) AS chapter_id`,
             [chapterId, task.workId, numeric, display, task.chapterKey, orderKey, kind, edition, language, title, randomUUID()],
           );
           const freshId = freshMapped.rows[0]?.chapter_id;
@@ -1366,11 +1394,18 @@ export class LiteExecutor {
          ), mapped AS (
            INSERT INTO importer_lite_chapters(work_id, canonical_chapter_key, chapter_id, display_number, order_key, edition, language)
            SELECT $5::uuid, $8, chapter_id, $7, $9, $11, $12 FROM chosen_chapter
+           WHERE NOT EXISTS (
+             SELECT 1 FROM importer_lite_chapters ilc_dup WHERE ilc_dup.chapter_id = chosen_chapter.chapter_id
+           )
            ON CONFLICT (work_id, canonical_chapter_key) DO UPDATE SET chapter_id = importer_lite_chapters.chapter_id
            RETURNING chapter_id
          )
          SELECT EXISTS(SELECT 1 FROM fenced_checkpoint) AS fenced,
-                (SELECT chapter_id FROM mapped LIMIT 1) AS chapter_id`,
+                COALESCE(
+                  (SELECT chapter_id FROM mapped LIMIT 1),
+                  (SELECT chapter_id FROM importer_lite_chapters WHERE work_id = $5::uuid AND canonical_chapter_key = $8 LIMIT 1),
+                  (SELECT ilc.chapter_id FROM importer_lite_chapters ilc JOIN chosen_chapter cc ON cc.chapter_id = ilc.chapter_id LIMIT 1)
+                ) AS chapter_id`,
         [
           task.id,
           workerId,
@@ -1418,11 +1453,18 @@ export class LiteExecutor {
            ), mapped AS (
              INSERT INTO importer_lite_chapters(work_id, canonical_chapter_key, chapter_id, display_number, order_key, edition, language)
              SELECT $5::uuid, $8, chapter_id, $7, $9, $11, $12 FROM chosen
+             WHERE NOT EXISTS (
+               SELECT 1 FROM importer_lite_chapters ilc_dup WHERE ilc_dup.chapter_id = chosen.chapter_id
+             )
              ON CONFLICT (work_id, canonical_chapter_key) DO UPDATE SET chapter_id = importer_lite_chapters.chapter_id
              RETURNING chapter_id
            )
            SELECT EXISTS(SELECT 1 FROM fenced_checkpoint) AS fenced,
-                  (SELECT chapter_id FROM mapped LIMIT 1) AS chapter_id`,
+                  COALESCE(
+                    (SELECT chapter_id FROM mapped LIMIT 1),
+                    (SELECT chapter_id FROM importer_lite_chapters WHERE work_id = $5::uuid AND canonical_chapter_key = $8 LIMIT 1),
+                    (SELECT ilc.chapter_id FROM importer_lite_chapters ilc JOIN chosen ch ON ch.chapter_id = ilc.chapter_id LIMIT 1)
+                  ) AS chapter_id`,
           [
             task.id,
             workerId,
