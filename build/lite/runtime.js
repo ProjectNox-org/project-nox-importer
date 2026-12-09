@@ -1912,18 +1912,18 @@ export class ImporterLiteRuntime {
             const slightMajor = Math.max(4, targetSize - slightMinor);
             const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
             if (sampleCount >= 15) {
-                if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 13)
-                    || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 13.0)) {
+                if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 12)
+                    || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 10.0)) {
                     return { normal: minor, adult: major };
                 }
-                if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 12.0) {
+                if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 10.5) {
                     return { normal: slightMinor, adult: slightMajor };
                 }
-                if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 13)
-                    || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 13.0)) {
+                if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 12)
+                    || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 10.0)) {
                     return { normal: major, adult: minor };
                 }
-                if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 12.0) {
+                if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 10.5) {
                     return { normal: slightMajor, adult: slightMinor };
                 }
             }
@@ -1936,7 +1936,7 @@ export class ImporterLiteRuntime {
         ]);
         this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({
             targetSize,
-            maxPerSource: 2,
+            maxPerSource: targetSize >= 24 ? 3 : 2,
             sourceTiers,
             categoryCaps,
         })
@@ -3952,6 +3952,9 @@ export class ImporterLiteRuntime {
                     if (trackedClaimTaskId) {
                         this.inFlightClaimSourceByTaskId.delete(trackedClaimTaskId);
                     }
+                    if (task) {
+                        this.emptyTierClaimMemo?.clear();
+                    }
                     if (activeCategory)
                         this.getCategoryBalancer().releaseActive(activeCategory);
                     if (admissionAcquired)
@@ -4143,7 +4146,7 @@ export class ImporterLiteRuntime {
                     const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
-                    const memoTtlMs = requireP1A ? 800 : 500;
+                    const memoTtlMs = requireP1A ? 1200 : 900;
                     if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
                         return null;
                     }
@@ -4163,14 +4166,10 @@ export class ImporterLiteRuntime {
                     }
                     return null;
                 };
-                // Keep P1-A strictly ahead of P1-B within each category, and exhaust fair-unsaturated sources across
-                // preferred/opposite categories before relaxing to hardExcluded caps. When preferredCat is <12/min
-                // in the last 60s, relax fairMaxChapters->maxChapters for P1-A before spilling workers to otherCat.
-                const prefUrgentLag = typeof balancer.countInWindow === 'function'
-                    ? balancer.countInWindow(preferredCat, 60_000) < 15
-                    : false;
+                // Keep P1-A strictly ahead of P1-B within each category, always exhausting hard-cap P1-A
+                // capacity in preferredCat before admitting P1-B, and only spilling to otherCat afterward.
                 task = await tryClaimCategoryTier(preferredCat, true, false);
-                if (!task && prefUrgentLag && hardExcludedForMemo.length < excludedSources.length) {
+                if (!task && hardExcludedForMemo.length < excludedSources.length) {
                     task = await tryClaimCategoryTier(preferredCat, true, true);
                 }
                 if (!task)
@@ -4180,11 +4179,7 @@ export class ImporterLiteRuntime {
                 if (!task)
                     task = await tryClaimCategoryTier(otherCat, false, false);
                 if (!task && hardExcludedForMemo.length < excludedSources.length) {
-                    if (!prefUrgentLag) {
-                        task = await tryClaimCategoryTier(preferredCat, true, true);
-                    }
-                    if (!task)
-                        task = await tryClaimCategoryTier(preferredCat, false, true);
+                    task = await tryClaimCategoryTier(preferredCat, false, true);
                     if (!task)
                         task = await tryClaimCategoryTier(otherCat, true, true);
                     if (!task)
