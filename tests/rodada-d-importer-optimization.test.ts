@@ -6,6 +6,12 @@ import { FleurBlancheAdapter } from '../src/sources/fleurblanche/fleurblanche-ad
 import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapter.js';
 import { WpGalleryAdapter } from '../src/sources/common/wpgallery-adapter.js';
 import { KNOWN_PLACEHOLDER_HASHES, LiteExecutor } from '../src/lite/executor.js';
+import {
+  P0CycleCoordinator,
+  SettingsP0CyclePersistence,
+  SourceCatalogMatcher,
+  SqlP0CyclePersistence,
+} from '../src/lite/p0-cycle-coordinator.js';
 import { SourcePerformanceTracker } from '../src/lite/source-performance.js';
 import { computeAdaptiveFailurePatch, computeSuccessTransition } from '../src/lite/adaptive-health.js';
 import type { Pool } from 'pg';
@@ -354,5 +360,35 @@ describe('Rodada D Importer Optimization Regressions', () => {
       fairMaxChapters: 5,
       maxPagesPerChapter: 6,
     });
+  });
+
+  it('compacts SettingsP0CyclePersistence coverage/history and avoids retaining huge state.coverage objects in P0CycleCoordinator', async () => {
+    const savedValues: string[] = [];
+    const fakeDb = {
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO public.settings')) {
+          savedValues.push(String(params[1] || ''));
+        }
+        return { rows: [], rowCount: 1 };
+      },
+    };
+    const fakePrimary = new SqlP0CyclePersistence(fakeDb);
+    const settingsPersistence = new SettingsP0CyclePersistence(fakeDb, fakePrimary);
+    const manyWorks = Array.from({ length: 1250 }, (_, idx) => ({
+      id: `work-${idx}`,
+      title: `Obra ${idx}`,
+      aliases: [],
+    }));
+    const coordinator = new P0CycleCoordinator({
+      matcher: new SourceCatalogMatcher(manyWorks),
+      persistence: settingsPersistence,
+    });
+    await coordinator.startCycle();
+    await coordinator.recordSourceCatalog('manhastro', [{ sourceWorkId: 'm-1', title: 'Obra 0' }]);
+    const persistedJson = JSON.parse(savedValues[savedValues.length - 1]);
+    expect(Object.keys(persistedJson.coverage)).toHaveLength(1000);
+    expect(persistedJson.metadata.coverageSummary.totalEntries).toBe(1250);
+    expect(persistedJson.metadata.coverageSummary.truncated).toBe(true);
+    expect((coordinator as any).state.coverage).toBeUndefined();
   });
 });

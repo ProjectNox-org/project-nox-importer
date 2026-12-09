@@ -173,6 +173,30 @@ export class InMemoryP0CyclePersistence {
         return true;
     }
 }
+function compactCycleForPersistence(cycle) {
+    const existingSummary = cycle.metadata?.coverageSummary;
+    const coverageEntries = Object.entries(cycle.coverage || {});
+    const countsBySourceAndStatus = {};
+    for (const [key, entry] of coverageEntries) {
+        const sourceId = entry?.source || key.split('::')[0] || 'unknown';
+        const stateKey = entry?.state || 'UNKNOWN';
+        if (!countsBySourceAndStatus[sourceId])
+            countsBySourceAndStatus[sourceId] = {};
+        countsBySourceAndStatus[sourceId][stateKey] = (countsBySourceAndStatus[sourceId][stateKey] || 0) + 1;
+    }
+    const sampleSize = Math.min(coverageEntries.length, 1000);
+    const coverageSample = Object.fromEntries(coverageEntries.slice(0, sampleSize));
+    const summary = existingSummary && existingSummary.totalEntries >= coverageEntries.length
+        ? existingSummary
+        : {
+            totalEntries: coverageEntries.length,
+            truncated: coverageEntries.length > sampleSize,
+            sampleSize,
+            countsBySourceAndStatus,
+        };
+    const history = (cycle.history || []).slice(-50);
+    return { coverageSample, coverageSummary: summary, history };
+}
 /** SQL persistence for Yugabyte/PostgreSQL, with no write path to `works`. */
 export class SqlP0CyclePersistence {
     db;
@@ -244,32 +268,17 @@ export class SqlP0CyclePersistence {
     }
     async saveCycle(cycle) {
         await this.ensureSchema();
-        const coverageEntries = Object.entries(cycle.coverage || {});
-        const countsBySourceAndStatus = {};
-        for (const [key, entry] of coverageEntries) {
-            const sourceId = entry?.source || key.split('::')[0] || 'unknown';
-            const stateKey = entry?.state || 'UNKNOWN';
-            if (!countsBySourceAndStatus[sourceId])
-                countsBySourceAndStatus[sourceId] = {};
-            countsBySourceAndStatus[sourceId][stateKey] = (countsBySourceAndStatus[sourceId][stateKey] || 0) + 1;
-        }
-        const sampleSize = Math.min(coverageEntries.length, 1000);
-        const coverageSample = Object.fromEntries(coverageEntries.slice(0, sampleSize));
+        const { coverageSample, coverageSummary, history } = compactCycleForPersistence(cycle);
         const metaPayload = {
             metrics: cycle.metrics,
             sourceProgress: cycle.sourceProgress,
             sourceCatalogs: cycle.sourceCatalogs || {},
             coverage: coverageSample,
             verifiedWorkIds: cycle.verifiedWorkIds || [],
-            history: cycle.history || [],
+            history,
             accumulatedMetrics: cycle.accumulatedMetrics,
             ...(cycle.metadata || {}),
-            coverageSummary: {
-                totalEntries: coverageEntries.length,
-                truncated: coverageEntries.length > sampleSize,
-                sampleSize,
-                countsBySourceAndStatus,
-            },
+            coverageSummary,
         };
         if (this.pkColumn === 'id') {
             await this.db.query(`
@@ -361,9 +370,20 @@ export class SettingsP0CyclePersistence {
         return value ? JSON.parse(value) : null;
     }
     async saveCycle(cycle) {
+        const { coverageSample, coverageSummary, history } = compactCycleForPersistence(cycle);
+        const compactCycle = {
+            ...cycle,
+            coverage: coverageSample,
+            history,
+            metadata: {
+                ...(cycle.metadata || {}),
+                sourceFailures: cycle.metadata?.sourceFailures || {},
+                coverageSummary,
+            },
+        };
         await this.db.query(`
       INSERT INTO public.settings(key,value) VALUES($1,$2)
-      ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [SettingsP0CyclePersistence.KEY, JSON.stringify(cycle)]);
+      ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [SettingsP0CyclePersistence.KEY, JSON.stringify(compactCycle)]);
     }
     async persistMapping(input) {
         return this.mappingPersistence.persistMapping(input);
@@ -487,13 +507,9 @@ export class P0CycleCoordinator {
         // V3.0 Contract B: do not reuse stale NOT_FOUND entries across cycles by default.
         this.negativeCacheTtlMs = Math.max(0, options.negativeCacheTtlMs ?? 0);
     }
-    /**
-     * Rehydrates the last cycle, including its catalogs and audit matrix. A
-     * RUNNING cycle is intentionally resumed with the same id after a reboot.
-     */
-    async ensureLoaded() {
+    async ensureLoadedInternal() {
         if (this.loaded)
-            return this.state ? structuredClone(this.state) : null;
+            return;
         this.state = await this.persistence.loadLatestCycle();
         this.sourceItems.clear();
         this.coverage.clear();
@@ -505,16 +521,40 @@ export class P0CycleCoordinator {
             this.coverage.set(key, entry);
         for (const workId of this.state?.verifiedWorkIds || [])
             this.verifiedWorkIds.add(workId);
-        if (this.state?.metrics) {
-            if (this.canonicalWorkCount > 0 && (!this.state.metrics.canonicalWorks || this.state.metrics.canonicalWorks === 0)) {
-                this.state.metrics.canonicalWorks = this.canonicalWorkCount;
+        if (this.state) {
+            // Keep large coverage/catalog collections exclusively in the live Maps to avoid retaining
+            // duplicate objects or cloning 90MB blobs on repeated state checks.
+            delete this.state.coverage;
+            delete this.state.sourceCatalogs;
+            if (this.state.history && this.state.history.length > 50) {
+                this.state.history = this.state.history.slice(-50);
             }
-            if (this.eligibleWorkCount > 0 && (!this.state.metrics.eligibleWorks || this.state.metrics.eligibleWorks === 0)) {
-                this.state.metrics.eligibleWorks = this.eligibleWorkCount;
+            if (this.state.metrics) {
+                if (this.canonicalWorkCount > 0 && (!this.state.metrics.canonicalWorks || this.state.metrics.canonicalWorks === 0)) {
+                    this.state.metrics.canonicalWorks = this.canonicalWorkCount;
+                }
+                if (this.eligibleWorkCount > 0 && (!this.state.metrics.eligibleWorks || this.state.metrics.eligibleWorks === 0)) {
+                    this.state.metrics.eligibleWorks = this.eligibleWorkCount;
+                }
             }
         }
         this.loaded = true;
-        return this.state ? structuredClone(this.state) : null;
+    }
+    /**
+     * Rehydrates the last cycle, including its catalogs and audit matrix. A
+     * RUNNING cycle is intentionally resumed with the same id after a reboot.
+     */
+    async ensureLoaded() {
+        await this.ensureLoadedInternal();
+        if (!this.state)
+            return null;
+        const snapshot = {
+            ...structuredClone(this.state),
+            sourceCatalogs: Object.fromEntries([...this.sourceItems.entries()].map(([source, items]) => [source, [...items.values()]])),
+            coverage: Object.fromEntries(this.coverage.entries()),
+            verifiedWorkIds: [...this.verifiedWorkIds],
+        };
+        return snapshot;
     }
     requireRunning() {
         if (!this.state || this.state.status !== 'RUNNING')
@@ -524,16 +564,43 @@ export class P0CycleCoordinator {
     async persist() {
         if (!this.state)
             return;
-        this.state.sourceCatalogs = Object.fromEntries([...this.sourceItems.entries()].map(([source, items]) => [source, [...items.values()]]));
-        this.state.coverage = Object.fromEntries(this.coverage.entries());
-        this.state.verifiedWorkIds = [...this.verifiedWorkIds];
-        this.state.metadata = {
-            ...(this.state.metadata || {}),
-            sourceFailures: this.state.metadata?.sourceFailures || {},
-        };
-        this.state.history = this.state.history || [];
+        const isInMemory = this.persistence instanceof InMemoryP0CyclePersistence;
+        const countsBySourceAndStatus = {};
+        const coverageSample = {};
+        let totalEntries = 0;
+        for (const [key, entry] of this.coverage.entries()) {
+            totalEntries++;
+            const sourceId = entry?.source || key.split('::')[0] || 'unknown';
+            const stateKey = entry?.state || 'UNKNOWN';
+            if (!countsBySourceAndStatus[sourceId])
+                countsBySourceAndStatus[sourceId] = {};
+            countsBySourceAndStatus[sourceId][stateKey] = (countsBySourceAndStatus[sourceId][stateKey] || 0) + 1;
+            if (isInMemory || totalEntries <= 1000) {
+                coverageSample[key] = entry;
+            }
+        }
+        const sampleSize = isInMemory ? totalEntries : Math.min(totalEntries, 1000);
+        const history = (this.state.history || []).slice(-50);
+        this.state.history = history;
         this.state.accumulatedMetrics = cloneAccumulatedMetrics(this.state.accumulatedMetrics);
-        await this.persistence.saveCycle(this.state);
+        const persistPayload = {
+            ...this.state,
+            sourceCatalogs: Object.fromEntries([...this.sourceItems.entries()].map(([source, items]) => [source, [...items.values()]])),
+            coverage: coverageSample,
+            verifiedWorkIds: [...this.verifiedWorkIds],
+            metadata: {
+                ...(this.state.metadata || {}),
+                sourceFailures: this.state.metadata?.sourceFailures || {},
+                coverageSummary: {
+                    totalEntries,
+                    truncated: totalEntries > sampleSize,
+                    sampleSize,
+                    countsBySourceAndStatus,
+                },
+            },
+            history,
+        };
+        await this.persistence.saveCycle(persistPayload);
     }
     createCycle() {
         const startedAt = this.now().toISOString();
@@ -562,7 +629,7 @@ export class P0CycleCoordinator {
     }
     /** Starts the first cycle or advances a completed cycle to a new cycle id. */
     async resumeOrCreateCycle() {
-        await this.ensureLoaded();
+        await this.ensureLoadedInternal();
         if (this.state?.status === 'RUNNING')
             return this.getCycleMetrics();
         const metrics = this.createCycle();
@@ -624,7 +691,7 @@ export class P0CycleCoordinator {
         }
     }
     async recordSourceCatalog(source, items, options) {
-        await this.ensureLoaded();
+        await this.ensureLoadedInternal();
         const state = this.requireRunning();
         const cleanSource = source.trim();
         if (!cleanSource)
@@ -646,7 +713,7 @@ export class P0CycleCoordinator {
         return this.getCycleMetrics();
     }
     async recordSourceCoverage(source, coverageState, error = null) {
-        await this.ensureLoaded();
+        await this.ensureLoadedInternal();
         this.requireRunning();
         const cleanSource = source.trim();
         if (!cleanSource)
@@ -677,7 +744,7 @@ export class P0CycleCoordinator {
         await this.persist();
     }
     async matchCandidateWorks(items, options) {
-        await this.ensureLoaded();
+        await this.ensureLoadedInternal();
         const state = this.requireRunning();
         const isFullCatalog = options?.isFullCatalog ?? true;
         const candidates = items
@@ -754,7 +821,7 @@ export class P0CycleCoordinator {
         return matches;
     }
     async completeCycle(options) {
-        await this.ensureLoaded();
+        await this.ensureLoadedInternal();
         const state = this.requireRunning();
         const completedAt = this.now();
         const sourceProgress = state.sourceProgress || {};
@@ -771,13 +838,13 @@ export class P0CycleCoordinator {
         state.metrics.status = terminalStatus;
         state.metrics.completedAt = state.completedAt;
         state.metrics.durationMs = completedAt.getTime() - new Date(state.startedAt).getTime();
-        state.history = [...(state.history || []), structuredClone(state.metrics)];
+        state.history = [...(state.history || []), structuredClone(state.metrics)].slice(-50);
         state.accumulatedMetrics = addCycleToAccumulated(cloneAccumulatedMetrics(state.accumulatedMetrics), state.metrics);
         await this.persist();
         return this.getCycleMetrics();
     }
     async setCoverageState(source, workId, state, error = null) {
-        await this.ensureLoaded();
+        await this.ensureLoadedInternal();
         this.requireRunning();
         if (!this.matcher.canonicalWorks.some((work) => work.id === workId)) {
             throw new Error(`Cannot update coverage for unknown canonical work: ${workId}`);
