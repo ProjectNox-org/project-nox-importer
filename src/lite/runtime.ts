@@ -4534,7 +4534,7 @@ export class ImporterLiteRuntime {
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
           const memo = memoMap.get(memoKey);
           const nowMs = Date.now();
-          const memoTtlMs = requireP1A ? 350 : 250;
+          const memoTtlMs = requireP1A ? 600 : 450;
           const isSupersetOfMemoExcl = memo
             ? [...memo.exclSet].every((s) => exclSet.has(s))
             : false;
@@ -4548,17 +4548,15 @@ export class ImporterLiteRuntime {
           // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
           const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);
           if (claimed) return claimed;
-          if (exclSet.size > 0) {
-            memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
-            if (useHardExcluded) {
-              // Hard exclusions are a subset of soft exclusions: if hard-excluded returned null,
-              // soft-excluded cannot return anything either until a hard-excluded source frees up.
-              memoMap.set(`${cat}:${requireP1A ? 'A' : 'B'}:S`, { at: nowMs, focusSig, exclSet });
-            }
-            if (memoMap.size > 32) {
-              const oldestKey = memoMap.keys().next().value;
-              if (oldestKey) memoMap.delete(oldestKey);
-            }
+          memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
+          if (useHardExcluded) {
+            // Hard exclusions are a subset of soft exclusions: if hard-excluded returned null,
+            // soft-excluded cannot return anything either until a hard-excluded source frees up.
+            memoMap.set(`${cat}:${requireP1A ? 'A' : 'B'}:S`, { at: nowMs, focusSig, exclSet });
+          }
+          if (memoMap.size > 32) {
+            const oldestKey = memoMap.keys().next().value;
+            if (oldestKey) memoMap.delete(oldestKey);
           }
           return null;
         };
@@ -4567,9 +4565,11 @@ export class ImporterLiteRuntime {
         // capacity in preferredCat before admitting P1-B, and only spilling to otherCat afterward.
         const prefHasP1A = (preferredCat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys).length > 0;
         const otherHasP1A = (otherCat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys).length > 0;
-        task = await tryClaimCategoryTier(preferredCat, true, false);
-        if (!task && prefHasP1A && hardExcludedForMemo.length < excludedSources.length) {
-          task = await tryClaimCategoryTier(preferredCat, true, true);
+        if (prefHasP1A) {
+          task = await tryClaimCategoryTier(preferredCat, true, false);
+          if (!task && hardExcludedForMemo.length < excludedSources.length) {
+            task = await tryClaimCategoryTier(preferredCat, true, true);
+          }
         }
         if (!task) task = await tryClaimCategoryTier(preferredCat, false, false);
         if (!task && otherHasP1A) task = await tryClaimCategoryTier(otherCat, true, false);
@@ -4585,7 +4585,7 @@ export class ImporterLiteRuntime {
           const anySuperset = anyMemo
             ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
             : false;
-          if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 250 && anySuperset)) {
+          if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 450 && anySuperset)) {
             activeExcluded = hardExcludedForMemo;
             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
               focusWorkKeys: effectiveFocusKeys,
@@ -4594,7 +4594,7 @@ export class ImporterLiteRuntime {
               excludedSources: hardExcludedForMemo,
               chaptersOnly: true,
             });
-            if (!task && anyExclSet.size > 0) {
+            if (!task) {
               memoMap.set('ANY:ANY:H', { at: anyNowMs, focusSig, exclSet: anyExclSet });
             }
           }
@@ -5501,6 +5501,9 @@ export class ImporterLiteRuntime {
             resetAttempts: true,
           });
         }
+        if (task.priority === 'STAFF' && task.workId && typeof (this.queue as any).syncStaffRequestStatus === 'function') {
+          await (this.queue as any).syncStaffRequestStatus(task.workId);
+        }
         await this.queue.recordSourceSuccess(source);
       };
 
@@ -6177,9 +6180,12 @@ export class ImporterLiteRuntime {
         },
         resetAttempts: true,
       } : { state: 'DONE', workId: resolved.workId, checkpoint: { workId: resolved.workId, ...this.successfulMonitorCheckpoint(task, checkedAt), manifestFingerprint }, resetAttempts: true });
+      if (task.priority === 'STAFF' && resolved.workId && typeof (this.queue as any).syncStaffRequestStatus === 'function') {
+        await (this.queue as any).syncStaffRequestStatus(resolved.workId);
+      }
       await this.queue.recordSourceSuccess(source);
     } catch (error: any) {
-      const monitorRetry = task.monitoring;
+      const monitorRetry = task.monitoring && task.priority !== 'STAFF';
       // Keep a slow health write from occupying every P0 slot after an HTTP
       // timeout. Successful observations still own their durable finish.
       const errMsg = String(error?.message || '');

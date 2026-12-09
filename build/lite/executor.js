@@ -598,7 +598,7 @@ export class LiteExecutor {
         if (!this.performanceTracker || this.fairDemandSources.size <= 1) {
             return this.effectiveChapterAdmissionCap;
         }
-        const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.25));
+        const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.35));
         if (!this.fairDemandCounts) {
             return this.hasPrimaryAlternative() ? Math.min(this.effectiveChapterAdmissionCap, baseSlowReserve) : this.effectiveChapterAdmissionCap;
         }
@@ -765,7 +765,7 @@ export class LiteExecutor {
         }
         const primaryMaxNeed = primaryEntries.reduce((sum, e) => sum + e.maximum, 0);
         const slowMaxNeed = slowEntries.reduce((sum, e) => sum + e.maximum, 0);
-        const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.25));
+        const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.35));
         const fastDemandStrong = primaryMaxNeed > this.effectiveChapterAdmissionCap - baseSlowReserve;
         const effectiveSlowBudget = Math.min(slowMaxNeed, Math.max(baseSlowReserve, this.effectiveChapterAdmissionCap - primaryMaxNeed));
         const primaryBudget = Math.max(primaryEntries.length, this.effectiveChapterAdmissionCap - effectiveSlowBudget);

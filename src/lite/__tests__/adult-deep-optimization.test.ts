@@ -149,9 +149,9 @@ describe('adult-deep-optimization', () => {
     runtime.inFlightClaimSourceByTaskId = new Map();
 
     await runtime.claimNext('w-1', true);
-    // Should NOT call (otherCat, requireP1A=true) when otherCat has 0 P1_A keys:
-    // 1: (ADULT_18, true, S), 2: (ADULT_18, false, S), 3: (NORMAL, false, S), 4: (ANY:ANY:H) = 4 calls max
-    expect(claimCalls.length).toBe(4);
+    // Should NOT call requireP1A=true for either category when P1_A pools are empty:
+    // 1: (ADULT_18, false, S), 2: (NORMAL, false, S), 3: (ANY:ANY:H) = 3 calls max
+    expect(claimCalls.length).toBe(3);
 
     // Immediate second call with same empty state should hit emptyTierClaimMemo (0 new SQL calls)
     claimCalls.length = 0;
@@ -188,5 +188,37 @@ describe('adult-deep-optimization', () => {
 
     await (runtime as any).refreshP1FocusGroupNow(true);
     expect(refreshFocusMock).not.toHaveBeenCalled();
+  });
+
+  it('reconciles STAFF status in finish() and avoids 30m monitorRetry backoff on STAFF CATALOG failures', async () => {
+    const query = vi.fn(async (sql: string) => {
+      if (/importer_lite_finish_task/i.test(sql)) {
+        return { rows: [{ finished: true }], rowCount: 1 } as any;
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+    const repo = new LiteRepository({ query } as any);
+    const syncSpy = vi.spyOn(repo, 'syncStaffRequestStatus').mockResolvedValue();
+
+    const finished = await repo.finish(
+      {
+        id: 't-staff-1',
+        workKey: 'work:17838179-f186-43e7-851b-fe8e123250f7',
+        workId: '17838179-f186-43e7-851b-fe8e123250f7',
+        taskType: 'CATALOG',
+        state: 'RUNNING',
+        priority: 'STAFF',
+        attempts: 1,
+        maxAttempts: 8,
+        monitoring: false,
+        payload: {},
+        checkpoint: {},
+      } as any,
+      'w-1',
+      { state: 'DONE', workId: '17838179-f186-43e7-851b-fe8e123250f7' },
+    );
+
+    expect(finished).toBe(true);
+    expect(syncSpy).toHaveBeenCalledWith('17838179-f186-43e7-851b-fe8e123250f7');
   });
 });

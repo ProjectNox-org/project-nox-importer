@@ -2191,7 +2191,7 @@ export class LiteRepository {
             ? Math.min(3, Math.max(maxPerSource, 3))
             : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
         const maxSlowPerSource = Math.min(maxPerSource, 1);
-        const maxTotalSlowInFocus = Math.max(4, Math.floor(desiredSize * 0.35));
+        const maxTotalSlowInFocus = Math.max(4, Math.floor(desiredSize * 0.45));
         const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['manhastro', 'mrtenzus']);
         const degradedSources = new Set();
         const maxForSource = (source) => {
@@ -2859,7 +2859,10 @@ export class LiteRepository {
                 continue;
             }
             const prevIsSlow = isSingleLaneOrSlowSource(cand.source) || cand.isDegraded;
-            if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
+            const prevSlowCap = cand.category === 'NORMAL' && !cand.isDegraded && (cand.source === 'manhastro' || cand.source === 'mangaflix')
+                ? Math.max(maxSlowPerSource, 3)
+                : maxSlowPerSource;
+            if (prevIsSlow && prevSrcCount >= prevSlowCap && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
                 continue;
             }
             const retainedAdultBoost = cand.category === 'ADULT_18' && !cand.isDegraded && (cand.source === 'mangaflix' || (cand.source === 'manhastro' && sourceTiers?.get('manhastro') !== 'SLOW')) ? 6 : 0;
@@ -2950,7 +2953,7 @@ export class LiteRepository {
                     return false;
                 const isSlow = isSlowCandidate(cand);
                 const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
-                if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
+                if (isSlow && ((totalSlowCount >= maxTotalSlowInFocus && !catDeficitNeeded) || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
                     return false;
                 const effSrc = resolveEffectiveSource(cand);
                 const srcCount = sourceCounts.get(effSrc) || 0;
@@ -2988,7 +2991,7 @@ export class LiteRepository {
                 }
                 const isSlow = isSlowCandidate(cand);
                 const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
-                if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
+                if (isSlow && ((totalSlowCount >= maxTotalSlowInFocus && !catDeficitNeeded) || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
                     continue;
                 const effSrc = resolveEffectiveSource(cand);
                 const srcCount = sourceCounts.get(effSrc) || 0;
@@ -3002,7 +3005,7 @@ export class LiteRepository {
                 if (cand.category === 'NORMAL' && srcCount >= 1 && hasPickableSameSourceAdult(effSrc))
                     continue;
                 const catBonus = (categoryCounts.get(cand.category) || 0) < capForCategory(cand.category) ? 250 : 0;
-                const srcDiversityBonus = srcCount === 0 ? 25 : srcCount === 1 ? 10 : 0;
+                const srcDiversityBonus = srcCount === 0 ? 45 : srcCount === 1 ? 18 : 0;
                 const kindDiversityBonus = (kindCounts.get(cand.kind) || 0) === 0 ? 20 : (kindCounts.get(cand.kind) || 0) === 1 ? 6 : 0;
                 const ratingDiversityBonus = (ratingCounts.get(cand.contentRating) || 0) === 0 ? 18 : 0;
                 const unseenGenreCount = cand.genres.filter((g) => (genreCounts.get(g) || 0) === 0).length;
@@ -5816,6 +5819,12 @@ export class LiteRepository {
         const finished = result.rows[0]?.finished === true;
         if (finished && !task.monitoring)
             this.invalidateP1BacklogCache();
+        if (finished && task.priority === 'STAFF' && (outcome.state === 'DONE' || outcome.state === 'BLOCKED')) {
+            const staffWorkId = outcome.workId || task.workId;
+            if (staffWorkId) {
+                await this.syncStaffRequestStatus(staffWorkId);
+            }
+        }
         return finished;
     }
     /**
