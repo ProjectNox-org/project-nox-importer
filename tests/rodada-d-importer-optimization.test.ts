@@ -6,7 +6,14 @@ import { FleurBlancheAdapter } from '../src/sources/fleurblanche/fleurblanche-ad
 import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapter.js';
 import { WpGalleryAdapter } from '../src/sources/common/wpgallery-adapter.js';
 import { ZeistMangaAdapter } from '../src/sources/common/zeistmanga-adapter.js';
-import { KNOWN_PLACEHOLDER_HASHES, LiteExecutor } from '../src/lite/executor.js';
+import {
+  KNOWN_PLACEHOLDER_HASHES,
+  LiteExecutor,
+  isLowPageCountTinyChapter,
+  isTinyNonComicPageDimension,
+} from '../src/lite/executor.js';
+import { HentaiHomeAdapter } from '../src/sources/hentaihome/hentaihome-adapter.js';
+import { FenixProjectAdapter } from '../src/sources/fenixproject/fenixproject-adapter.js';
 import { LiteMemoryPressureGuard } from '../src/lite/memory-pressure.js';
 import { PageByteBudget } from '../src/lite/page-byte-budget.js';
 import { normalizePageImageBeforeInspect, optimizePageToWebp } from '../src/storage/webp-optimizer.js';
@@ -971,6 +978,266 @@ describe('Rodada D Importer Optimization Regressions', () => {
     } finally {
       memSpy.mockRestore();
       nowSpy.mockRestore();
+    }
+  });
+
+  it('HentaiHomeAdapter rejects video-only iframe posts and avoids <header> 300x58 logo fallback while preserving .fotos galleries', async () => {
+    const adapter = new HentaiHomeAdapter(new HostRateLimiter(100), (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/wp-json/wp/v2/posts/27291')) {
+        return new Response(
+          JSON.stringify({
+            id: 27291,
+            link: 'https://www.hentaihome.net/video-post/',
+            content: { rendered: '<p><iframe src="https://www.videoputaria.com/incorporar/abc" allowfullscreen></iframe></p>' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/wp-json/wp/v2/posts/27455')) {
+        return new Response(
+          JSON.stringify({
+            id: 27455,
+            link: 'https://www.hentaihome.net/video-thumb-post/',
+            content: {
+              rendered:
+                '<p><a href="https://www.hentaihome.net/video-thumb-post"><img src="https://www.hentaihome.net/wp-content/uploads/2014/03/de-quatro-300x168.png" /></a></p>' +
+                '<p><iframe src="https://www.videoputaria.com/incorporar/xyz" allowfullscreen></iframe></p>',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/wp-json/wp/v2/posts/99901')) {
+        return new Response(
+          JSON.stringify({ id: 99901, link: 'https://www.hentaihome.net/no-gallery-container/', content: { rendered: '' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/no-gallery-container/')) {
+        return new Response(
+          '<html><body><header><img src="https://www.hentaihome.net/wp-content/uploads/2026/03/hentaihome.webp" /></header><div>Sem galeria</div></body></html>',
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        );
+      }
+      if (url.includes('/wp-json/wp/v2/posts/219595')) {
+        return new Response(
+          JSON.stringify({ id: 219595, link: 'https://www.hentaihome.net/doce-mika/', content: { rendered: '' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        `<html><body>
+          <header><img src="https://www.hentaihome.net/wp-content/uploads/2026/03/hentaihome.webp" /></header>
+          <div class="post-conteudo">
+            <div class="fotos">
+              <a href="https://www.pontogay.com/?utm_source=hh"><img src="https://www.hentaihome.net/wp-content/uploads/2026/03/cta-150x40.png" /></a>
+              <img src="https://img.hentaihome.net/wp-content/uploads/2026/12/mika-01.webp" />
+              <img src="https://img.hentaihome.net/wp-content/uploads/2026/12/mika-02.webp" />
+            </div>
+          </div>
+        </body></html>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }) as typeof fetch);
+
+    await expect(adapter.fetchChapterPages('27291|https://www.hentaihome.net/video-post/'))
+      .rejects.toThrow('CHAPTER_CONTENT_INVALID_PLACEHOLDER');
+    await expect(adapter.fetchChapterPages('27455|https://www.hentaihome.net/video-thumb-post/'))
+      .rejects.toThrow('CHAPTER_CONTENT_INVALID_PLACEHOLDER');
+    await expect(adapter.fetchChapterPages('99901|https://www.hentaihome.net/no-gallery-container/'))
+      .resolves.toEqual([]);
+    await expect(adapter.fetchChapterPages('219595|https://www.hentaihome.net/doce-mika/'))
+      .resolves.toEqual([
+        'https://img.hentaihome.net/wp-content/uploads/2026/12/mika-01.webp',
+        'https://img.hentaihome.net/wp-content/uploads/2026/12/mika-02.webp',
+      ]);
+  });
+
+  it('FenixProjectAdapter isolates #reader-pages and skips 142/160 derived thumbnails', async () => {
+    const fenix = new FenixProjectAdapter(new HostRateLimiter(100), (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith('/capitulo-37')) {
+        return new Response(
+          `<main>
+            <img src="https://fenixproject.website/storage/derivadas/abc/142.webp" class="rounded-full" />
+            <img src="https://fenixproject.website/storage/derivadas/def/160.webp" />
+            <div>Capítulo indisponível</div>
+          </main>`,
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response(
+        `<main>
+          <img src="https://fenixproject.website/storage/derivadas/abc/142.webp" />
+          <div id="reader-pages">
+            <img src="https://fenixproject.website/storage/manhwas/175/capitulos/5546/01.webp" />
+            <img src="https://fenixproject.website/storage/manhwas/175/capitulos/5546/02.webp" />
+          </div>
+        </main>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }) as typeof fetch);
+
+    expect(await fenix.fetchChapterPages('/manga/duque/capitulo-37')).toEqual([]);
+    expect(await fenix.fetchChapterPages('/manga/duque/capitulo-1')).toEqual([
+      'https://fenixproject.website/storage/manhwas/175/capitulos/5546/01.webp',
+      'https://fenixproject.website/storage/manhwas/175/capitulos/5546/02.webp',
+    ]);
+  });
+
+  it('universal validator rejects tiny icons/banners (300x58, 300x168, 80x88, 142x195, 355x415+380x420) pre-upload while preserving webtoon strips (760x15003, 800x34, 654x872)', async () => {
+    expect(KNOWN_PLACEHOLDER_HASHES.has('5e72f17844358eef908414ba258cf01cb81a51eed414d62beac7054b8543f1a9')).toBe(true);
+    expect(KNOWN_PLACEHOLDER_HASHES.has('630fe574d7755d943742a737532b4e03b1cf9e66ea9aa34bab8281f39d450818')).toBe(true);
+
+    // Individual page rules
+    expect(isTinyNonComicPageDimension(80, 88)).toBe(true);
+    expect(isTinyNonComicPageDimension(142, 195)).toBe(true);
+    expect(isTinyNonComicPageDimension(300, 58)).toBe(true);
+    expect(isTinyNonComicPageDimension(300, 168)).toBe(true);
+    expect(isTinyNonComicPageDimension(800, 34)).toBe(false); // webtoon horizontal slice
+    expect(isTinyNonComicPageDimension(760, 15003)).toBe(false); // tall webtoon strip
+    expect(isTinyNonComicPageDimension(654, 872)).toBe(false); // standard comic page
+
+    // Low page-count (1-2 pages) rules
+    expect(isLowPageCountTinyChapter([{ width: 355, height: 415 }, { width: 380, height: 420 }])).toBe(true);
+    expect(isLowPageCountTinyChapter([{ width: 209, height: 300 }])).toBe(true);
+    expect(isLowPageCountTinyChapter([{ width: 760, height: 15003 }])).toBe(false);
+    expect(isLowPageCountTinyChapter([{ width: 654, height: 872 }, { width: 654, height: 872 }])).toBe(false);
+
+    // End-to-end LiteExecutor check: 80x88 icon & 355x415+380x420 2-page chapter must fail BEFORE storage.upload
+    const makePng = (width: number, height: number) =>
+      sharp({ create: { width, height, channels: 3, background: { r: 120, g: 120, b: 120 } } }).png().toBuffer();
+
+    const tiny80x88 = await makePng(80, 88);
+    const thumb355 = await makePng(355, 415);
+    const thumb380 = await makePng(380, 420);
+    const strip760 = await makePng(760, 15003);
+    const page654 = await makePng(654, 872);
+
+    const uploadSpy = vi.fn().mockResolvedValue('tg:ok');
+    const finishSpy = vi.fn().mockResolvedValue(true);
+    const completeSpy = vi.fn().mockResolvedValue(true);
+    const workId = '00000000-0000-4000-8000-000000000001';
+    const buildExec = (urls: string[]) => {
+      const dbQuery = async (sql: string) => {
+        if (sql.includes('FROM importer_lite_chapter_sources s')) {
+          return {
+            rows: [{
+              source: 'neotoons',
+              source_work_id: 'w1',
+              source_chapter_id: 'c1',
+              canonical_chapter_key: 'pt-br|default|chapter|1|-',
+              work_id: workId,
+              language: 'pt-BR',
+              edition: 'default',
+              source_rank: 1,
+              confirmed: true,
+              has_chapter: true,
+              created_at: new Date('2026-11-29T00:00:00Z'),
+              health: 'HEALTHY',
+              cooldown_until: null,
+              enabled: true,
+              status: 'ACTIVE',
+              source_cooldown: null,
+              chapter_ingestion_enabled: true,
+              legacy_chapter_id: null,
+              legacy_published_at: null,
+              has_upload_receipts: false,
+            }],
+          };
+        }
+        if (sql.includes('INSERT INTO importer_lite_chapters') || sql.includes('INSERT INTO chapters')) {
+          return { rows: [{ chapter_id: 'ch-1', id: 'ch-1' }] };
+        }
+        return { rows: [] };
+      };
+      return new LiteExecutor(
+        {
+          query: dbQuery,
+          connect: async () => ({ query: dbQuery, release: () => {} }),
+        } as unknown as Pool,
+      {
+        routeWorkSnapshot: async () => ({
+          title: 'Test', slug: 'test', coverId: 'c1', coverReady: true, coverBytes: 1000,
+          legacy: null,
+          sources: [{
+            source: 'neotoons', sourceWorkId: 'w1', sourceChapterId: 'c1',
+            canonicalChapterKey: 'pt-br|default|chapter|1|-', workId,
+            language: 'pt-BR', edition: 'default', sourceRank: 1, confirmed: true,
+            hasChapter: true, health: 'HEALTHY', cooldownUntil: null,
+          }],
+        }),
+        uploadReceipts: async () => new Map(),
+        checkpoint: async () => true,
+        reserveUploads: async (items: any[]) => items.map((it) => ({ taskId: it.taskId, pagePosition: it.pagePosition, state: 'INTENT', mediaId: `m-${it.pagePosition}` })),
+        recordUploadReceipts: async () => undefined,
+        markUploadPersisted: async () => undefined,
+        markUploadUnknown: async () => undefined,
+        markUploadRetryable: async () => undefined,
+        upsertChapterRecord: async () => 'ch-1',
+        completeImportAndEnqueuePublish: completeSpy,
+        completeImportAndPublish: completeSpy,
+        finish: finishSpy,
+        recordSourceFailure: vi.fn().mockResolvedValue(undefined),
+      } as unknown as LiteRepository,
+      { get: () => ({ fetchChapterPages: async () => urls }) } as unknown as SourceRegistry,
+      {
+        upload: uploadSpy,
+        getLastBotReference: () => null,
+        getLastShardId: () => null,
+        getLastChannelId: () => null,
+        getLastMessageId: () => null,
+      } as unknown as StorageProvider,
+      '00000000-0000-4000-8000-000000000009',
+      new AsyncSemaphore(8, 'dl'),
+      8,
+      new AsyncSemaphore(16, 'buf'),
+      new HostRateLimiter(50),
+      12,
+    );
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      const baseTask: LiteTask = {
+        id: 'task-dim-1', taskType: 'IMPORT_CHAPTER',
+        workId: '00000000-0000-4000-8000-000000000001',
+        workKey: 'work:00000000-0000-4000-8000-000000000001',
+        chapterKey: 'pt-br|default|chapter|1|-',
+        priority: 'P1', basePriority: 2, state: 'RUNNING', idempotencyKey: 'dim-1',
+        attempts: 0, maxAttempts: 8, monitoring: false,
+        payload: { displayNumber: '1', language: 'pt-BR', edition: 'default', orderKey: '1' },
+        checkpoint: {}, nextRunAt: new Date(),
+      };
+
+      // Case 1: NeoToons 80x88 icon
+      globalThis.fetch = vi.fn().mockResolvedValue(new Response(tiny80x88, { status: 200 })) as any;
+      await buildExec(['https://cdn.neotoons.com.br/icon.png']).importChapter({ ...baseTask }, 'w1');
+      expect(uploadSpy).not.toHaveBeenCalled();
+      expect(finishSpy).toHaveBeenLastCalledWith(expect.anything(), 'w1', expect.objectContaining({
+        state: 'BLOCKED',
+        reason: expect.stringContaining('CHAPTER_CONTENT_INVALID_PLACEHOLDER:TINY_PAGE_80x88'),
+      }));
+
+      // Case 2: 2-page thumbnail chapter (355x415 + 380x420)
+      let idx = 0;
+      globalThis.fetch = vi.fn().mockImplementation(async () => new Response(idx++ === 0 ? thumb355 : thumb380, { status: 200 })) as any;
+      await buildExec(['https://cdn.example/t1.png', 'https://cdn.example/t2.png']).importChapter({ ...baseTask, id: 'task-dim-2' }, 'w1');
+      expect(uploadSpy).not.toHaveBeenCalled();
+      expect(finishSpy).toHaveBeenLastCalledWith(expect.anything(), 'w1', expect.objectContaining({
+        state: 'BLOCKED',
+        reason: expect.stringContaining('CHAPTER_CONTENT_INVALID_PLACEHOLDER:LOW_PAGE_TINY'),
+      }));
+
+      // Case 3: Real webtoon strip 760x15003 + 654x872 passes cleanly
+      let wIdx = 0;
+      globalThis.fetch = vi.fn().mockImplementation(async () => new Response(wIdx++ === 0 ? strip760 : page654, { status: 200 })) as any;
+      await buildExec(['https://cdn.example/strip.png', 'https://cdn.example/p2.png']).importChapter({ ...baseTask, id: 'task-dim-3' }, 'w1');
+      expect(uploadSpy).toHaveBeenCalledTimes(2);
+      expect(completeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });
