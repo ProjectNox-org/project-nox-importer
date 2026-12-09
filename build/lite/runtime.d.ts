@@ -78,6 +78,9 @@ export declare class ImporterLiteRuntime {
     private pressureDiscoveryTurn;
     private emptyClaimCooldownUntil;
     private readonly crossSourceMetadataGate;
+    private readonly onboardingComplementaryAsyncGate;
+    private readonly pendingOnboardingComplementaryQueue;
+    private readonly pendingOnboardingComplementaryWorkIds;
     private readonly crossSourceDiscoveryLaneGate;
     private readonly blockedRecoveryDiscoveryGate;
     private sourceMetadataPoolWaitStartedAt;
@@ -390,6 +393,8 @@ export declare class ImporterLiteRuntime {
      * metadata-backfill task is created here.
      */
     private enrichNewWorkFromComplementarySources;
+    private scheduleAsyncOnboardingComplementaryEnrichment;
+    private drainAsyncOnboardingComplementaryEnrichment;
     private hasSustainedSourceMetadataPoolPressure;
     /**
      * One local metadata merge at a time prevents P1's legitimate chapter

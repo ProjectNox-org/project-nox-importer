@@ -2882,15 +2882,7 @@ export class LiteRepository {
     //    preventing one category (e.g. 10 GENERAL works) from locking the other out at 0/10.
     const rawRetentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
     const prioritizeAdultMixed = adultCohortCap > normalCohortCap;
-    const retentionOrder = prioritizeAdultMixed
-      ? [
-          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
-          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
-        ]
-      : [
-          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
-          ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
-        ];
+    const retentionOrder = rawRetentionOrder;
     const adultMixedPrioritySources = new Set(['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans']);
     const retentionSourceSet = new Set(
       retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s): s is string => Boolean(s)),
@@ -5749,8 +5741,18 @@ export class LiteRepository {
        VALUES('CATALOG',$1::uuid,$2,3,3,$3,$4,now()+($5::text || ' seconds')::interval,16,$6::jsonb,$7::jsonb,false)
        ON CONFLICT(idempotency_key) DO UPDATE SET
          checkpoint = EXCLUDED.checkpoint,
-         state = CASE WHEN importer_lite_tasks.state = 'DONE' THEN EXCLUDED.state ELSE importer_lite_tasks.state END,
-         next_run_at = CASE WHEN importer_lite_tasks.state = 'DONE' THEN EXCLUDED.next_run_at ELSE importer_lite_tasks.next_run_at END,
+         state = CASE
+           WHEN importer_lite_tasks.state = 'DONE'
+             OR (importer_lite_tasks.state <> 'RUNNING' AND EXCLUDED.state = 'DONE')
+           THEN EXCLUDED.state
+           ELSE importer_lite_tasks.state
+         END,
+         next_run_at = CASE
+           WHEN importer_lite_tasks.state = 'DONE'
+             OR (importer_lite_tasks.state <> 'RUNNING' AND EXCLUDED.state = 'DONE')
+           THEN EXCLUDED.next_run_at
+           ELSE importer_lite_tasks.next_run_at
+         END,
          updated_at = now()`,
       [
         input.workId,

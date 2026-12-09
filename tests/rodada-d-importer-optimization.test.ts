@@ -521,4 +521,118 @@ describe('Rodada D Importer Optimization Regressions', () => {
     expect(claimed?.id).toBe('t-p1a-hard');
     expect(calls.every((c) => c.requireP1A === true)).toBe(true);
   });
+
+  it('does not drop NEW_WORK missing synopsis/aliases at chapterAdmissionGate.active >= 6 and runs bounded async fallback at full load', async () => {
+    const rt: any = Object.create(ImporterLiteRuntime.prototype);
+    const enrichMock = vi.fn().mockResolvedValue({
+      busy: false,
+      incomplete: false,
+      attemptedSources: ['source-b'],
+      deferredSources: [],
+      attached: [{ source: 'source-b', sourceWorkId: 'sw-b', aliasesAdded: 2, tagsAdded: 1 }],
+      sourceProbes: {},
+      discoveredAliases: ['Alt Title'],
+      matchedCovers: [],
+    });
+    const recordV7Mock = vi.fn().mockResolvedValue(undefined);
+    const enrollMock = vi.fn().mockResolvedValue(undefined);
+    const enqueueManyMock = vi.fn().mockResolvedValue({ insertedKeys: new Set<string>() });
+    const wakeMock = vi.fn().mockResolvedValue(undefined);
+    const queueMock = {
+      sourcePolicy: vi.fn().mockResolvedValue({ runnable: true, catalogDiscoveryEnabled: true, chapterIngestionEnabled: true, syncIntervalMs: 300_000, status: 'ACTIVE' }),
+      recordSourceMetadataEnrichment: vi.fn().mockResolvedValue(undefined),
+      recordOnboardingCrossSourceDiscovery: recordV7Mock,
+      enrollConfirmedP0Mappings: enrollMock,
+      enqueueMany: enqueueManyMock,
+      wakeCatalogBlocked: wakeMock,
+      isWorkP1Completed: vi.fn().mockResolvedValue(false),
+      recordSourceSuccess: vi.fn().mockResolvedValue(undefined),
+      recordSourceFailure: vi.fn().mockResolvedValue(undefined),
+      finish: vi.fn().mockResolvedValue(undefined),
+    };
+
+    Object.assign(rt, {
+      stopped: false,
+      isRuntimeLeader: true,
+      manualProtectiveStop: { active: false },
+      sitePausedUntil: 0,
+      lastSiteProbe: { state: 'HEALTHY' },
+      p2SubordinationState: { subordinated: false, reason: null, checkedAt: null },
+      activeP2PacedTurn: false,
+      chapterWorkerCapacity: 24,
+      chapterAdmissionGate: { active: 8, capacity: 24 },
+      shouldPauseLowPriorityMetadata: () => false,
+      pool: { waitingCount: 0, query: vi.fn().mockResolvedValue({ rows: [] }) },
+      sourceMetadataPool: { waitingCount: 0, query: vi.fn().mockResolvedValue({ rows: [] }) },
+      getAvailablePool: () => ({ query: vi.fn().mockResolvedValue({ rows: [] }) }),
+      sourceRateLimiter: { acquire: vi.fn().mockResolvedValue(undefined), isHostPressured: () => false },
+      config: { SOURCE_OPERATION_TIMEOUT_MS: 5_000 },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      registry: {
+        get: () => ({
+          id: 'source-a',
+          baseUrl: 'https://source-a.example',
+          fetchWorkSnapshot: async () => ({
+            details: {
+              sourceWorkId: 'sw-1',
+              title: 'Obra Sem Sinopse',
+              slug: 'obra-sem-sinopse',
+              alternativeTitles: [],
+              genres: ['Ação'],
+              status: 'ONGOING',
+              synopsis: '',
+            },
+            chapters: [],
+          }),
+        }),
+      },
+      dedupe: {
+        resolveWork: async () => ({ workId: '00000000-0000-4000-8000-000000000999', status: 'NEW_WORK', metadataDelta: { aliasesAdded: 0, tagsAdded: 1 } }),
+      },
+      queue: queueMock,
+      monitorSqlQueue: () => queueMock,
+      coverVisionQueue: { enqueueTask: vi.fn().mockResolvedValue(undefined) },
+      legacyPublishedChapterMap: vi.fn().mockResolvedValue(new Map()),
+      legacyPublishedWholeNumberMap: vi.fn().mockResolvedValue(new Map()),
+      upsertChapterSources: vi.fn().mockResolvedValue(undefined),
+      upsertLegacyChapterMappings: vi.fn().mockResolvedValue(undefined),
+      monitorIntervalMs: () => 60_000,
+      successfulMonitorCheckpoint: () => ({}),
+      triggerAsyncAliasOnlyEnrichment: vi.fn(),
+      triggerAsyncCoverVision: vi.fn(),
+      enrichNewWorkFromComplementarySources: enrichMock,
+      enableAsyncOnboardingComplementaryInTest: true,
+    });
+
+    const task: any = {
+      id: 'task-new-work-missing-core',
+      taskType: 'CATALOG',
+      priority: 'P2',
+      attempts: 0,
+      maxAttempts: 5,
+      monitoring: false,
+      payload: { source: 'source-a', sourceWorkId: 'sw-1' },
+      checkpoint: {},
+    };
+
+    // active=8 with capacity=24 (< 19): missing core metadata runs inline immediately instead of skipping at active >= 6
+    await rt.catalog(task, 'w-catalog-1');
+    expect(enrichMock).toHaveBeenCalledTimes(1);
+    expect(recordV7Mock).toHaveBeenCalledWith(expect.objectContaining({
+      workId: '00000000-0000-4000-8000-000000000999',
+      busy: false,
+    }));
+
+    // active=24 (full chapter load): defers inline but schedules bounded non-blocking async enrichment
+    enrichMock.mockClear();
+    recordV7Mock.mockClear();
+    rt.chapterAdmissionGate.active = 24;
+    await rt.catalog(task, 'w-catalog-2');
+    await new Promise((r) => setTimeout(r, 25));
+    expect(enrichMock).toHaveBeenCalledTimes(1);
+    expect(recordV7Mock).toHaveBeenLastCalledWith(expect.objectContaining({
+      workId: '00000000-0000-4000-8000-000000000999',
+      busy: false,
+    }));
+  });
 });
