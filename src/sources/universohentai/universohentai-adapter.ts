@@ -9,6 +9,8 @@ export class UniversoHentaiAdapter extends WpGalleryAdapter {
         name: 'Universo Hentai',
         baseUrl: 'https://universohentai.com',
         rateLimitRps: 2.0,
+        preferLargestSrcset: true,
+        filterOffsiteAnchorImages: true,
       },
       rateLimiter,
       transport

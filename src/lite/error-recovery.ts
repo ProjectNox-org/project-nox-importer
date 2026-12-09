@@ -73,6 +73,9 @@ const TRANSIENT_OR_RECOVERABLE_PREFIXES = [
   'Hentai da Tia HTTP %',
   'DropeScan HTTP %',
   'Rate limited%',
+  'WEBP_%',
+  'IMAGE_NORMALIZE_TIMEOUT%',
+  'RSS_PRESSURE_%',
 ];
 
 const EXTERNAL_NON_PUBLISHABLE_REASONS = [
@@ -80,6 +83,15 @@ const EXTERNAL_NON_PUBLISHABLE_REASONS = [
   'CHAPTER_CONTENT_INVALID_PLACEHOLDER%',
   '%LICENSED%',
 ];
+
+export const NON_RECOVERABLE_REASONS = [
+  'CHAPTER_OWNED_BY_OTHER_ORIGIN%',
+  'WORK_PROSE_NOVEL%',
+  'CHAPTER_CONTENT_INVALID_PLACEHOLDER%',
+  'CLIENT_SIDE_ANTI_SCRAPE_BLOCKED%',
+  'UNSUPPORTED_ANIMATED_MEDIA%',
+  '%LICENSED%',
+] as const;
 
 const HUMAN_REVIEW_REASONS = [
   'Conflict or low confidence%',
@@ -1017,6 +1029,14 @@ export async function runDeterministicAutoRecoveryCycle(
                 AND ot.task_type = 'IMPORT_CHAPTER'
                 AND ot.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
             )
+            AND NOT EXISTS (
+              SELECT 1 FROM importer_lite_tasks bt
+              WHERE bt.work_id = c.work_id
+                AND bt.chapter_key = c.canonical_chapter_key
+                AND bt.task_type = 'IMPORT_CHAPTER'
+                AND bt.state = 'BLOCKED'
+                AND COALESCE(bt.reason, '') LIKE ANY($3::text[])
+            )
           GROUP BY c.work_id, c.canonical_chapter_key
           ORDER BY bool_or(EXISTS (
             SELECT 1 FROM importer_lite_chapter_sources cs
@@ -1052,8 +1072,7 @@ export async function runDeterministicAutoRecoveryCycle(
              AND t.chapter_key = od.canonical_chapter_key
              AND t.task_type = 'IMPORT_CHAPTER'
              AND t.state IN ('BLOCKED', 'DONE')
-             AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_OWNED_BY_OTHER_ORIGIN%'
-             AND COALESCE(t.reason, '') NOT LIKE 'WORK_PROSE_NOVEL%'
+             AND COALESCE(t.reason, '') NOT LIKE ALL($3::text[])
           RETURNING t.id::text AS id, t.work_key
         ),
         inserted_chapters AS (
@@ -1137,7 +1156,7 @@ export async function runDeterministicAutoRecoveryCycle(
         SELECT id, work_key FROM inserted_chapters
         UNION ALL
         SELECT id, work_key FROM catalog_resyncs
-      `, [orphanLimit, activeRunId]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }));
+      `, [orphanLimit, activeRunId, [...NON_RECOVERABLE_REASONS]]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }));
 
       batchOrphansCount = orphans.rowCount || 0;
       summary.requeuedOrphanDrafts = batchOrphansCount;

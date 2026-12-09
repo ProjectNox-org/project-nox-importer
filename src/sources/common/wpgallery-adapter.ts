@@ -91,6 +91,129 @@ export function extractWpGenres(post: any): string[] {
  * alternative/original/native title.  Keeping this narrow avoids turning
  * navigation, prose, or machine translations into false aliases.
  */
+const isTransientNetworkError = (err: any): boolean => {
+  const name = String(err?.name || '');
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const msg = String(err?.message || '');
+  return /timeout|timed out|aborted|abort|etimedout|econnreset|econnrefused|enotfound|eai_again|ehostunreach|fetch failed|socket hang up|HTTP (?:429|5\d\d)\b/i.test(msg);
+};
+
+const extractWpInlineField = (html: unknown, labels: RegExp): string | null => {
+  if (typeof html !== 'string' || !html) return null;
+  const text = decodeHtmlEntities(html.replace(/<\/?(?:p|br|li|div|tr)\b[^>]*>/gi, '\n').replace(/<[^>]*>/g, ' '));
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\s+/g, ' ').trim();
+    const m = line.match(labels);
+    if (m?.[1]) {
+      const val = m[1].trim();
+      if (val.length >= 2) return val;
+    }
+  }
+  return null;
+};
+
+const NOISE_ALT_PAREN_REGEX = /^(?:18\+|r-?18|nsfw|pt-?br|en|eng|jp|raw|censurad[oa]|sem\s+censura|descensurad[oa]|uncensored|decensored|colorid[oa]|full\s*color|complet[oa]|doujinshi|hentai|hq|mang[aá]|cap[ií]tulo\s*\d*|cap\.?\s*\d+)$/i;
+
+const extractTitleFallbackAliases = (
+  rawTitle: string,
+  title: string,
+  post: any,
+  siteName: string,
+): string[] => {
+  const candidates: string[] = [];
+  const add = (val: unknown) => {
+    if (typeof val !== 'string') return;
+    const cleaned = decodeHtmlEntities(stripHtml(val)).normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (cleaned.length >= 2 && cleaned.length <= 250) candidates.push(cleaned);
+  };
+  add(rawTitle);
+  const lowerSite = siteName.toLocaleLowerCase();
+  const stripSiteSuffix = (v: string) => {
+    const trimmed = v.trim();
+    const low = trimmed.toLocaleLowerCase();
+    for (const sep of [' - ', ' | ', ' – ', ' — ', ': ']) {
+      const suffix = `${sep}${lowerSite}`;
+      if (low.endsWith(suffix)) {
+        return trimmed.slice(0, trimmed.length - suffix.length).trim();
+      }
+    }
+    return trimmed;
+  };
+  if (typeof post?.yoast_head_json?.og_title === 'string') {
+    add(stripSiteSuffix(post.yoast_head_json.og_title));
+  }
+  if (typeof post?.yoast_head_json?.title === 'string') {
+    add(stripSiteSuffix(post.yoast_head_json.title));
+  }
+  const inlineAlt = extractWpInlineField(
+    post?.content?.rendered || post?.excerpt?.rendered,
+    /^(?:t[ií]tulo\s*(?:original|alternativo)|nomes?\s*alternativos?|outros?\s*nomes?|sin[oô]nimos?|original\s*title|alternative\s*titles?|also\s*known\s*as)\s*:\s*(.+)$/i,
+  );
+  if (inlineAlt) {
+    for (const part of inlineAlt.split(/\s*[;|/]\s*/)) add(part);
+  }
+  for (const paren of rawTitle.matchAll(/[(\[]([^()\[\]]{3,120})[)\]]/g)) {
+    const inner = paren[1].trim();
+    if (!NOISE_ALT_PAREN_REGEX.test(inner)) add(inner);
+  }
+  if (/\s(?:\||\/\/|–)\s/.test(title)) {
+    for (const part of title.split(/\s(?:\||\/\/|–)\s/)) {
+      if (part.trim().length >= 3) add(part);
+    }
+  }
+  const asciiFolded = title.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  if (asciiFolded && asciiFolded !== title) add(asciiFolded);
+  const withoutNoiseTags = title.replace(/\s*[(\[][^()\[\]]{1,40}[)\]]\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  if (withoutNoiseTags.length >= 3 && withoutNoiseTags !== title) add(withoutNoiseTags);
+  const primaryLower = title.normalize('NFKC').toLocaleLowerCase();
+  const deduped = new Map<string, string>();
+  for (const cand of candidates) {
+    const key = cand.normalize('NFKC').toLocaleLowerCase();
+    if (key !== primaryLower && !deduped.has(key)) {
+      deduped.set(key, cand);
+    }
+  }
+  return [...deduped.values()];
+};
+
+const extractWpSynopsis = (
+  post: any,
+  title: string,
+  genres: string[],
+  siteName: string,
+): string | undefined => {
+  const cleanText = (raw: unknown): string | null => {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const text = decodeHtmlEntities(stripHtml(raw)).replace(/\s+/g, ' ').trim();
+    if (text.length < 12) return null;
+    if (/^(?:leia mais|veja mais|clique aqui|acesse|baixe)/i.test(text) && text.length < 40) return null;
+    return text;
+  };
+  const fromExcerpt = cleanText(post?.excerpt?.rendered);
+  if (fromExcerpt) return fromExcerpt;
+  const fromYoast = cleanText(post?.yoast_head_json?.og_description) || cleanText(post?.yoast_head_json?.description);
+  if (fromYoast) return fromYoast;
+  const fromInlineLabel = extractWpInlineField(
+    post?.content?.rendered,
+    /^(?:sinopse|descri[çc][aã]o|hist[oó]ria|synopsis|summary)\s*:\s*(.+)$/i,
+  );
+  if (fromInlineLabel && fromInlineLabel.length >= 12) return fromInlineLabel;
+  if (typeof post?.content?.rendered === 'string') {
+    for (const pMatch of post.content.rendered.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)) {
+      const candidate = cleanText(pMatch[1]);
+      if (candidate && candidate.length >= 20 && !/^https?:\/\//i.test(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  if (title) {
+    const genreTail = genres.length ? ` — ${genres.slice(0, 5).join(', ')}` : '';
+    const fallback = `${title}${genreTail} (${siteName}).`;
+    if (fallback.length >= 12) return fallback;
+  }
+  return undefined;
+};
+
 export function extractWpAlternativeTitles(post: any): string[] {
   const fields = [
     post?.alternative_titles, post?.alternativeTitles, post?.aliases,
@@ -259,7 +382,11 @@ export class WpGalleryAdapter implements SourceAdapter {
         nextCursor: hasNext ? String(page + 1) : null,
       };
     } catch (err: any) {
-      this.logger.error(`fetchUpdatedWorks failed: ${err.message}`);
+      if (isTransientNetworkError(err)) {
+        this.logger.warn(`fetchUpdatedWorks transient error: ${err.message}`);
+      } else {
+        this.logger.error(`fetchUpdatedWorks failed: ${err.message}`);
+      }
       return { works: [], nextCursor: null };
     }
   }
@@ -274,14 +401,18 @@ export class WpGalleryAdapter implements SourceAdapter {
       }
       const rawTitle = decodeHtmlEntities(stripHtml(p.title?.rendered || '')).trim();
       const title = this.titleCleaner ? this.titleCleaner(rawTitle) : rawTitle;
-      const synopsis = p.excerpt?.rendered ? decodeHtmlEntities(stripHtml(p.excerpt.rendered)).trim() : undefined;
       const featuredCoverUrl = p._embedded?.['wp:featuredmedia']?.[0]?.source_url || null;
       const contentCoverUrl = extractFirstWpContentImage(p.content?.rendered);
       const yoastCoverUrl = p.yoast_head_json?.og_image?.[0]?.url || null;
       const coverUrl = featuredCoverUrl || contentCoverUrl || yoastCoverUrl || null;
       const fallbackCoverUrl = [contentCoverUrl, yoastCoverUrl].find((u) => u && u !== coverUrl) || undefined;
       const genres = extractWpGenres(p);
-      const alternativeTitles = extractWpAlternativeTitles(p);
+      const synopsis = extractWpSynopsis(p, title, genres, this.name);
+      const explicitAliases = extractWpAlternativeTitles(p);
+      const fallbackAliases = extractTitleFallbackAliases(rawTitle, title, p, this.name);
+      const alternativeTitles = [...new Map(
+        [...explicitAliases, ...fallbackAliases].map((v) => [v.normalize('NFKC').toLocaleLowerCase(), v]),
+      ).values()];
 
       const isAdultSource = ADULT_ONLY_SOURCES.has(this.id);
       const rawPayload: Record<string, any> = {
@@ -314,7 +445,11 @@ export class WpGalleryAdapter implements SourceAdapter {
 
       return { details, chapters };
     } catch (err: any) {
-      this.logger.error(`fetchWorkSnapshot failed for ${sourceWorkId}: ${err.message}`);
+      if (isTransientNetworkError(err)) {
+        this.logger.warn(`fetchWorkSnapshot transient error for ${sourceWorkId}: ${err.message}`);
+      } else {
+        this.logger.error(`fetchWorkSnapshot failed for ${sourceWorkId}: ${err.message}`);
+      }
       throw err;
     }
   }
@@ -327,7 +462,11 @@ export class WpGalleryAdapter implements SourceAdapter {
     try {
       return (await this.fetchWorkSnapshot(sourceWorkId)).chapters;
     } catch (err: any) {
-      this.logger.error(`fetchChapters failed for ${sourceWorkId}: ${err.message}`);
+      if (isTransientNetworkError(err)) {
+        this.logger.warn(`fetchChapters transient error for ${sourceWorkId}: ${err.message}`);
+      } else {
+        this.logger.error(`fetchChapters failed for ${sourceWorkId}: ${err.message}`);
+      }
       return [];
     }
   }
@@ -526,7 +665,11 @@ export class WpGalleryAdapter implements SourceAdapter {
         this.logger.warn(`fetchChapterPages terminal 404/410 for ${sourceChapterId}: ${msg}`);
         throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: ${msg}`);
       }
-      this.logger.error(`fetchChapterPages failed for ${sourceChapterId}: ${msg}`);
+      if (isTransientNetworkError(err)) {
+        this.logger.warn(`fetchChapterPages transient error for ${sourceChapterId}: ${msg}`);
+      } else {
+        this.logger.error(`fetchChapterPages failed for ${sourceChapterId}: ${msg}`);
+      }
       return [];
     }
   }
@@ -552,7 +695,11 @@ export class WpGalleryAdapter implements SourceAdapter {
       ) {
         return [];
       }
-      this.logger.error(`searchWorks failed for query "${query}": ${err.message}`);
+      if (isTransientNetworkError(err)) {
+        this.logger.warn(`searchWorks transient error for query "${query}": ${err.message}`);
+      } else {
+        this.logger.error(`searchWorks failed for query "${query}": ${err.message}`);
+      }
       throw err;
     }
   }

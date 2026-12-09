@@ -30,6 +30,7 @@ export interface AutoRecoveryCycleSummary {
     continuousBatchesDispatched?: number;
     reconstructedTasks?: number;
 }
+export declare const NON_RECOVERABLE_REASONS: readonly ["CHAPTER_OWNED_BY_OTHER_ORIGIN%", "WORK_PROSE_NOVEL%", "CHAPTER_CONTENT_INVALID_PLACEHOLDER%", "CLIENT_SIDE_ANTI_SCRAPE_BLOCKED%", "UNSUPPORTED_ANIMATED_MEDIA%", "%LICENSED%"];
 export declare function runDeterministicAutoRecoveryCycle(db: Pick<pg.Pool, 'connect' | 'query'>, refreshReadyWorks: (client: pg.PoolClient, workKeys: string[]) => Promise<void>, options?: {
     batchLimit?: number;
     crossSourceLimit?: number;

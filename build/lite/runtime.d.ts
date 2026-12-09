@@ -498,6 +498,12 @@ export declare class ImporterLiteRuntime {
     private runtimeFingerprintTelemetry;
     /** Values after both the runtime and per-source clamps; no configuration secrets. */
     private pageWaveLimits;
+    /**
+     * Discloud truncates single stdout lines above ~30 KiB, turning operational
+     * heartbeat JSON into BAD_JSON. Keep the DB-persisted payload intact while
+     * bounding the logged copy strictly below ~14 KiB.
+     */
+    compactHeartbeatLogPayload(payload: Record<string, unknown>, maxJsonBytes?: number): Record<string, unknown>;
     private emitOperationalSnapshotOnce;
     private handle;
     private discover;

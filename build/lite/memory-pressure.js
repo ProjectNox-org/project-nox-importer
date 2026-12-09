@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import v8 from 'node:v8';
 import { LITE_PAGE_BUFFER_BUDGET_BYTES } from './page-byte-budget.js';
 const MIB = 1024 * 1024;
 const BASELINE_CONTAINER_RAM_MIB = 512;
 export function detectContainerRamMiB() {
-    const explicitRaw = Number(process.env.DISCLOUD_RAM_MB || '');
+    const explicitRaw = Number(process.env.DISCLOUD_RAM_MB || process.env.CONTAINER_RAM_MIB || '');
     const explicit = Number.isFinite(explicitRaw) && explicitRaw >= BASELINE_CONTAINER_RAM_MIB
         ? Math.min(8192, Math.floor(explicitRaw))
         : null;
@@ -20,6 +22,30 @@ export function detectContainerRamMiB() {
             catch {
                 // Ignore absent cgroup files outside Linux containers.
             }
+        }
+        if (explicit !== null)
+            return explicit;
+        try {
+            const discloudCfg = readFileSync(resolve(process.cwd(), 'discloud.config'), 'utf8');
+            const ramMatch = discloudCfg.match(/^\s*RAM\s*=\s*(\d+)/im);
+            if (ramMatch?.[1]) {
+                const cfgMiB = Number(ramMatch[1]);
+                if (Number.isFinite(cfgMiB) && cfgMiB >= BASELINE_CONTAINER_RAM_MIB) {
+                    return Math.min(8192, Math.floor(cfgMiB));
+                }
+            }
+        }
+        catch {
+            // Ignore absent discloud.config outside container root.
+        }
+        try {
+            const heapLimitMiB = Math.floor(v8.getHeapStatistics().heap_size_limit / MIB);
+            if (Number.isFinite(heapLimitMiB) && heapLimitMiB >= 900) {
+                return Math.min(8192, Math.max(1448, Math.round(heapLimitMiB * 1.4)));
+            }
+        }
+        catch {
+            // Ignore v8 stats errors.
         }
     }
     if (explicit !== null)

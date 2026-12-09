@@ -2341,6 +2341,7 @@ export class LiteRepository {
                rw.next_run_at,
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
+        CROSS JOIN runnable_source_arr rsa
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
         LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
@@ -2359,13 +2360,12 @@ export class LiteRepository {
             WHERE iwm_r.work_id = cw.id
               AND NOT rds_r.is_degraded
           )
+          AND ${buildRunnableTaskFilterSql('rw.work_key', 'rcs.source = ANY(rsa.arr)')}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 384
+        LIMIT 144
       ), candidate_normal_works AS (
         SELECT rnw.work_key, rnw.work_id, rnw.next_run_at, rnw.last_claimed_at
         FROM raw_normal_works rnw
-        CROSS JOIN runnable_source_arr rsa
-        WHERE ${buildRunnableTaskFilterSql('rnw.work_key', 'rcs.source = ANY(rsa.arr)')}
         LIMIT 72
       ), raw_normal_empty_works AS (
         SELECT rw.work_key,
@@ -2373,6 +2373,7 @@ export class LiteRepository {
                rw.next_run_at,
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
+        CROSS JOIN runnable_source_arr rsa
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
         LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
@@ -2391,13 +2392,12 @@ export class LiteRepository {
             WHERE iwm_r.work_id = cw.id
               AND NOT rds_r.is_degraded
           )
+          AND ${buildRunnableTaskFilterSql('rw.work_key', 'rcs.source = ANY(rsa.arr)')}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 96
+        LIMIT 48
       ), candidate_normal_empty_works AS (
         SELECT rnew.work_key, rnew.work_id, rnew.next_run_at, rnew.last_claimed_at
         FROM raw_normal_empty_works rnew
-        CROSS JOIN runnable_source_arr rsa
-        WHERE ${buildRunnableTaskFilterSql('rnew.work_key', 'rcs.source = ANY(rsa.arr)')}
         LIMIT 16
       ), raw_adult_works AS (
         SELECT rw.work_key,
@@ -2405,6 +2405,7 @@ export class LiteRepository {
                rw.next_run_at,
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
+        CROSS JOIN runnable_source_arr rsa
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
         LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
@@ -2423,13 +2424,12 @@ export class LiteRepository {
             WHERE iwm_r.work_id = cw.id
               AND NOT rds_r.is_degraded
           )
+          AND ${buildRunnableTaskFilterSql('rw.work_key', 'rcs.source = ANY(rsa.arr)')}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 400
+        LIMIT 144
       ), candidate_adult_works AS (
         SELECT raw.work_key, raw.work_id, raw.next_run_at, raw.last_claimed_at
         FROM raw_adult_works raw
-        CROSS JOIN runnable_source_arr rsa
-        WHERE ${buildRunnableTaskFilterSql('raw.work_key', 'rcs.source = ANY(rsa.arr)')}
         LIMIT 72
       ), raw_adult_empty_works AS (
         SELECT rw.work_key,
@@ -2437,6 +2437,7 @@ export class LiteRepository {
                rw.next_run_at,
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
+        CROSS JOIN runnable_source_arr rsa
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
         LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
@@ -2455,13 +2456,12 @@ export class LiteRepository {
             WHERE iwm_r.work_id = cw.id
               AND NOT rds_r.is_degraded
           )
+          AND ${buildRunnableTaskFilterSql('rw.work_key', 'rcs.source = ANY(rsa.arr)')}
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 160
+        LIMIT 96
       ), candidate_adult_empty_works AS (
         SELECT raew.work_key, raew.work_id, raew.next_run_at, raew.last_claimed_at
         FROM raw_adult_empty_works raew
-        CROSS JOIN runnable_source_arr rsa
-        WHERE ${buildRunnableTaskFilterSql('raew.work_key', 'rcs.source = ANY(rsa.arr)')}
         LIMIT 48
       ), pre_ranked_source_diverse AS (
         SELECT
@@ -2894,7 +2894,7 @@ export class LiteRepository {
         const remainingCandidates = [...candidateByKey.values()].filter((c) => !selectedSet.has(c.workKey));
         const isSlowCandidate = (c) => Boolean(isSingleLaneOrSlowSource(c.source) || c.isDegraded);
         const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
-        const maxCohortSourceCeiling = (source, category) => {
+        const maxCohortSourceCeiling = (source, category, remainingChapters) => {
             if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix'))
                 return Math.max(6, maxEmergencySourceCeiling);
             if (desiredSize >= 20 && source === 'fleurblanche')
@@ -2905,8 +2905,12 @@ export class LiteRepository {
                 return 4;
             if (desiredSize >= 20 && source === 'mrtenzus')
                 return 1;
-            if (desiredSize >= 28 && (source === 'hentaitokyo' || source === 'nhentaibr'))
+            if (desiredSize >= 28 && (source === 'hentaitokyo' || source === 'nhentaibr')) {
+                if (sourceTiers?.get(source) === 'FAST' || (remainingChapters !== undefined && remainingChapters > 1)) {
+                    return maxEmergencySourceCeiling;
+                }
                 return 2;
+            }
             if (source === 'mangotoons')
                 return (desiredSize >= 20 && sourceTiers?.get('mangotoons') !== 'FAST') ? 2 : Math.max(4, maxPerSource);
             if (source === 'universohentai')
@@ -2924,7 +2928,7 @@ export class LiteRepository {
         const effectiveSourceCap = (c) => {
             const effSrc = resolveEffectiveSource(c);
             const base = maxForSource(effSrc);
-            const ceiling = maxCohortSourceCeiling(effSrc, c.category);
+            const ceiling = maxCohortSourceCeiling(effSrc, c.category, c.remainingChapters);
             if (c.category === 'ADULT_18' && !c.isDegraded && (effSrc === 'manhastro' || effSrc === 'mangaflix')) {
                 return Math.max(base, ceiling);
             }
@@ -2933,7 +2937,7 @@ export class LiteRepository {
         const isCohortHealthySelectable = (c) => !selectedSet.has(c.workKey)
             && !c.isDegraded
             && c.source !== 'unattributed'
-            && (sourceCounts.get(c.source) || 0) < maxCohortSourceCeiling(c.source, c.category);
+            && (sourceCounts.get(c.source) || 0) < maxCohortSourceCeiling(c.source, c.category, c.remainingChapters);
         const healthyP1AByCategory = {
             NORMAL: remainingCandidates.some((c) => c.category === 'NORMAL' && c.tier === 'P1_A' && !isSlowCandidate(c)),
             ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
@@ -3099,7 +3103,7 @@ export class LiteRepository {
                             continue;
                     }
                     else {
-                        const relaxedSourceCap = Math.min(Math.max(maxForSource(effSrc), 2), maxCohortSourceCeiling(effSrc, cand.category), Math.max(3, Math.floor(desiredSize / 5)));
+                        const relaxedSourceCap = Math.min(Math.max(maxForSource(effSrc), 2), maxCohortSourceCeiling(effSrc, cand.category, cand.remainingChapters), Math.max(3, Math.floor(desiredSize / 5)));
                         if (count >= relaxedSourceCap)
                             continue;
                     }
@@ -3147,7 +3151,7 @@ export class LiteRepository {
                     && c.category === category
                     && !isSlowCandidate(c)
                     && (!sameCatP1ALeft || c.tier === 'P1_A')
-                    && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source)), maxCohortSourceCeiling(c.source, c.category), SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? passCap));
+                    && (sourceCounts.get(c.source) || 0) < Math.min(passCap, Math.max(2, maxForSource(c.source)), maxCohortSourceCeiling(c.source, c.category, c.remainingChapters), SOURCE_CONCURRENCY_LIMITS[c.source]?.maxChapters ?? passCap));
                 const baseFallbackCap = Math.max(2, maxPerSource);
                 const strictFallbackCap = Math.max(3, maxPerSource);
                 const relaxedFallbackCap = Math.min(4, Math.max(3, Math.ceil(desiredSize / 6)));
@@ -3182,7 +3186,7 @@ export class LiteRepository {
                             || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
                             || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
                             || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
-                            || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2);
+                            || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosen.remainingChapters <= 1 && sourceTiers?.get(chosen.source) !== 'FAST' && chosenSourceCount >= 2);
                         if (!isEmergencyPass && isCappedSlowishFocus)
                             return false;
                         const adultDeficitEmergency = isEmergencyPass
@@ -3193,8 +3197,7 @@ export class LiteRepository {
                             || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
                             || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
                             || (chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST' && chosenSourceCount >= 2)
-                            || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
-                            || (desiredSize >= 28 && (chosen.source === 'hentaitokyo' || chosen.source === 'nhentaibr') && chosenSourceCount >= 2))) {
+                            || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1))) {
                             return false;
                         }
                         if (chosenSourceCount >= maxSourceCap)
@@ -3232,7 +3235,7 @@ export class LiteRepository {
                         const sourceConcurrencyCap = SOURCE_CONCURRENCY_LIMITS[chosen.source]?.maxChapters;
                         if (isEmergencyPass && chosenSourceCount >= Math.min(relaxedFallbackCap, sourceConcurrencyCap ?? relaxedFallbackCap)) {
                             const otherHealthyUnderCapped = remainingCandidates.some((c) => {
-                                if (!pickableLeft(c) || c.isDegraded)
+                                if (!pickableLeft(c) || c.isDegraded || isSlowCandidate(c))
                                     return false;
                                 if (catNeedsFill && c.category !== chosen.category)
                                     return false;
@@ -3300,6 +3303,11 @@ export class LiteRepository {
                                     break;
                                 const effSrc = resolveEffectiveSource(chosen);
                                 const configuredMax = SOURCE_CONCURRENCY_LIMITS[effSrc]?.maxChapters;
+                                const adultDeficitFallbackCap = chosen.category === 'ADULT_18'
+                                    && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
+                                    && !isSingleLaneOrSlowSource(effSrc)
+                                    ? Math.min(lastResortSourceCap, Math.max(6, (configuredMax ?? 3) * 2))
+                                    : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
                                 const srcCap = effSrc === 'unattributed'
                                     ? 2
                                     : effSrc === 'fleurblanche' && desiredSize >= 20
@@ -3312,7 +3320,7 @@ export class LiteRepository {
                                                     ? 1
                                                     : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
                                                         ? 2
-                                                        : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
+                                                        : adultDeficitFallbackCap;
                                 if ((sourceCounts.get(effSrc) || 0) >= srcCap)
                                     continue;
                                 chosen.source = effSrc;
@@ -5996,10 +6004,15 @@ export class LiteRepository {
      * confirmed healthy alternative.
      */
     async recordSourceFailure(source, error) {
-        this.invalidateSourcePolicyCache(source);
         const detail = error;
+        const rawMessage = String(detail?.message || 'SOURCE_FAILURE');
+        // Local sharp/RSS pressure is worker-side backpressure, never an upstream source failure.
+        if (/^(?:WEBP_|IMAGE_NORMALIZE_TIMEOUT|RSS_PRESSURE_)/.test(rawMessage)) {
+            return;
+        }
+        this.invalidateSourcePolicyCache(source);
         const retryAfter = Number(detail?.retryAfter || detail?.parameters?.retry_after || 0);
-        const message = String(detail?.message || 'SOURCE_FAILURE').slice(0, 500);
+        const message = rawMessage.slice(0, 500);
         const cls = classifySourceFailure(message, retryAfter);
         const isMaintenance = cls.isMaintenance;
         const cooldownSeconds = retryAfter > 0 ? Math.min(3600, retryAfter + 2) : (isMaintenance ? 1800 : 60);
