@@ -46,6 +46,13 @@ export declare class SourcePerformanceTracker {
     getSpeedRank(source: string): number;
     /** Productivity weight multiplier for primary worker allocation. */
     getDemandWeight(source: string): number;
+    getTrackedSources(): string[];
+    /**
+     * Returns true when a source has repeated recent failures and very low chapter success rate,
+     * so focus cohort selection and slow-pool budget avoid pinning dead/broken sources.
+     */
+    isSeverelyFailing(source: string, minSamples?: number, maxSuccessRate?: number): boolean;
+    getFailingSources(minSamples?: number, maxSuccessRate?: number): string[];
     getTierMap(sources?: Iterable<string>): Map<string, SourceSpeedTier>;
     getMetrics(source: string): SourcePerformanceMetrics;
     snapshot(knownSources?: Iterable<string>): SourcePerformanceSnapshot;

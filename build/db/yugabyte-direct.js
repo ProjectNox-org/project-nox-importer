@@ -244,7 +244,8 @@ export function createYugabyteMetadataPool() {
     if (metadataPool)
         return metadataPool;
     const timeouts = mtlsPoolTimeouts(true, 'metadata');
-    metadataPool = new pg.Pool(yugabytePoolOptions(cfg, 2, poolApplicationName('metadata'), timeouts.connectionTimeoutMillis, 25_000, '', true, timeouts.idleTimeoutMillis));
+    const metadataPoolMax = Math.max(2, Math.min(4, parseInt(process.env.METADATA_DB_POOL_MAX || '3', 10) || 3));
+    metadataPool = new pg.Pool(yugabytePoolOptions(cfg, metadataPoolMax, poolApplicationName('metadata'), timeouts.connectionTimeoutMillis, 25_000, '', true, timeouts.idleTimeoutMillis));
     metadataPool.on('error', (err) => {
         logger.warn('Unexpected error on idle metadata pool client', { error: err.message });
     });

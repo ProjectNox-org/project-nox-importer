@@ -186,7 +186,7 @@ const SOURCE_COOLDOWN_RECOVERY_IDLE_INTERVAL_MS = 30_000;
 /** Max gap between SOURCE_RATE_LIMITED re-admission passes during a chapter wave. */
 const SOURCE_COOLDOWN_RECOVERY_MAX_GAP_MS = 90_000;
 /** Pause between V5 source-metadata producer chains that found no candidate. */
-const SOURCE_METADATA_NO_CANDIDATE_BACKOFF_MS = 5 * 60_000;
+const SOURCE_METADATA_NO_CANDIDATE_BACKOFF_MS = 45_000;
 // Confirmed manifest rows are the durable evidence for a historical chapter.
 // At boot, repair any rows that older releases left without their idempotent
 // import task quickly, but only in small database-only batches.  Once the
@@ -307,6 +307,9 @@ export class ImporterLiteRuntime {
     // Reserve 3 permits (2 for background V7 discovery + 1 for NEW_WORK onboarding)
     // so background V7 tasks can never starve a newly created work's onboarding pass.
     crossSourceMetadataGate = new AsyncSemaphore(8, 'lite_cross_source_metadata');
+    onboardingComplementaryAsyncGate = new AsyncSemaphore(2, 'lite_onboarding_complementary_async');
+    pendingOnboardingComplementaryQueue = [];
+    pendingOnboardingComplementaryWorkIds = new Set();
     crossSourceDiscoveryLaneGate = new AsyncSemaphore(4, 'lite_cross_source_discovery_lane');
     blockedRecoveryDiscoveryGate = new AsyncSemaphore(4, 'lite_blocked_recovery_discovery');
     sourceMetadataPoolWaitStartedAt = 0;
@@ -471,6 +474,9 @@ export class ImporterLiteRuntime {
     };
     lastP2PacedSlotAt = 0;
     activeP2PacedTurn = false;
+    lastP2ChapterPacedAt = 0;
+    p2ChapterPacedInFlight = false;
+    lastFreshP0ProbeAt = 0;
     newWorkTurnCounter = 0;
     lastSiteProbe = {
         state: 'UNKNOWN', checkedAt: new Date(0).toISOString(), latencyMs: null,
@@ -1913,31 +1919,39 @@ export class ImporterLiteRuntime {
             const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
             if (sampleCount >= 15) {
                 if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 13)
-                    || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 13.0)) {
+                    || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 8.0)) {
                     return { normal: minor, adult: major };
                 }
-                if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 12.0) {
+                if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 10.0) {
                     return { normal: slightMinor, adult: slightMajor };
                 }
                 if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 13)
-                    || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 13.0)) {
+                    || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 8.0)) {
                     return { normal: major, adult: minor };
                 }
-                if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 12.0) {
+                if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 10.0) {
                     return { normal: slightMajor, adult: slightMinor };
                 }
             }
             return { normal: half, adult: targetSize - half };
         })();
+        const trackedSources = typeof this.sourcePerformance.getTrackedSources === 'function'
+            ? this.sourcePerformance.getTrackedSources()
+            : [];
         const sourceTiers = this.sourcePerformance.getTierMap([
             ...this.executor.getFairSourceDemand(),
+            ...trackedSources,
             'nexus', 'taimumangas', 'tankouhentai', 'pizzariascan', 'nocturnesummer',
             'mangaflix', 'mangotoons', 'hipercool', 'manhastro',
         ]);
+        const failingSources = typeof this.sourcePerformance.getFailingSources === 'function'
+            ? new Set(this.sourcePerformance.getFailingSources())
+            : undefined;
         this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({
             targetSize,
             maxPerSource: 2,
             sourceTiers,
+            ...(failingSources?.size ? { failingSources } : {}),
             categoryCaps,
         })
             .then((snap) => {
@@ -3522,9 +3536,16 @@ export class ImporterLiteRuntime {
                         if (/403|TIMEOUT|rate-limit|fetch failed|ECONN|ABORT/i.test(errMsg)) {
                             this.complementarySourceCooldownUntil.set(source, Date.now() + 10 * 60_000);
                         }
-                        this.logger.warn('Complementary source metadata probe skipped', {
-                            workId: input.workId, source, error: errMsg,
-                        });
+                        if (/CROSS_SOURCE_(?:SEARCH|DETAILS)_TIMEOUT/i.test(errMsg)) {
+                            this.logger.debug('Complementary source metadata probe skipped', {
+                                workId: input.workId, source, error: errMsg,
+                            });
+                        }
+                        else {
+                            this.logger.warn('Complementary source metadata probe skipped', {
+                                workId: input.workId, source, error: errMsg,
+                            });
+                        }
                         result.deferredSources.push(source);
                         result.sourceProbes[source] = {
                             outcome: 'DEFERRED_EXTERNAL_ERROR',
@@ -3540,6 +3561,125 @@ export class ImporterLiteRuntime {
         }
         finally {
             this.crossSourceMetadataGate.release();
+        }
+    }
+    getP2ChapterPacedIntervalMs() {
+        const raw = process.env.V3_P2_CHAPTER_PACED_INTERVAL_MS;
+        if (raw !== undefined && raw !== '') {
+            const parsed = Number(raw);
+            return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+        }
+        return process.env.NODE_ENV === 'test' ? 0 : 25_000;
+    }
+    scheduleAsyncOnboardingComplementaryEnrichment(item) {
+        const workIds = this.pendingOnboardingComplementaryWorkIds ??= new Set();
+        const queue = this.pendingOnboardingComplementaryQueue ??= [];
+        if (!item.workId || workIds.has(item.workId))
+            return;
+        if (queue.length >= 32) {
+            if (!item.priorityMissingCore)
+                return;
+            const dropIdx = queue.findIndex((entry) => !entry.priorityMissingCore);
+            if (dropIdx < 0)
+                return;
+            const [dropped] = queue.splice(dropIdx, 1);
+            if (dropped?.workId)
+                workIds.delete(dropped.workId);
+        }
+        workIds.add(item.workId);
+        if (item.priorityMissingCore) {
+            const insertIdx = queue.findIndex((entry) => !entry.priorityMissingCore);
+            if (insertIdx >= 0)
+                queue.splice(insertIdx, 0, item);
+            else
+                queue.push(item);
+        }
+        else {
+            queue.push(item);
+        }
+        if (process.env.NODE_ENV !== 'test' || this.enableAsyncOnboardingComplementaryInTest) {
+            void this.drainAsyncOnboardingComplementaryEnrichment();
+        }
+    }
+    async drainAsyncOnboardingComplementaryEnrichment() {
+        const workIds = this.pendingOnboardingComplementaryWorkIds ??= new Set();
+        const queue = this.pendingOnboardingComplementaryQueue ??= [];
+        const gate = this.onboardingComplementaryAsyncGate
+            ??= new AsyncSemaphore(2, 'lite_onboarding_complementary_async');
+        if (!gate.tryAcquire())
+            return;
+        try {
+            while (queue.length > 0) {
+                if (this.stopped
+                    || this.manualProtectiveStop?.active
+                    || Date.now() < (this.sitePausedUntil || 0)
+                    || this.lastSiteProbe?.state === 'PAUSED'
+                    || this.shouldPauseLowPriorityMetadata()
+                    || ((this.pool?.waitingCount || 0) > 4)) {
+                    break;
+                }
+                const item = queue.shift();
+                if (!item)
+                    break;
+                workIds.delete(item.workId);
+                const outcome = await withTimeout(this.enrichNewWorkFromComplementarySources({
+                    workId: item.workId,
+                    originSource: item.originSource,
+                    title: item.title,
+                    slug: item.slug,
+                    aliases: [...item.aliases],
+                    author: item.author,
+                    artist: item.artist,
+                    synopsis: item.synopsis,
+                    kind: item.kind,
+                    year: item.year,
+                    concurrency: item.isAdult18 ? 3 : 4,
+                    allowFallbackDetailProbe: true,
+                }), 10_000, 'ONBOARDING_COMPLEMENTARY_TIMEOUT').catch((error) => {
+                    this.logger.warn('Async onboarding complementary cross-source pass failed; leaving V7 fallback', {
+                        workId: item.workId, source: item.originSource, error: error?.message,
+                    });
+                    return null;
+                });
+                if (!outcome || outcome.busy)
+                    continue;
+                if (typeof this.queue?.recordOnboardingCrossSourceDiscovery === 'function') {
+                    await this.queue.recordOnboardingCrossSourceDiscovery({
+                        workId: item.workId,
+                        originSource: item.originSource,
+                        busy: outcome.busy,
+                        incomplete: outcome.incomplete,
+                        attemptedSources: outcome.attemptedSources,
+                        deferredSources: outcome.deferredSources,
+                        attached: outcome.attached,
+                        sourceProbes: outcome.sourceProbes,
+                    }).catch(() => { });
+                }
+                if (outcome.attached.length > 0 && typeof this.queue?.enrollConfirmedP0Mappings === 'function') {
+                    await this.queue.enrollConfirmedP0Mappings(item.workId, outcome.attached).catch(() => { });
+                    const p1Tasks = outcome.attached.map((att) => ({
+                        taskType: 'CATALOG',
+                        workId: item.workId,
+                        workKey: `work:${item.workId}`,
+                        priority: 'P1',
+                        idempotencyKey: `lite:catalog:${att.source}:${att.sourceWorkId}`,
+                        payload: {
+                            source: att.source,
+                            sourceWorkId: att.sourceWorkId,
+                            metadataCrossSourceP1Discovery: true,
+                        },
+                    }));
+                    await this.queue.enqueueMany(p1Tasks).catch(() => { });
+                    await this.queue.wakeCatalogBlocked(item.workId, `work:${item.workId}`).catch(() => { });
+                }
+                const addedAliases = outcome.attached.reduce((sum, entry) => sum + (entry.aliasesAdded || 0), 0);
+                if ((addedAliases > 0 || (outcome.discoveredAliases?.length || 0) > 0) && item.initialNotFoundAliasOnly.length > 0) {
+                    this.triggerAsyncAliasOnlyEnrichment(item.workId);
+                }
+            }
+        }
+        finally {
+            gate.release();
         }
     }
     hasSustainedSourceMetadataPoolPressure() {
@@ -3864,7 +4004,7 @@ export class ImporterLiteRuntime {
                 }
                 if (!this.claimGate.tryAcquire()) {
                     telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB', 'claim-serialization');
-                    await sleep(25 + Math.floor(Math.random() * 25));
+                    await sleep(75 + Math.floor(Math.random() * 65));
                     continue;
                 }
                 let task = null;
@@ -3905,6 +4045,9 @@ export class ImporterLiteRuntime {
                     this.claimGate.release();
                 }
                 let activeCategory = null;
+                const isP2ChapterClaimed = task?.priority === 'P2' && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH');
+                if (isP2ChapterClaimed)
+                    this.p2ChapterPacedInFlight = true;
                 try {
                     if (!task) {
                         if (admissionAcquired) {
@@ -3952,6 +4095,8 @@ export class ImporterLiteRuntime {
                     if (trackedClaimTaskId) {
                         this.inFlightClaimSourceByTaskId.delete(trackedClaimTaskId);
                     }
+                    if (isP2ChapterClaimed)
+                        this.p2ChapterPacedInFlight = false;
                     if (activeCategory)
                         this.getCategoryBalancer().releaseActive(activeCategory);
                     if (admissionAcquired)
@@ -4081,7 +4226,26 @@ export class ImporterLiteRuntime {
                 : [];
             let activeExcluded = excludedSources;
             let task = null;
-            if (hasP1APools || hasP1BPools) {
+            if (Date.now() - (this.lastFreshP0ProbeAt || 0) >= 5_000
+                && typeof this.queue.claimFreshP0Chapter === 'function') {
+                this.lastFreshP0ProbeAt = Date.now();
+                task = await this.queue.claimFreshP0Chapter(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, excludedSources);
+            }
+            const p2ChapterIntervalMs = this.getP2ChapterPacedIntervalMs();
+            if (!task
+                && p2ChapterIntervalMs > 0
+                && !this.p2ChapterPacedInFlight
+                && (this.lastP2ChapterPacedAt === 0 || Date.now() - this.lastP2ChapterPacedAt >= p2ChapterIntervalMs)
+                && this.chapterAdmissionGate.available >= 1
+                && !this.shouldPauseLowPriorityMetadata()
+                && typeof this.queue.claimP2PacedChapter === 'function') {
+                this.lastP2ChapterPacedAt = Date.now();
+                task = await this.queue.claimP2PacedChapter(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, excludedSources);
+            }
+            if (task) {
+                // Fresh P0 or paced P2 turn succeeded cleanly.
+            }
+            else if (hasP1APools || hasP1BPools) {
                 const balancer = this.getCategoryBalancer();
                 const prefCategory = balancer.choosePreferredCategory({
                     normal: p1ANormalKeys.length > 0 || p1BNormalKeys.length > 0,
@@ -4143,7 +4307,7 @@ export class ImporterLiteRuntime {
                     const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
-                    const memoTtlMs = requireP1A ? 800 : 500;
+                    const memoTtlMs = requireP1A ? 1500 : 1200;
                     if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
                         return null;
                     }
@@ -4163,14 +4327,10 @@ export class ImporterLiteRuntime {
                     }
                     return null;
                 };
-                // Keep P1-A strictly ahead of P1-B within each category, and exhaust fair-unsaturated sources across
-                // preferred/opposite categories before relaxing to hardExcluded caps. When preferredCat is <12/min
-                // in the last 60s, relax fairMaxChapters->maxChapters for P1-A before spilling workers to otherCat.
-                const prefUrgentLag = typeof balancer.countInWindow === 'function'
-                    ? balancer.countInWindow(preferredCat, 60_000) < 15
-                    : false;
+                // Keep P1-A strictly ahead of P1-B within each category, always exhausting hard-cap P1-A
+                // capacity in preferredCat before admitting P1-B, and only spilling to otherCat afterward.
                 task = await tryClaimCategoryTier(preferredCat, true, false);
-                if (!task && prefUrgentLag && hardExcludedForMemo.length < excludedSources.length) {
+                if (!task && hardExcludedForMemo.length < excludedSources.length) {
                     task = await tryClaimCategoryTier(preferredCat, true, true);
                 }
                 if (!task)
@@ -4180,11 +4340,7 @@ export class ImporterLiteRuntime {
                 if (!task)
                     task = await tryClaimCategoryTier(otherCat, false, false);
                 if (!task && hardExcludedForMemo.length < excludedSources.length) {
-                    if (!prefUrgentLag) {
-                        task = await tryClaimCategoryTier(preferredCat, true, true);
-                    }
-                    if (!task)
-                        task = await tryClaimCategoryTier(preferredCat, false, true);
+                    task = await tryClaimCategoryTier(preferredCat, false, true);
                     if (!task)
                         task = await tryClaimCategoryTier(otherCat, true, true);
                     if (!task)
@@ -4266,7 +4422,7 @@ export class ImporterLiteRuntime {
                 if (await this.refreshSourceFairness(true))
                     this.fairDemandImportPriority = task.priority;
             }
-            this.lastClaimFilteredByExclusions = !task && (activeExcluded.length > 0 || hasP1APools);
+            this.lastClaimFilteredByExclusions = !task && activeExcluded.length > 0;
             this.idleClaimUntil = task || this.lastClaimFilteredByExclusions ? 0 : Date.now() + 150;
             return task;
         };
@@ -5304,9 +5460,17 @@ export class ImporterLiteRuntime {
                 else {
                     this.triggerAsyncAliasOnlyEnrichment(resolved.workId);
                 }
-                const deferAdultComplementaryToV7 = snapshot.details.contentRating === 'ADULT_18'
-                    || this.shouldPauseLowPriorityMetadata()
-                    || this.chapterAdmissionGate.active >= 6;
+                const sanitizedOriginSynopsis = sanitizeSynopsis(snapshot.details.synopsis) || undefined;
+                const missingOriginCoreMetadata = !sanitizedOriginSynopsis || onboardingAliases.length === 0;
+                const isAdult18 = snapshot.details.contentRating === 'ADULT_18' || snapshotRatingCls.decision === 'CONFIRMED_ADULT_18';
+                const chapterCap = Math.max(8, this.chapterAdmissionGate?.capacity || this.chapterWorkerCapacity || 12);
+                const inlineChapterThreshold = missingOriginCoreMetadata
+                    ? Math.max(10, Math.floor(chapterCap * 0.8))
+                    : Math.max(8, Math.floor(chapterCap * 0.65));
+                const memoryPausedForComplementary = this.shouldPauseLowPriorityMetadata();
+                const deferAdultComplementaryToV7 = memoryPausedForComplementary
+                    || (!missingOriginCoreMetadata && isAdult18)
+                    || (this.chapterAdmissionGate?.active || 0) >= inlineChapterThreshold;
                 const complementaryOutcome = deferAdultComplementaryToV7
                     ? {
                         busy: true,
@@ -5321,7 +5485,8 @@ export class ImporterLiteRuntime {
                     : await withTimeout(this.enrichNewWorkFromComplementarySources({
                         workId: resolved.workId, originSource: source, title: snapshot.details.title, slug: snapshot.details.slug,
                         aliases: onboardingAliases, author: snapshot.details.author, artist: snapshot.details.artist,
-                        synopsis: sanitizeSynopsis(snapshot.details.synopsis) || undefined, kind: snapshot.details.kind, year: snapshot.details.year,
+                        synopsis: sanitizedOriginSynopsis, kind: snapshot.details.kind, year: snapshot.details.year,
+                        concurrency: isAdult18 ? 3 : undefined,
                         allowFallbackDetailProbe: true,
                     }), 10_000, 'ONBOARDING_COMPLEMENTARY_TIMEOUT').catch((error) => {
                         this.logger.warn('Onboarding complementary cross-source pass timed out or failed; deferring to V7 background lane', {
@@ -5352,6 +5517,24 @@ export class ImporterLiteRuntime {
                         this.logger.warn('Failed to persist onboarding cross-source V7 record', {
                             workId: resolved.workId, error: error?.message,
                         });
+                    });
+                }
+                if (deferAdultComplementaryToV7 && !memoryPausedForComplementary) {
+                    this.scheduleAsyncOnboardingComplementaryEnrichment({
+                        workId: resolved.workId,
+                        originSource: source,
+                        title: snapshot.details.title,
+                        slug: snapshot.details.slug,
+                        aliases: [...onboardingAliases],
+                        author: snapshot.details.author,
+                        artist: snapshot.details.artist,
+                        synopsis: sanitizedOriginSynopsis,
+                        kind: snapshot.details.kind,
+                        year: snapshot.details.year,
+                        priorityMissingCore: missingOriginCoreMetadata,
+                        initialNotFoundAliasOnly,
+                        ageRating: snapshotRatingCls.decision === 'UNKNOWN' ? (snapshot.details.ageRating ?? null) : snapshotRatingCls.ageRating,
+                        isAdult18,
                     });
                 }
                 const complementaryAddedAliases = complementaryOutcome.attached.reduce((sum, item) => sum + (item.aliasesAdded || 0), 0);

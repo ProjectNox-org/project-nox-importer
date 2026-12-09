@@ -411,6 +411,7 @@ export class LiteExecutor {
   private effectiveChapterAdmissionCap: number;
   private performanceTracker: SourcePerformanceTracker | null = null;
   private readonly slowBackgroundGate: AsyncSemaphore;
+  private readonly recentlyYieldedSources = new Map<string, number>();
   // Held from byte download through Telegram acknowledgement. Receipt
   // persistence retains only scalar metadata, never image bytes, so it can
   // overlap the next bounded page wave without weakening the memory budget.
@@ -577,16 +578,31 @@ export class LiteExecutor {
     return { reservations: this.reservationBatcher.snapshot(), receipts: this.receiptBatcher.snapshot() };
   }
 
-  private hasPrimaryAlternative(): boolean {
+  private hasPrimaryAlternative(saturatedSet?: ReadonlySet<string>): boolean {
     if (!this.performanceTracker || this.fairDemandSources.size <= 1) return false;
-    return [...this.fairDemandSources].some((s) => this.performanceTracker!.getTier(s) !== 'SLOW');
+    return [...this.fairDemandSources].some((s) =>
+      this.performanceTracker!.getTier(s) !== 'SLOW'
+      && !this.performanceTracker!.isSeverelyFailing?.(s)
+      && !(saturatedSet?.has(s)),
+    );
+  }
+
+  private hasUnsaturatedPrimaryAlternative(): boolean {
+    if (!this.performanceTracker || this.fairDemandSources.size <= 1) return false;
+    return [...this.fairDemandSources].some((s) => {
+      if (this.performanceTracker!.getTier(s) === 'SLOW') return false;
+      if (this.performanceTracker!.isSeverelyFailing?.(s)) return false;
+      const slot = this.sourceSlots.get(s);
+      const occupied = slot ? slot.active + slot.queued : 0;
+      return occupied < this.sourceCapacity(s);
+    });
   }
 
   private computeSlowPoolBudget(): number {
     if (!this.performanceTracker || this.fairDemandSources.size <= 1) {
       return this.effectiveChapterAdmissionCap;
     }
-    const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.15));
+    const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.25));
     if (!this.fairDemandCounts) {
       return this.hasPrimaryAlternative() ? Math.min(this.effectiveChapterAdmissionCap, baseSlowReserve) : this.effectiveChapterAdmissionCap;
     }
@@ -595,7 +611,7 @@ export class LiteExecutor {
     for (const [candidate, count] of this.fairDemandCounts) {
       if (count <= 0) continue;
       const tier = this.performanceTracker.getTier(candidate);
-      if (tier === 'SLOW') {
+      if (tier === 'SLOW' || this.performanceTracker.isSeverelyFailing?.(candidate)) {
         hasSlow = true;
       } else {
         const limits = SOURCE_CONCURRENCY_LIMITS[candidate];
@@ -660,7 +676,12 @@ export class LiteExecutor {
   }
 
   public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
+    const now = Date.now();
     const saturatedSet = new Set<string>();
+    for (const [yieldedSrc, expiresAt] of this.recentlyYieldedSources) {
+      if (expiresAt > now) saturatedSet.add(yieldedSrc);
+      else this.recentlyYieldedSources.delete(yieldedSrc);
+    }
     const candidateSources = new Set<string>(this.sourceSlots.keys());
     if (extraActiveBySource) {
       for (const s of extraActiveBySource.keys()) candidateSources.add(s);
@@ -675,7 +696,7 @@ export class LiteExecutor {
         : (SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2);
       if (active >= hardCap) saturatedSet.add(source);
     }
-    if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && this.hasPrimaryAlternative()) {
+    if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && this.hasPrimaryAlternative(saturatedSet)) {
       const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
       const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
       if (!hasAmpleIdleGlobalCapacity) {
@@ -723,8 +744,8 @@ export class LiteExecutor {
       return entries.find((entry) => entry.source === source)?.allocated ?? configured;
     }
 
-    const primaryEntries = entries.filter((e) => e.tier !== 'SLOW');
-    const slowEntries = entries.filter((e) => e.tier === 'SLOW');
+    const primaryEntries = entries.filter((e) => e.tier !== 'SLOW' && !tracker.isSeverelyFailing?.(e.source));
+    const slowEntries = entries.filter((e) => e.tier === 'SLOW' || tracker.isSeverelyFailing?.(e.source));
 
     if (primaryEntries.length === 0 || slowEntries.length === 0) {
       for (const entry of entries) entry.allocated = 1;
@@ -745,7 +766,7 @@ export class LiteExecutor {
 
     const primaryMaxNeed = primaryEntries.reduce((sum, e) => sum + e.maximum, 0);
     const slowMaxNeed = slowEntries.reduce((sum, e) => sum + e.maximum, 0);
-    const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.15));
+    const baseSlowReserve = Math.max(1, Math.floor(this.effectiveChapterAdmissionCap * 0.25));
     const fastDemandStrong = primaryMaxNeed > this.effectiveChapterAdmissionCap - baseSlowReserve;
     const effectiveSlowBudget = Math.min(
       slowMaxNeed,
@@ -852,7 +873,9 @@ export class LiteExecutor {
     const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
     if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && !hasAmpleIdleGlobalCapacity) {
       const hasUnsaturatedPrimary = [...this.fairDemandSources].some(
-        (s) => this.performanceTracker!.getTier(s) !== 'SLOW' && !saturatedSet.has(s),
+        (s) => this.performanceTracker!.getTier(s) !== 'SLOW'
+          && !this.performanceTracker!.isSeverelyFailing?.(s)
+          && !saturatedSet.has(s),
       );
       if (hasUnsaturatedPrimary) {
         for (const source of new Set([...candidateSources, ...Object.keys(SOURCE_CONCURRENCY_LIMITS)])) {
@@ -979,8 +1002,9 @@ export class LiteExecutor {
         } catch {
           const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
           const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
-          if (this.hasPrimaryAlternative() && !hasAmpleIdleGlobalCapacity) {
+          if (this.hasUnsaturatedPrimaryAlternative() && !hasAmpleIdleGlobalCapacity) {
             if (!allowFallbackOnSaturation) {
+              this.recentlyYieldedSources.set(source, Date.now() + 1_500);
               await this.queue.yieldForSourceFairness(task, workerId, 4_000);
             }
             return null;
@@ -1024,6 +1048,7 @@ export class LiteExecutor {
       if (allowFallbackOnSaturation) {
         return null;
       }
+      this.recentlyYieldedSources.set(source, Date.now() + 1_500);
       await this.queue.yieldForSourceFairness(task, workerId, priorityReservation ? 1_000 : 3_000);
       return null;
     } finally {
@@ -1680,6 +1705,18 @@ export class LiteExecutor {
           );
           sourceFetchMs = performance.now() - sourceFetchStartedAt;
           if (!urls.length || urls.length > 1000) throw new Error('INVALID_PAGE_MANIFEST');
+          if (urls.length <= 2 && urls.some((u) => /(?:logo|banner|avatar|thumb|promo|donate|pix|discord|telegram|recrutamento|parceria)/i.test(u))) {
+            throw new Error('CHAPTER_CONTENT_INVALID_PLACEHOLDER:SUSPICIOUS_LOW_PAGE_ASSET');
+          }
+          const manifestHost = hostFor(urls[0]);
+          if (manifestHost && typeof (this.sourceRateLimiter as any).getBlockedRemainingMs === 'function') {
+            const blockedMs = (this.sourceRateLimiter as any).getBlockedRemainingMs(manifestHost);
+            if (blockedMs > 5_000) {
+              const rateErr: any = new Error(`SOURCE_RATE_LIMITED: ${manifestHost} blocked for ${Math.ceil(blockedMs / 1000)}s`);
+              rateErr.retryAfter = Math.ceil(blockedMs / 1000);
+              throw rateErr;
+            }
+          }
         } catch (error) { throw sourceFailure(error); }
         const pageManifestHash = calculateSha256(Buffer.from(JSON.stringify(urls)));
         const previousManifestHash = typeof task.checkpoint.pageManifestHash === 'string' ? task.checkpoint.pageManifestHash : null;
@@ -1798,7 +1835,7 @@ export class LiteExecutor {
             try {
               if (host) {
                 const rateLimitStartedAt = performance.now();
-                await this.sourceRateLimiter.acquire(host, admissionController.signal);
+                await this.sourceRateLimiter.acquire(host, admissionController.signal, Math.min(this.pageAdmissionTimeoutMs, 25_000));
                 rateLimitWaitMs += performance.now() - rateLimitStartedAt;
               }
               const initialReservationBytes = unknownPageInitialReservationBytes(this.pageBytes.capacityBytes);

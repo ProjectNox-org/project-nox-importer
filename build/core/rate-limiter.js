@@ -97,7 +97,7 @@ export class HostRateLimiter {
                 capacity: cap,
                 ratePerSecond: this.defaultRatePerSecond,
                 maxRatePerSecond: Math.max(this.defaultRatePerSecond * 2.5, 16.0),
-                minRatePerSecond: Math.max(1.0, this.defaultRatePerSecond * 0.5),
+                minRatePerSecond: Math.max(0.5, this.defaultRatePerSecond * 0.25),
                 consecutiveSuccesses: 0,
                 blockedUntil: 0,
                 lastUsedAt: Date.now(),
@@ -125,6 +125,12 @@ export class HostRateLimiter {
     }
     getHostRate(host) {
         return this.getBucket(host).ratePerSecond;
+    }
+    getBlockedRemainingMs(host) {
+        const bucket = this.buckets.get(host);
+        if (!bucket)
+            return 0;
+        return Math.max(0, bucket.blockedUntil - Date.now());
     }
     isHostPressured(host) {
         const bucket = this.buckets.get(host);
@@ -173,7 +179,7 @@ export class HostRateLimiter {
                 // Check if blocked due to 429 Retry-After
                 if (bucket.blockedUntil > now) {
                     const remainingBlockMs = bucket.blockedUntil - now;
-                    if (remainingBlockMs > 15_000 && maxWaitMs > 15_000) {
+                    if (remainingBlockMs > 5_000 && maxWaitMs > 5_000) {
                         const err = new Error(`SOURCE_RATE_LIMITED: ${host} blocked for ${Math.ceil(remainingBlockMs / 1000)}s`);
                         err.retryAfter = Math.ceil(remainingBlockMs / 1000);
                         throw err;
@@ -222,9 +228,13 @@ export class HostRateLimiter {
         // AIMD Multiplicative Decrease (-30%) on rate limiter
         const oldRate = bucket.ratePerSecond;
         bucket.ratePerSecond = Math.max(bucket.minRatePerSecond, bucket.ratePerSecond * 0.7);
-        bucket.capacity = Math.max(2, Math.ceil(bucket.ratePerSecond * 2));
+        bucket.capacity = bucket.ratePerSecond <= 2.0
+            ? Math.max(1, Math.ceil(bucket.ratePerSecond))
+            : Math.max(2, Math.ceil(bucket.ratePerSecond * 2));
         bucket.consecutiveSuccesses = 0;
-        this.logger.warn(`HostRateLimiter AIMD backoff for ${host}: ${oldRate.toFixed(1)} -> ${bucket.ratePerSecond.toFixed(1)} req/s`);
+        if (Math.abs(bucket.ratePerSecond - oldRate) >= 0.05) {
+            this.logger.warn(`HostRateLimiter AIMD backoff for ${host}: ${oldRate.toFixed(1)} -> ${bucket.ratePerSecond.toFixed(1)} req/s`);
+        }
         if (retryAfterHeader) {
             const parsedSeconds = parseInt(retryAfterHeader, 10);
             if (!isNaN(parsedSeconds) && parsedSeconds > 0) {
