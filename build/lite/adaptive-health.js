@@ -6,12 +6,12 @@ export const RAMP_1_MIN_SUCCESS_STREAK = 5;
 export const RAMP_1_MIN_OBSERVE_MS = 10 * 60_000;
 export const RAMP_2_MIN_SUCCESS_STREAK = 12;
 export const RAMP_2_MIN_OBSERVE_MS = 20 * 60_000;
-export const STEADY_MIN_OBSERVE_FOR_NUDGE_MS = 10 * 60_000;
-export const STEADY_MIN_SUCCESS_FOR_NUDGE = 10;
+export const STEADY_MIN_OBSERVE_FOR_NUDGE_MS = 2 * 60_000;
+export const STEADY_MIN_SUCCESS_FOR_NUDGE = 4;
 export const MAX_ADAPTIVE_COOLDOWN_SECONDS = 6 * 3600;
 export const MIN_SAFE_RPS = 0.25;
 const CONTENT_DEFECT_REGEX = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_HTTP_422|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|WORK_PROSE_NOVEL_WITHOUT_COMIC_PAGES|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION)/;
-const CONTENT_DEFECT_BODY_REGEX = /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas|Input Buffer is empty|Host rate-limit wait exceeded|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter|access denied \(/i;
+const CONTENT_DEFECT_BODY_REGEX = /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas|Input Buffer is empty|Host rate-limit wait exceeded|HTTP 404(?:\s*[-:]|\s+(?:for|from))|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter|access denied \(/i;
 const RATE_LIMIT_REGEX = /\b429\b|RATE_LIMIT|Too Many Requests|retry_after/i;
 export function extractPatternKey(message) {
     const clean = String(message || 'UNKNOWN').trim();
@@ -293,7 +293,7 @@ export function computeSuccessTransition(input) {
         || nextAdaptiveRps < baseRps
         || nextAdaptiveConc < baseConc;
     if (isThrottled && stableLongEnough && nextStreak >= STEADY_MIN_SUCCESS_FOR_NUDGE) {
-        const bumpedRps = Math.min(baseRps, roundRps(Math.max((nextLearnedRps ?? nextAdaptiveRps) * 1.25, (nextLearnedRps ?? nextAdaptiveRps) + 0.25)));
+        const bumpedRps = Math.min(baseRps, roundRps(Math.max((nextLearnedRps ?? nextAdaptiveRps) * 1.35, (nextLearnedRps ?? nextAdaptiveRps) + 0.4)));
         nextLearnedRps = bumpedRps >= baseRps ? null : bumpedRps;
         nextAdaptiveRps = bumpedRps;
         const bumpedConc = Math.min(baseConc, Math.max(1, (nextLearnedConc ?? nextAdaptiveConc) + 1));

@@ -179,7 +179,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     // Eight pages lets three admitted chapters occupy that existing hard fence;
     // it never widens the global download, buffer, byte, Telegram, or YSQL cap.
     mangaflix: { maxChapters: 6, fairMaxChapters: 6, maxPagesPerChapter: 8 },
-    manhastro: { maxChapters: 3, fairMaxChapters: 3, maxPagesPerChapter: 4 },
+    manhastro: { maxChapters: 4, fairMaxChapters: 4, maxPagesPerChapter: 6 },
     mediocretoons: { maxChapters: 6, fairMaxChapters: 4, maxPagesPerChapter: 10 },
     mangotoons: { maxChapters: 4, fairMaxChapters: 2, maxPagesPerChapter: 4 },
     taimumangas: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
@@ -190,7 +190,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     nexus: { maxChapters: 22, fairMaxChapters: 18, maxPagesPerChapter: 14 },
     instahentai: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },
     euphoriascan: { maxChapters: 2, maxPagesPerChapter: 4 },
-    fleurblanche: { maxChapters: 5, fairMaxChapters: 5, maxPagesPerChapter: 10 },
+    fleurblanche: { maxChapters: 5, fairMaxChapters: 5, maxPagesPerChapter: 6 },
     littletyrant: { maxChapters: 2, maxPagesPerChapter: 4 },
     mangalivreto: { maxChapters: 3, maxPagesPerChapter: 6 },
     montetai: { maxChapters: 3, maxPagesPerChapter: 6 },

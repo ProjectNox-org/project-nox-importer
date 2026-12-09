@@ -2374,6 +2374,7 @@ export class LiteRepository {
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
+           OR (COALESCE(sh.health, 'HEALTHY') = 'DEGRADED' AND COALESCE(sh.consecutive_failures, 0) >= 2)
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
@@ -2588,6 +2589,7 @@ export class LiteRepository {
             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now() + interval '30 seconds')
           ) AS is_runnable,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
+           OR (COALESCE(sh.health, 'HEALTHY') = 'DEGRADED' AND COALESCE(sh.consecutive_failures, 0) >= 2)
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
@@ -2883,6 +2885,7 @@ export class LiteRepository {
       ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
       ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
     ];
+    const prioritizeAdultMixed = adultCohortCap >= normalCohortCap;
     const adultMixedPrioritySources = new Set(['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans']);
     const retentionSourceSet = new Set(
       retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s): s is string => Boolean(s)),
@@ -2929,7 +2932,8 @@ export class LiteRepository {
         continue;
       }
       if (
-        cand.category === 'NORMAL'
+        prioritizeAdultMixed
+        && cand.category === 'NORMAL'
         && adultMixedPrioritySources.has(cand.source)
         && prevSrcCount >= 1
         && [...candidateByKey.values()].some(
@@ -2976,7 +2980,7 @@ export class LiteRepository {
     const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
     const maxCohortSourceCeiling = (source: string, category?: PublicationCategory): number => {
       if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix')) return Math.max(6, maxEmergencySourceCeiling);
-      if (desiredSize >= 20 && source === 'manhastro') return 3;
+      if (desiredSize >= 20 && source === 'manhastro') return 4;
       if (desiredSize >= 20 && source === 'mrtenzus') return 1;
       if (desiredSize >= 28 && (source === 'hentaitokyo' || source === 'nhentaibr')) return 2;
       if (source === 'mangotoons') return (desiredSize >= 20 && sourceTiers?.get('mangotoons') !== 'FAST') ? 2 : Math.max(4, maxPerSource);
@@ -3012,7 +3016,8 @@ export class LiteRepository {
       ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
     };
     const hasPickableSameSourceAdult = (source: string): boolean =>
-      adultMixedPrioritySources.has(source)
+      prioritizeAdultMixed
+      && adultMixedPrioritySources.has(source)
       && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
       && remainingCandidates.some(
         (c) => !selectedSet.has(c.workKey) && !c.isDegraded && c.category === 'ADULT_18' && c.source === source
