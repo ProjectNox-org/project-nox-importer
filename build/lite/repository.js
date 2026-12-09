@@ -2864,7 +2864,7 @@ export class LiteRepository {
             }
             const prevIsSlow = isSingleLaneOrSlowSource(cand.source) || cand.isDegraded;
             const prevSlowCap = cand.category === 'NORMAL' && !cand.isDegraded && (cand.source === 'manhastro' || cand.source === 'mangaflix')
-                ? Math.max(maxSlowPerSource, 3)
+                ? Math.max(maxSlowPerSource, prioritizeAdultMixed ? 2 : 3)
                 : maxSlowPerSource;
             if (prevIsSlow && prevSrcCount >= prevSlowCap && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
                 continue;
@@ -3096,7 +3096,12 @@ export class LiteRepository {
                         if (!catNeedsFill)
                             continue;
                         const deficitSlowCap = Math.max(2, maxSlowPerSource);
-                        if (count >= deficitSlowCap || totalSlowCount >= Math.max(maxTotalSlowInFocus, Math.floor(desiredSize * 0.5)))
+                        const catSrcCount = catSourceCounts.get(`${cand.category}:${effSrc}`) || 0;
+                        const slowCountToCheck = cand.category === 'ADULT_18' && !cand.isDegraded ? catSrcCount : count;
+                        const slowTotalCeiling = cand.category === 'ADULT_18' && !cand.isDegraded
+                            ? Math.max(maxTotalSlowInFocus, Math.floor(desiredSize * 0.6))
+                            : Math.max(maxTotalSlowInFocus, Math.floor(desiredSize * 0.5));
+                        if (slowCountToCheck >= deficitSlowCap || totalSlowCount >= slowTotalCeiling)
                             continue;
                     }
                     else {
