@@ -527,6 +527,12 @@ export class ImporterLiteRuntime {
         return null;
     }
     async recordPublishedTaskCategory(task) {
+        // Re-importing broken media on already-published chapters keeps the original
+        // historical `published_at` timestamp and must not inflate live category rates.
+        if (Boolean(task.checkpoint?.forceReimportBrokenMedia)
+            || Boolean(task.payload?.forceReimportBrokenMedia)) {
+            return;
+        }
         let category = this.getTaskCategoryFast(task);
         if (!category && typeof this.queue?.resolveTaskCategory === 'function') {
             category = await this.queue.resolveTaskCategory(task);
@@ -3263,7 +3269,7 @@ export class ImporterLiteRuntime {
                     const source = sourceIds[cursor++];
                     if (!source)
                         return;
-                    if (!this.metadataTurboMode.enabled && !input.knownMappings?.get(source)) {
+                    if (!this.metadataTurboMode.enabled) {
                         const cdUntil = this.complementarySourceCooldownUntil.get(source) ?? 0;
                         if (cdUntil > Date.now()) {
                             result.deferredSources.push(source);
@@ -3311,10 +3317,10 @@ export class ImporterLiteRuntime {
                             const seenSummaryIds = new Set();
                             for (const query of queryCandidates) {
                                 queriesExecuted.push(query);
-                                if (!this.metadataTurboMode.enabled && !knownMapping && this.sourceRateLimiter.isHostPressured(host)) {
+                                if (!this.metadataTurboMode.enabled && this.sourceRateLimiter.isHostPressured(host)) {
                                     break;
                                 }
-                                const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : (knownMapping ? 10_000 : 2_000);
+                                const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : 2_000;
                                 await this.sourceRateLimiter.acquire(host, undefined, rateLimitTimeout);
                                 const summaries = await this.sourceMetadataGate.runExclusive(async () => {
                                     return withTimeout(adapter.searchWorks(query), CROSS_SOURCE_METADATA_TIMEOUT_MS, 'CROSS_SOURCE_SEARCH_TIMEOUT');
@@ -3366,7 +3372,7 @@ export class ImporterLiteRuntime {
                             };
                             continue;
                         }
-                        if (!this.metadataTurboMode.enabled && !knownMapping && this.sourceRateLimiter.isHostPressured(host)) {
+                        if (!this.metadataTurboMode.enabled && this.sourceRateLimiter.isHostPressured(host)) {
                             result.sourceProbes[source] = {
                                 outcome: 'DEFERRED_HOST_PRESSURE',
                                 queries: queriesExecuted,
@@ -3375,7 +3381,7 @@ export class ImporterLiteRuntime {
                             };
                             continue;
                         }
-                        const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : (knownMapping ? 10_000 : 2_000);
+                        const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : 2_000;
                         await this.sourceRateLimiter.acquire(host, undefined, rateLimitTimeout);
                         const details = await this.sourceMetadataGate.runExclusive(async () => {
                             return withTimeout(adapter.fetchWorkDetails(selected.sourceWorkId), CROSS_SOURCE_METADATA_TIMEOUT_MS, 'CROSS_SOURCE_DETAILS_TIMEOUT');

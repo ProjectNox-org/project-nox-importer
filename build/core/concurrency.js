@@ -218,7 +218,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     ler999: { maxChapters: 4, maxPagesPerChapter: 6 },
     maidscan: { maxChapters: 4, maxPagesPerChapter: 8 },
     hentaihome: { maxChapters: 4, maxPagesPerChapter: 6 },
-    mundohentai: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 8 },
+    mundohentai: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },
     hentaiseason: { maxChapters: 4, maxPagesPerChapter: 6 },
     hentaiteca: { maxChapters: 3, fairMaxChapters: 2, maxPagesPerChapter: 6 },
     imperiodabritannia: { maxChapters: 6, fairMaxChapters: 5, maxPagesPerChapter: 6 },
@@ -226,7 +226,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     universohentai: { maxChapters: 2, fairMaxChapters: 1, maxPagesPerChapter: 4 },
     hentaifusion: { maxChapters: 4, maxPagesPerChapter: 6 },
     zettahq: { maxChapters: 4, maxPagesPerChapter: 6 },
-    nhentaibr: { maxChapters: 5, fairMaxChapters: 4, maxPagesPerChapter: 8 },
+    nhentaibr: { maxChapters: 3, fairMaxChapters: 2, maxPagesPerChapter: 8 },
     brasilhentai: { maxChapters: 3, maxPagesPerChapter: 6 },
     // New PT-BR sources (discovery batch 2026-11-29)
     animy: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 6 },

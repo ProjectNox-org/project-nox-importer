@@ -2285,9 +2285,11 @@ export class LiteExecutor {
             }
         }
         catch (error) {
-            const presentation = String(error?.message || '').includes('WORK_PRESENTATION_INCOMPLETE');
-            await this.queue.finish(task, workerId, { state: presentation ? 'BLOCKED' : 'RETRY_WAIT',
-                reason: String(error?.message || 'PUBLISH_FAILED'), nextRunAt: presentation ? undefined : new Date(Date.now() + 60_000) });
+            const msg = String(error?.message || 'PUBLISH_FAILED');
+            const terminalPublishError = msg.includes('WORK_PRESENTATION_INCOMPLETE')
+                || msg.includes('Incomplete stored page manifest');
+            await this.queue.finish(task, workerId, { state: terminalPublishError ? 'BLOCKED' : 'RETRY_WAIT',
+                reason: msg, nextRunAt: terminalPublishError ? undefined : new Date(Date.now() + 60_000) });
         }
     }
 }

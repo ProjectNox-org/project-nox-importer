@@ -30,6 +30,7 @@ const postFixtureMigrations = [
   '20261206200000_importer_p1_recovery_bypass_strict_focus.sql',
   '20261209000000_v3_staff_status_sync_and_retry_wake.sql',
   '20261209020000_v3_unblock_p0_and_heal_adaptive_limits.sql',
+  '20261209030000_v3_rodada_d_adult_and_manifest_fixes.sql',
 ]
   .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 

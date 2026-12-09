@@ -2606,7 +2606,7 @@ export class LiteRepository {
             count(t.id)::int AS remaining_chapters,
             min(t.created_at) AS oldest_task_at,
             min(NULLIF(t.payload->>'orderKey', '')) AS min_ready_order_key,
-            bool_and(t.checkpoint ? 'forceReimportBrokenMedia') AS reimport_only
+            bool_and((t.checkpoint ? 'forceReimportBrokenMedia') OR (t.payload ? 'forceReimportBrokenMedia')) AS reimport_only
           FROM importer_lite_tasks t
           WHERE t.work_key = rpw.work_key
             AND t.state = 'READY'
@@ -2780,7 +2780,7 @@ export class LiteRepository {
       const explicitAdultPriorityBonus = category === 'ADULT_18'
         ? (isExplicitAdultRating ? 20 : -20)
         : 0;
-      const reimportBalancePenalty = isReimportOnly ? -90 : 0;
+      const reimportBalancePenalty = isReimportOnly ? -900 : 0;
       const viewsTotal = Number(row.views_total || 0);
       const genres = normalizeDynamicTaxonomyTags(rawGenres);
       candidateByKey.set(String(row.work_key), {
@@ -7688,27 +7688,27 @@ export class LiteRepository {
         ), work_row AS (
           UPDATE works SET
             published=CASE
-              WHEN $9::boolean THEN true
+              WHEN ($9::boolean OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) THEN true
               WHEN works.content_rating = 'ADULT_18' THEN true
               WHEN COALESCE(works.metadata_provenance->'content_rating'->>'status', '') IN ('PENDING_VERIFICATION', 'CONFLICT_REVIEW') THEN works.published
               ELSE true
             END,
             content_rating=CASE
-              WHEN $9::boolean AND works.content_rating <> 'ADULT_18' THEN 'ADULT_18'
+              WHEN ($9::boolean OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) AND works.content_rating <> 'ADULT_18' THEN 'ADULT_18'
               ELSE works.content_rating
             END,
             age_rating=CASE
-              WHEN ($9::boolean OR works.content_rating = 'ADULT_18') AND COALESCE(works.age_rating, 0) < 18 THEN 18
+              WHEN ($9::boolean OR works.content_rating = 'ADULT_18' OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) AND COALESCE(works.age_rating, 0) < 18 THEN 18
               ELSE works.age_rating
             END,
             metadata_provenance=CASE
-              WHEN $9::boolean AND works.content_rating <> 'ADULT_18' THEN
+              WHEN ($9::boolean OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) AND works.content_rating <> 'ADULT_18' THEN
                 jsonb_set(
                   COALESCE(works.metadata_provenance, '{}'::jsonb),
                   '{content_rating}',
                   jsonb_build_object(
                     'source', $3::text,
-                    'evidence_type', 'ADULT_ONLY_SOURCE',
+                    'evidence_type', CASE WHEN $9::boolean THEN 'ADULT_ONLY_SOURCE' ELSE 'EXPLICIT_ADULT_TAGS' END,
                     'confidence', 0.99,
                     'status', 'CONFIRMED',
                     'reconciliation_outcome', 'UPGRADED_ON_PUBLISH',
