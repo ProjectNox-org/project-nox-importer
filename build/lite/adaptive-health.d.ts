@@ -53,7 +53,7 @@ export declare const RAMP_1_MIN_OBSERVE_MS: number;
 export declare const RAMP_2_MIN_SUCCESS_STREAK = 12;
 export declare const RAMP_2_MIN_OBSERVE_MS: number;
 export declare const STEADY_MIN_OBSERVE_FOR_NUDGE_MS: number;
-export declare const STEADY_MIN_SUCCESS_FOR_NUDGE = 10;
+export declare const STEADY_MIN_SUCCESS_FOR_NUDGE = 4;
 export declare const MAX_ADAPTIVE_COOLDOWN_SECONDS: number;
 export declare const MIN_SAFE_RPS = 0.25;
 export declare function extractPatternKey(message: string): string;

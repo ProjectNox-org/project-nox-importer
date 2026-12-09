@@ -686,7 +686,7 @@ describe('Segment 01/24 Remediation Regressions', () => {
       undefined,
       { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any,
     );
-    (satExec as any).sourceSlots.set('mundohentai', { active: 1, queued: 0, setCapacity: vi.fn() });
+    (satExec as any).sourceSlots.set('mundohentai', { active: 4, queued: 0, setCapacity: vi.fn() });
     expect(satExec.getHardSaturatedSources()).toContain('mundohentai');
     (satExec as any).sourceSlots.set('mangaflix', { active: 2, queued: 10, setCapacity: vi.fn() });
     expect(satExec.getHardSaturatedSources()).toContain('mangaflix');
