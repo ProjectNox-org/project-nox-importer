@@ -2058,6 +2058,9 @@ export class ImporterLiteRuntime {
     if (!force && (this.sourceMetadataPool.waitingCount || 0) > 2 && activeFocusCount >= 5) {
       return;
     }
+    if (force && (this.sourceMetadataPool.waitingCount || 0) > 4 && activeFocusCount >= 10) {
+      return;
+    }
     if (this.p1FocusRefreshInFlight) return this.p1FocusRefreshInFlight;
     this.lastP1FocusRefreshAt = now;
     // V3.0 Contract E: P1 cohort defaults to 10 works (5 NORMAL + 5 ADULT_18, adaptable 5..9 only on sustained heavy contention).

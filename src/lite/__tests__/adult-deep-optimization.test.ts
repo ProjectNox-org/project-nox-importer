@@ -158,4 +158,35 @@ describe('adult-deep-optimization', () => {
     await runtime.claimNext('w-2', true);
     expect(claimCalls.length).toBe(0);
   });
+
+  it('avoids full adult_tagged_works materialization, bounds pr.rn<=20, and guards forced focus refresh under pool pressure', async () => {
+    const queries: string[] = [];
+    const repo = new LiteRepository({
+      query: vi.fn(async (sql: string) => {
+        queries.push(sql);
+        return { rows: [], rowCount: 0 } as any;
+      }),
+    } as any);
+
+    await repo.refreshP1FocusGroup({ targetSize: 20, maxPerSource: 4 });
+    const focusSql = queries.find((q) => /WITH current_focus_works/i.test(q)) || '';
+    expect(focusSql).not.toContain('adult_tagged_works AS MATERIALIZED');
+    expect(focusSql).toContain('pr.rn <= 20');
+
+    const refreshFocusMock = vi.fn(async () => null);
+    const runtime = Object.create(ImporterLiteRuntime.prototype);
+    runtime.isRuntimeLeader = true;
+    runtime.stopped = false;
+    runtime.manualProtectiveStop = { active: false };
+    runtime.lastP1FocusRefreshAt = 0;
+    runtime.p1FocusRefreshInFlight = null;
+    runtime.sourceMetadataPool = { waitingCount: 5 };
+    runtime.queue = {
+      getP1FocusWorkKeys: () => Array.from({ length: 10 }, (_, i) => `work:w${i}`),
+      refreshP1FocusGroup: refreshFocusMock,
+    };
+
+    await (runtime as any).refreshP1FocusGroupNow(true);
+    expect(refreshFocusMock).not.toHaveBeenCalled();
+  });
 });

@@ -48,6 +48,7 @@ export declare const ADULT_ONLY_SOURCES_SQL: string;
  */
 export declare function buildAdultTagPredicateSql(tagAlias?: string): string;
 export declare function buildWorkIsAdultWithTagSetSql(alias?: string, adultTaggedAlias?: string): string;
+export declare function buildWorkIsAdultWithTagIdsSql(alias?: string, adultTagIdsCte?: string): string;
 export declare function buildWorkIsAdultSql(alias?: string): string;
 export interface DualCategoryBalancerOptions {
     targetPerCategoryPerMin?: number;

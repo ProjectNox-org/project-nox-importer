@@ -1924,6 +1924,9 @@ export class ImporterLiteRuntime {
         if (!force && (this.sourceMetadataPool.waitingCount || 0) > 2 && activeFocusCount >= 5) {
             return;
         }
+        if (force && (this.sourceMetadataPool.waitingCount || 0) > 4 && activeFocusCount >= 10) {
+            return;
+        }
         if (this.p1FocusRefreshInFlight)
             return this.p1FocusRefreshInFlight;
         this.lastP1FocusRefreshAt = now;
