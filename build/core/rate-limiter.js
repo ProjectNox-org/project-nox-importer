@@ -62,9 +62,14 @@ export class HostRateLimiter {
         const safeCeiling = Math.max(0.25, Number(ceilingRps) || 1.0);
         const bucket = this.getBucket(host);
         bucket.minRatePerSecond = Math.min(bucket.minRatePerSecond, safeCeiling);
-        bucket.maxRatePerSecond = Math.min(bucket.maxRatePerSecond, safeCeiling);
-        bucket.ratePerSecond = Math.min(bucket.ratePerSecond, safeCeiling);
-        bucket.capacity = Math.max(1, Math.min(bucket.capacity, Math.ceil(safeCeiling * 2)));
+        bucket.maxRatePerSecond = safeCeiling;
+        if (safeCeiling < bucket.ratePerSecond) {
+            bucket.ratePerSecond = safeCeiling;
+        }
+        else if (bucket.blockedUntil <= Date.now() && bucket.ratePerSecond < safeCeiling) {
+            bucket.ratePerSecond = safeCeiling;
+        }
+        bucket.capacity = Math.max(2, Math.ceil(safeCeiling * 2));
         bucket.minIntervalMs = Math.max(0, Math.floor(minIntervalMs || 0));
     }
     ensureBucketCapacity(incomingHost) {

@@ -1154,7 +1154,6 @@ export class LiteExecutor {
                 AND NOT EXISTS (
                   SELECT 1 FROM importer_lite_chapters ilc2
                   WHERE ilc2.chapter_id = c.id
-                    AND ilc2.canonical_chapter_key <> $5
                 )
                 AND COALESCE(c.chapter_kind,'chapter')=$7
                 AND COALESCE(c.edition,'default')=$8
@@ -1201,6 +1200,37 @@ export class LiteExecutor {
           RETURNING chapter_id`, [chapterId, task.workId, numeric, display, task.chapterKey, orderKey, kind, edition, language, title, fallbackChapterId]);
             }
             catch (error) {
+                const msgAndConstraint = `${String(error?.message || '')} ${String(error?.constraint || '')}`;
+                if (error?.code === '23505' && /importer_lite_chapters_chapter_id_key/i.test(msgAndConstraint)) {
+                    await client.query('ROLLBACK').catch(() => { });
+                    await client.query('BEGIN');
+                    const freshMapped = await client.query(`WITH existing_key AS (
+               SELECT chapter_id FROM importer_lite_chapters
+               WHERE work_id = $2::uuid AND canonical_chapter_key = $5
+             ), inserted_chapter AS (
+               INSERT INTO chapters(
+                 id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, chapter_kind, edition, language, title, origin
+               )
+               SELECT $11::uuid, $2::uuid, $3::numeric, $4, $5, $6, $7, $8, $9, $10, 'IMPORTER'
+               WHERE NOT EXISTS (SELECT 1 FROM existing_key)
+               ON CONFLICT (work_id, canonical_chapter_key) WHERE canonical_chapter_key IS NOT NULL
+               DO UPDATE SET canonical_chapter_key = EXCLUDED.canonical_chapter_key
+               RETURNING id
+             ), chosen AS (
+               SELECT chapter_id FROM existing_key
+               UNION ALL
+               SELECT id AS chapter_id FROM inserted_chapter
+             )
+             INSERT INTO importer_lite_chapters(work_id, canonical_chapter_key, chapter_id, display_number, order_key, edition, language)
+             SELECT $2::uuid, $5, chapter_id, $4, $6, $8, $9 FROM chosen
+             ON CONFLICT (work_id, canonical_chapter_key) DO UPDATE SET chapter_id = importer_lite_chapters.chapter_id
+             RETURNING chapter_id`, [chapterId, task.workId, numeric, display, task.chapterKey, orderKey, kind, edition, language, title, randomUUID()]);
+                    const freshId = freshMapped.rows[0]?.chapter_id;
+                    if (freshId) {
+                        await client.query('COMMIT');
+                        return freshId;
+                    }
+                }
                 // This can only occur when an old Reader numeric unique constraint is
                 // still installed. Never merge distinct text identities to bypass it.
                 if (error?.code === '23505' || /chapters.*number|unique constraint/i.test(String(error?.message || ''))) {
@@ -1258,7 +1288,6 @@ export class LiteExecutor {
                 AND NOT EXISTS (
                   SELECT 1 FROM importer_lite_chapters ilc2
                   WHERE ilc2.chapter_id = c.id
-                    AND ilc2.canonical_chapter_key <> $8
                 )
                 AND COALESCE(c.chapter_kind, 'chapter') = $10
                 AND COALESCE(c.edition, 'default') = $11
@@ -1324,13 +1353,64 @@ export class LiteExecutor {
             ]);
         }
         catch (error) {
-            if (error?.code === '23505' || /chapters.*number|unique constraint/i.test(String(error?.message || ''))) {
+            const msgAndConstraint = `${String(error?.message || '')} ${String(error?.constraint || '')}`;
+            if (error?.code === '23505' && /importer_lite_chapters_chapter_id_key/i.test(msgAndConstraint)) {
+                result = await this.db.query(`WITH fenced_checkpoint AS (
+             UPDATE importer_lite_tasks
+                SET checkpoint = checkpoint || $3::jsonb, updated_at = now()
+              WHERE id = $1::uuid AND state = 'RUNNING' AND lease_owner = $2 AND lease_until > now()
+             RETURNING id
+           ), existing_key AS (
+             SELECT chapter_id FROM importer_lite_chapters
+              WHERE EXISTS (SELECT 1 FROM fenced_checkpoint)
+                AND work_id = $5::uuid AND canonical_chapter_key = $8
+           ), durable_chapter AS (
+             INSERT INTO chapters(
+               id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, chapter_kind, edition, language, title, origin
+             )
+             SELECT $14::uuid, $5::uuid, $6::numeric, $7, $8, $9, $10, $11, $12, $13, 'IMPORTER'
+              WHERE EXISTS (SELECT 1 FROM fenced_checkpoint)
+                AND NOT EXISTS (SELECT 1 FROM existing_key)
+             ON CONFLICT (work_id, canonical_chapter_key) WHERE canonical_chapter_key IS NOT NULL
+             DO UPDATE SET canonical_chapter_key = EXCLUDED.canonical_chapter_key
+             RETURNING id
+           ), chosen AS (
+             SELECT chapter_id FROM existing_key
+             UNION ALL
+             SELECT id AS chapter_id FROM durable_chapter
+           ), mapped AS (
+             INSERT INTO importer_lite_chapters(work_id, canonical_chapter_key, chapter_id, display_number, order_key, edition, language)
+             SELECT $5::uuid, $8, chapter_id, $7, $9, $11, $12 FROM chosen
+             ON CONFLICT (work_id, canonical_chapter_key) DO UPDATE SET chapter_id = importer_lite_chapters.chapter_id
+             RETURNING chapter_id
+           )
+           SELECT EXISTS(SELECT 1 FROM fenced_checkpoint) AS fenced,
+                  (SELECT chapter_id FROM mapped LIMIT 1) AS chapter_id`, [
+                    task.id,
+                    workerId,
+                    JSON.stringify(patch),
+                    chapterId,
+                    task.workId,
+                    numeric,
+                    display,
+                    task.chapterKey,
+                    orderKey,
+                    kind,
+                    edition,
+                    language,
+                    title,
+                    randomUUID(),
+                ]);
+            }
+            else if (error?.code === '23505' || /chapters.*number|unique constraint/i.test(String(error?.message || ''))) {
                 throw new Error('CHAPTER_NUMBER_COLLISION_REQUIRES_READER_MIGRATION');
             }
-            if (/canonical_chapter_key|display_number|chapter_order_key/i.test(String(error?.message || ''))) {
+            else if (/canonical_chapter_key|display_number|chapter_order_key/i.test(String(error?.message || ''))) {
                 throw new Error('READER_CANONICAL_IDENTITY_MIGRATION_REQUIRED');
             }
-            throw error;
+            else {
+                throw error;
+            }
         }
         const row = result.rows[0];
         if (!row?.fenced)
@@ -2006,7 +2086,7 @@ export class LiteExecutor {
         }
         const message = String(lastError?.message || 'IMPORT_FAILED');
         const permanent = /CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|UPLOAD_OUTCOME_UNKNOWN|access denied \(LICENSED\)/.test(message)
-            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE)/.test(message) && task.attempts >= 3);
+            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE)/.test(message) && task.attempts >= 2);
         const retryAfter = Number(lastError?.retryAfter || lastError?.parameters?.retry_after || 0);
         const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
         const finalState = permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT';

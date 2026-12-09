@@ -7,6 +7,7 @@ import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapt
 import { WpGalleryAdapter } from '../src/sources/common/wpgallery-adapter.js';
 import { KNOWN_PLACEHOLDER_HASHES, LiteExecutor } from '../src/lite/executor.js';
 import { SourcePerformanceTracker } from '../src/lite/source-performance.js';
+import { computeAdaptiveFailurePatch, computeSuccessTransition } from '../src/lite/adaptive-health.js';
 import type { Pool } from 'pg';
 import type { LiteRepository, LiteTask } from '../src/lite/repository.js';
 import type { SourceRegistry } from '../src/sources/registry.js';
@@ -213,5 +214,46 @@ describe('Rodada D Importer Optimization Regressions', () => {
     expect(tracker.getTier('nhentaibr')).toBe('NORMAL');
     expect(tracker.getTier('mundohentai')).toBe('NORMAL');
     expect(tracker.getTier('instahentai')).toBe('NORMAL');
+  });
+
+  it('recovers throttled STEADY sources, avoids self-inflicted rate-limit wait poisoning, and raises HostRateLimiter ceilings on recovery', () => {
+    const t0 = Date.now() - 15 * 60_000;
+    const steadyRamp = computeSuccessTransition({
+      baseRps: 6.0,
+      baseConcurrency: 5,
+      current: {
+        health: 'HEALTHY',
+        recoveryStage: 'STEADY',
+        recoverySuccessStreak: 9,
+        adaptiveRps: 0.25,
+        adaptiveConcurrency: 1,
+        learnedSafeRps: 0.25,
+        learnedSafeConcurrency: 1,
+        minIntervalMs: 5000,
+        lastDegradedAt: new Date(t0),
+      },
+      nowMs: t0 + 15 * 60_000,
+    });
+    expect(steadyRamp.adaptiveRps).toBeGreaterThan(0.25);
+    expect(steadyRamp.adaptiveConcurrency).toBe(2);
+    expect(steadyRamp.minIntervalMs).toBeLessThanOrEqual(250);
+
+    const localWaitPatch = computeAdaptiveFailurePatch({
+      source: 'fleurblanche',
+      baseRps: 6.0,
+      baseConcurrency: 5,
+      current: { health: 'HEALTHY', recoveryStage: 'STEADY', adaptiveRps: 6.0, adaptiveConcurrency: 5, minIntervalMs: 0 },
+      message: 'Host rate-limit wait exceeded 10000ms for squadxfbs.com',
+      retryAfterSeconds: 0,
+    });
+    expect(localWaitPatch.isContentDefect).toBe(true);
+    expect(localWaitPatch.adaptiveRps).toBe(6.0);
+    expect(localWaitPatch.minIntervalMs).toBe(0);
+
+    const limiter = new HostRateLimiter(2.0);
+    limiter.applyAdaptiveCeiling('squadxfbs.com', 0.25, 5000);
+    expect(limiter.getHostRate('squadxfbs.com')).toBe(0.25);
+    limiter.applyAdaptiveCeiling('squadxfbs.com', 6.0, 0);
+    expect(limiter.getHostRate('squadxfbs.com')).toBe(6.0);
   });
 });

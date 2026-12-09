@@ -6,12 +6,12 @@ export const RAMP_1_MIN_SUCCESS_STREAK = 5;
 export const RAMP_1_MIN_OBSERVE_MS = 10 * 60_000;
 export const RAMP_2_MIN_SUCCESS_STREAK = 12;
 export const RAMP_2_MIN_OBSERVE_MS = 20 * 60_000;
-export const STEADY_MIN_OBSERVE_FOR_NUDGE_MS = 60 * 60_000;
-export const STEADY_MIN_SUCCESS_FOR_NUDGE = 30;
+export const STEADY_MIN_OBSERVE_FOR_NUDGE_MS = 10 * 60_000;
+export const STEADY_MIN_SUCCESS_FOR_NUDGE = 10;
 export const MAX_ADAPTIVE_COOLDOWN_SECONDS = 6 * 3600;
 export const MIN_SAFE_RPS = 0.25;
-const CONTENT_DEFECT_REGEX = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|CHAPTER_CONTENT_INVALID_PLACEHOLDER|WORK_PROSE_NOVEL_WITHOUT_COMIC_PAGES|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION)/;
-const CONTENT_DEFECT_BODY_REGEX = /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter|access denied \(/i;
+const CONTENT_DEFECT_REGEX = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|WORK_PROSE_NOVEL_WITHOUT_COMIC_PAGES|CATALOG_SOURCE_TIMEOUT|METADATA_SOURCE_TIMEOUT|CROSS_SOURCE_SEARCH_TIMEOUT|CROSS_SOURCE_DETAILS_TIMEOUT|SOURCE_PAGE_MANIFEST_CHANGED|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION)/;
+const CONTENT_DEFECT_BODY_REGEX = /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas|Input Buffer is empty|Host rate-limit wait exceeded|HTTP 404 (?:for|from)|returned 0 (?:pages|images)|PNG incompleto|Skipping novel chapter|access denied \(/i;
 const RATE_LIMIT_REGEX = /\b429\b|RATE_LIMIT|Too Many Requests|retry_after/i;
 export function extractPatternKey(message) {
     const clean = String(message || 'UNKNOWN').trim();
@@ -146,7 +146,7 @@ export function computeAdaptiveFailurePatch(input) {
     const nextConc = (wasRecovering || classification.isRateLimitLike || nextFailures >= 2)
         ? Math.max(1, Math.floor(currConc * (wasRecovering ? 0.5 : 0.6)))
         : currConc;
-    const nextMinInterval = Math.min(5000, isIsolatedFirstTransient ? Math.max(currMinInterval, 100) : Math.max(250, currMinInterval + 250));
+    const nextMinInterval = Math.min(1500, isIsolatedFirstTransient ? Math.max(currMinInterval, 50) : Math.max(150, currMinInterval + 150));
     const nextBatchFactor = Math.max(0.35, Math.round(Math.min(currBatchFactor, nextRps / baseRps) * 100) / 100);
     const entersCooldown = cooldownSeconds > 0 || input.retryAfterSeconds > 0;
     const nextStage = entersCooldown ? 'COOLING' : (prev.recoveryStage || 'STEADY');
@@ -277,29 +277,43 @@ export function computeSuccessTransition(input) {
             advancedRamp: false,
         };
     }
-    // STEADY: gently honor learned safe limit and nudge upward (+10%) only after 60m stable & >=30 successes.
+    // STEADY: gently honor learned safe limit, decay minIntervalMs, and nudge both RPS and concurrency upward toward base caps.
     const lastDegMs = prev.lastDegradedAt?.getTime() ?? 0;
-    const stableLongEnough = !lastDegMs || (nowMs - lastDegMs) >= STEADY_MIN_OBSERVE_FOR_NUDGE_MS;
+    const lastRampMsSteady = prev.lastRampAt?.getTime() ?? 0;
+    const stableAnchorMs = Math.max(lastDegMs, lastRampMsSteady);
+    const stableLongEnough = !stableAnchorMs || (nowMs - stableAnchorMs) >= STEADY_MIN_OBSERVE_FOR_NUDGE_MS;
     let nextLearnedRps = prev.learnedSafeRps ?? null;
+    let nextLearnedConc = prev.learnedSafeConcurrency ?? null;
     let nextAdaptiveRps = prev.adaptiveRps != null ? Math.min(safeRps, prev.adaptiveRps) : safeRps;
+    let nextAdaptiveConc = prev.adaptiveConcurrency != null ? Math.min(safeConc, Math.max(1, prev.adaptiveConcurrency)) : safeConc;
     let finalStreak = nextStreak;
     let nudged = false;
-    if (nextLearnedRps != null && nextLearnedRps < baseRps && stableLongEnough && nextStreak >= STEADY_MIN_SUCCESS_FOR_NUDGE) {
-        nextLearnedRps = Math.min(baseRps, roundRps(nextLearnedRps * 1.1));
-        nextAdaptiveRps = nextLearnedRps;
+    const isThrottled = (nextLearnedRps != null && nextLearnedRps < baseRps)
+        || (nextLearnedConc != null && nextLearnedConc < baseConc)
+        || nextAdaptiveRps < baseRps
+        || nextAdaptiveConc < baseConc;
+    if (isThrottled && stableLongEnough && nextStreak >= STEADY_MIN_SUCCESS_FOR_NUDGE) {
+        const bumpedRps = Math.min(baseRps, roundRps(Math.max((nextLearnedRps ?? nextAdaptiveRps) * 1.25, (nextLearnedRps ?? nextAdaptiveRps) + 0.25)));
+        nextLearnedRps = bumpedRps >= baseRps ? null : bumpedRps;
+        nextAdaptiveRps = bumpedRps;
+        const bumpedConc = Math.min(baseConc, Math.max(1, (nextLearnedConc ?? nextAdaptiveConc) + 1));
+        nextLearnedConc = bumpedConc >= baseConc ? null : bumpedConc;
+        nextAdaptiveConc = bumpedConc;
         finalStreak = 0;
         nudged = true;
     }
+    const rawMinInterval = Math.max(0, Number(prev.minIntervalMs || 0));
+    const decayedMinInterval = rawMinInterval <= 100 ? 0 : Math.round(rawMinInterval * 0.5);
     return {
         health: 'HEALTHY',
         recoveryStage: 'STEADY',
         recoverySuccessStreak: finalStreak,
         adaptiveRps: roundRps(nextAdaptiveRps),
-        adaptiveConcurrency: safeConc,
-        minIntervalMs: Math.max(0, Math.min(Number(prev.minIntervalMs || 0), 250)),
+        adaptiveConcurrency: nextAdaptiveConc,
+        minIntervalMs: Math.min(decayedMinInterval, 250),
         batchSizeFactor: 1.0,
         learnedSafeRps: nextLearnedRps,
-        learnedSafeConcurrency: prev.learnedSafeConcurrency ?? null,
+        learnedSafeConcurrency: nextLearnedConc,
         promotedToSteady: false,
         advancedRamp: nudged,
     };
