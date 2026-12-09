@@ -2336,13 +2336,15 @@ export class LiteRepository {
           agg.remaining_chapters,
           agg.oldest_task_at,
           ft.frontier_chapter_key,
-          agg.min_ready_order_key
+          agg.min_ready_order_key,
+          agg.reimport_only
         FROM ready_p1_works rpw
         CROSS JOIN LATERAL (
           SELECT
             count(t.id)::int AS remaining_chapters,
             min(t.created_at) AS oldest_task_at,
-            min(NULLIF(t.payload->>'orderKey', '')) AS min_ready_order_key
+            min(NULLIF(t.payload->>'orderKey', '')) AS min_ready_order_key,
+            bool_and(t.checkpoint ? 'forceReimportBrokenMedia') AS reimport_only
           FROM importer_lite_tasks t
           WHERE t.work_key = rpw.work_key
             AND t.state = 'READY'
@@ -2412,6 +2414,7 @@ export class LiteRepository {
         ws.remaining_chapters,
         ws.oldest_task_at,
         ws.min_ready_order_key,
+        COALESCE(ws.reimport_only, false) AS reimport_only,
         COALESCE(ps.pub_chapter_count, 0)::int AS pub_chapter_count,
         ps.max_pub_order_key,
         rs.runnable_sources,
@@ -2496,9 +2499,11 @@ export class LiteRepository {
             const isExplicitAdultRating = contentRating === 'ADULT_18'
                 || ageRating >= 18
                 || Boolean(row.has_adult_only_source);
+            const isReimportOnly = Boolean(row.reimport_only);
             const explicitAdultPriorityBonus = category === 'ADULT_18'
                 ? (isExplicitAdultRating ? 20 : -20)
                 : 0;
+            const reimportBalancePenalty = isReimportOnly ? -90 : 0;
             const viewsTotal = Number(row.views_total || 0);
             const genres = normalizeDynamicTaxonomyTags(rawGenres);
             candidateByKey.set(String(row.work_key), {
@@ -2516,7 +2521,7 @@ export class LiteRepository {
                 isInternalGap,
                 genres,
                 popularityTier: classifyPopularity(viewsTotal),
-                score: tierBonus + completionScore + fairnessScore + speedBonus + explicitAdultPriorityBonus,
+                score: tierBonus + completionScore + fairnessScore + speedBonus + explicitAdultPriorityBonus + reimportBalancePenalty,
                 jitter: Math.random() * 14,
             });
         }
@@ -2602,6 +2607,9 @@ export class LiteRepository {
             const cand = candidateByKey.get(prevKey);
             if (!cand)
                 continue;
+            if (cand.source === 'unattributed' && [...candidateByKey.values()].some((c) => !selectedSet.has(c.workKey) && c.source !== 'unattributed')) {
+                continue;
+            }
             const prevMeta = this.p1FocusMeta.get(prevKey);
             const enteredAt = prevMeta?.enteredAt || now;
             if (cand.isDegraded
@@ -2634,7 +2642,7 @@ export class LiteRepository {
             if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
                 continue;
             }
-            const retainedAdultBoost = cand.category === 'ADULT_18' && !cand.isDegraded && (cand.source === 'manhastro' || cand.source === 'mangaflix') ? 6 : 0;
+            const retainedAdultBoost = cand.category === 'ADULT_18' && !cand.isDegraded && (cand.source === 'mangaflix' || (cand.source === 'manhastro' && sourceTiers?.get('manhastro') !== 'SLOW')) ? 6 : 0;
             const retainedSourceCap = (desiredSize >= 20 && cand.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
                 ? 2
                 : Math.min(Math.max(4, retainedAdultBoost), Math.max(maxForSource(cand.source), retainedAdultBoost, prevIsSlow ? maxSlowPerSource : 2), Math.max(retainedAdultBoost, SOURCE_CONCURRENCY_LIMITS[cand.source]?.maxChapters ?? 4));
@@ -2739,6 +2747,8 @@ export class LiteRepository {
             let bestScore = -Infinity;
             for (let i = 0; i < remainingCandidates.length; i++) {
                 const cand = remainingCandidates[i];
+                if (cand.source === 'unattributed' && remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.source !== 'unattributed'))
+                    continue;
                 const catDeficitNeeded = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
                 const hasSameCategoryP1ALeft = remainingCandidates.some((c) => c.category === cand.category && c.tier === 'P1_A' && isCohortHealthySelectable(c));
                 // Never admit P1_B in a category while any selectable healthy P1_A work remains in that category.
@@ -2827,6 +2837,8 @@ export class LiteRepository {
                 for (let i = 0; i < remainingCandidates.length; i++) {
                     const cand = remainingCandidates[i];
                     if (selectedSet.has(cand.workKey))
+                        continue;
+                    if (cand.source === 'unattributed' && remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.source !== 'unattributed'))
                         continue;
                     const catNeedsFill = cand.category === 'ADULT_18' ? adultDeficit > 0 : normalDeficit > 0;
                     const oppCategory = cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
@@ -2962,6 +2974,8 @@ export class LiteRepository {
                     for (const chosen of remainingCandidates) {
                         if (nextFocus.length >= desiredSize)
                             break;
+                        if (chosen.source === 'unattributed' && remainingCandidates.some((c) => !selectedSet.has(c.workKey) && c.source !== 'unattributed'))
+                            continue;
                         if (!isPass4StructurallyPickable(chosen))
                             continue;
                         const catNeedsFill = (categoryCounts.get(chosen.category) || 0) < capForCategory(chosen.category);
@@ -3032,12 +3046,14 @@ export class LiteRepository {
                 if (nextFocus.length < desiredSize) {
                     const allowWarmManhastroOverflow = Boolean(sourceTiers && sourceTiers.size > 0);
                     const lastResortSourceCap = Math.max(8, Math.ceil(desiredSize * 0.28));
-                    const fillLastResort = (targetCategory) => {
+                    const fillLastResort = (targetCategory, allowUnattributed = false) => {
                         for (const tierPass of ['P1_A', 'P1_B']) {
                             for (const chosen of remainingCandidates) {
                                 if (nextFocus.length >= desiredSize)
                                     break;
                                 if (selectedSet.has(chosen.workKey) || chosen.isDegraded)
+                                    continue;
+                                if (!allowUnattributed && chosen.source === 'unattributed')
                                     continue;
                                 if (chosen.tier !== tierPass)
                                     continue;
@@ -3073,9 +3089,11 @@ export class LiteRepository {
                             }
                         }
                     };
-                    fillLastResort('ADULT_18');
+                    fillLastResort('ADULT_18', false);
                     if (nextFocus.length < desiredSize)
-                        fillLastResort(null);
+                        fillLastResort(null, false);
+                    if (nextFocus.length < desiredSize)
+                        fillLastResort(null, true);
                 }
             }
         }
@@ -5965,8 +5983,16 @@ export class LiteRepository {
          LEFT JOIN importer_sources s ON s.id = h.source
         WHERE h.source = $1`, [source]).catch(() => ({ rows: [] }));
         const cur = curRes.rows[0];
+        const curBaseRps = Number(cur?.base_rps || 2.0);
         const isSteppedRecovery = Boolean(cur && ['COOLING', 'PROBING', 'RAMP_1', 'RAMP_2'].includes(String(cur.recovery_stage || 'STEADY')));
-        const throttleMs = (process.env.NODE_ENV === 'test' || process.env.VITEST || isSteppedRecovery) ? 0 : 60_000;
+        const isSteadyThrottled = Boolean(cur && !isSteppedRecovery && ((cur.adaptive_rps != null && Number(cur.adaptive_rps) < curBaseRps)
+            || (cur.adaptive_concurrency != null && Number(cur.adaptive_concurrency) < baseConc)
+            || Number(cur.min_interval_ms || 0) > 0
+            || (cur.learned_safe_rps != null && Number(cur.learned_safe_rps) < curBaseRps)
+            || (cur.learned_safe_concurrency != null && Number(cur.learned_safe_concurrency) < baseConc)));
+        const throttleMs = (process.env.NODE_ENV === 'test' || process.env.VITEST || isSteppedRecovery)
+            ? 0
+            : (isSteadyThrottled ? 10_000 : 60_000);
         const nowMs = Date.now();
         if (throttleMs > 0) {
             const lastWrite = this.lastHealthyRecordAt.get(source) || 0;
@@ -5977,7 +6003,7 @@ export class LiteRepository {
             }
             this.lastHealthyRecordAt.set(source, nowMs);
         }
-        if (cur && isSteppedRecovery) {
+        if (cur && (isSteppedRecovery || isSteadyThrottled)) {
             if (cur.health === 'RATE_LIMITED' && cur.cooldown_until && new Date(cur.cooldown_until).getTime() > nowMs) {
                 return;
             }
@@ -6180,7 +6206,9 @@ export class LiteRepository {
                 baseConcurrency: baseConc,
                 adaptiveRps: effRps,
                 adaptiveConcurrency: effConc,
-                minIntervalMs: Math.max(0, Number(r.min_interval_ms || 0)),
+                minIntervalMs: stage === 'STEADY' && String(r.health || 'HEALTHY') === 'HEALTHY'
+                    ? Math.max(0, Math.min(1500, Number(r.min_interval_ms || 0)))
+                    : Math.max(0, Number(r.min_interval_ms || 0)),
                 batchSizeFactor: Math.max(0.25, Math.min(1.0, Number(r.batch_size_factor || 1.0))),
                 learnedSafeRps: safeRps,
                 learnedSafeConcurrency: safeConc,
