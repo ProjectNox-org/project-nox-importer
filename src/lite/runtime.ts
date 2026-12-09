@@ -2076,19 +2076,28 @@ export class ImporterLiteRuntime {
     const categoryCaps = (() => {
       if (targetSize < 8) return { normal: 3, adult: 4 };
       const half = Math.floor(targetSize / 2);
+      const severeLagFloor = targetSize >= 20 ? Math.max(8, Math.floor(targetSize * 0.34)) : Math.max(3, half - 2);
       const minCatFloor = targetSize >= 20 ? Math.max(10, Math.floor(targetSize * 0.42)) : Math.max(3, half - 2);
       const minor = Math.max(minCatFloor, half - 3);
       const major = Math.max(4, targetSize - minor);
+      const severeMinor = Math.max(severeLagFloor, half - 6);
+      const severeMajor = Math.max(4, targetSize - severeMinor);
       const slightMinor = Math.max(minCatFloor, half - 1);
       const slightMajor = Math.max(4, targetSize - slightMinor);
       const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
       if (sampleCount >= 15) {
+        if (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 10.5) {
+          return { normal: severeMinor, adult: severeMajor };
+        }
         if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 13)
           || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 8.0)) {
           return { normal: minor, adult: major };
         }
         if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 10.0) {
           return { normal: slightMinor, adult: slightMajor };
+        }
+        if (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 10.5) {
+          return { normal: severeMajor, adult: severeMinor };
         }
         if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 13)
           || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 8.0)) {
@@ -4255,7 +4264,7 @@ export class ImporterLiteRuntime {
             if (this.lastClaimFilteredByExclusions) {
               this.setWorkerLiveness(workerId, 'IDLE');
               telemetryCollector.setSlotState(slotIndex, 'IDLE');
-              await sleep(40 + Math.floor(Math.random() * 35));
+              await sleep(90 + Math.floor(Math.random() * 60));
               continue;
             }
             this.emptyClaimCooldownUntil = Math.max(
@@ -4297,9 +4306,12 @@ export class ImporterLiteRuntime {
           }
           if (task && this.emptyTierClaimMemo?.size) {
             const claimedCat = activeCategory || this.getTaskCategoryFast(task);
+            const adultLagging = typeof this.getCategoryBalancer === 'function'
+              && typeof (this.getCategoryBalancer() as any).ratePerMin === 'function'
+              && this.getCategoryBalancer().ratePerMin('ADULT_18', 300_000) < 9.5;
             if (claimedCat) {
               for (const key of this.emptyTierClaimMemo.keys()) {
-                if (key.startsWith(`${claimedCat}:`) || key === 'ANY:ANY:H') {
+                if (key.startsWith(`${claimedCat}:`) || key === 'ANY:ANY:H' || (adultLagging && key.startsWith('ADULT_18:'))) {
                   this.emptyTierClaimMemo.delete(key);
                 }
               }
@@ -4534,7 +4546,7 @@ export class ImporterLiteRuntime {
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
           const memo = memoMap.get(memoKey);
           const nowMs = Date.now();
-          const memoTtlMs = requireP1A ? 600 : 450;
+          const memoTtlMs = requireP1A ? 300 : 200;
           const isSupersetOfMemoExcl = memo
             ? [...memo.exclSet].every((s) => exclSet.has(s))
             : false;
@@ -4587,7 +4599,7 @@ export class ImporterLiteRuntime {
           const anySuperset = anyMemo
             ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
             : false;
-          if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 450 && anySuperset)) {
+          if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 200 && anySuperset)) {
             activeExcluded = hardExcludedForMemo;
             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
               focusWorkKeys: effectiveFocusKeys,
