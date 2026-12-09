@@ -20,11 +20,6 @@ export interface WpGalleryOptions {
  * through Yoast's articleSection; merge both defensively.
  */
 export declare function extractWpGenres(post: any): string[];
-/**
- * Only consume fields whose provider schema explicitly labels them as an
- * alternative/original/native title.  Keeping this narrow avoids turning
- * navigation, prose, or machine translations into false aliases.
- */
 export declare function extractWpAlternativeTitles(post: any): string[];
 export declare class WpGalleryAdapter implements SourceAdapter {
     protected rateLimiter: HostRateLimiter;

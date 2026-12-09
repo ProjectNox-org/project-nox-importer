@@ -13,8 +13,9 @@ import {
   isTinyNonComicPageDimension,
 } from '../src/lite/executor.js';
 import { HentaiHomeAdapter } from '../src/sources/hentaihome/hentaihome-adapter.js';
+import { UniversoHentaiAdapter } from '../src/sources/universohentai/universohentai-adapter.js';
 import { FenixProjectAdapter } from '../src/sources/fenixproject/fenixproject-adapter.js';
-import { LiteMemoryPressureGuard } from '../src/lite/memory-pressure.js';
+import { detectContainerRamMiB, LiteMemoryPressureGuard } from '../src/lite/memory-pressure.js';
 import { PageByteBudget } from '../src/lite/page-byte-budget.js';
 import { normalizePageImageBeforeInspect, optimizePageToWebp } from '../src/storage/webp-optimizer.js';
 import sharp from 'sharp';
@@ -1267,6 +1268,176 @@ describe('Rodada D Importer Optimization Regressions', () => {
       expect(completeSpy).toHaveBeenCalledTimes(1);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('compactHeartbeatLogPayload keeps oversized deferred heartbeats under 14 KiB while preserving runtimeFingerprint', () => {
+    const mockPool = { query: vi.fn().mockResolvedValue({ rows: [] }), connect: vi.fn() } as unknown as Pool;
+    const rt = new ImporterLiteRuntime(
+      mockPool,
+      {} as any,
+      {} as SourceRegistry,
+      {} as StorageProvider,
+      {
+        IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009',
+        WORKER_ID: 'test-worker',
+        DOWNLOAD_INFLIGHT_CONCURRENCY: 16,
+        BUFFERED_PAGE_CONCURRENCY: 32,
+        LITE_CHAPTER_WORKERS: 24,
+        MAX_CONCURRENT_CHAPTERS: 24,
+        TESTED_CONCURRENCY_CEILING: 24,
+        BATCH_PAGE_DOWNLOAD_CONCURRENCY: 10,
+        SOURCE_OPERATION_TIMEOUT_MS: 30_000,
+        TELEGRAM_MEDIA_CONCURRENCY: 10,
+        UPLOAD_RATE_LIMIT_BYTES_PER_SEC: 10_000_000,
+        QUEUE_LEASE_DURATION_SECONDS: 180,
+      } as any,
+    );
+    const hugeSources = Object.fromEntries(
+      Array.from({ length: 70 }, (_, i) => [`source_${i}`, { state: 'HEALTHY', rps: 4, samples: Array(20).fill(123) }]),
+    );
+    const oversized = {
+      runtime: 'lite',
+      runtimeInstanceId: 'w@1',
+      runtimeFingerprint: { gitSha: 'fcdf8c1c', buildId: 'b1' },
+      leader: true,
+      snapshotDeferred: 'CHAPTER_BUSY',
+      p1FocusGroup: {
+        targetSize: 20,
+        focusWorkCount: 20,
+        focusWorkKeys: Array.from({ length: 50 }, (_, i) => `work:${i}`),
+        focusGenres: hugeSources,
+        focusSources: hugeSources,
+      },
+      sourceFairness: {
+        effectiveChapterAdmissionCap: 24,
+        readySources: Array.from({ length: 70 }, (_, i) => `src_${i}`),
+        burst: hugeSources,
+        sourcePerformance: hugeSources,
+      },
+      sourceRate: hugeSources,
+      liveness: {
+        rssMb: 619,
+        heapUsedMb: 90,
+        workers: Array.from({ length: 24 }, (_, i) => ({ workerId: `w-${i}`, stage: 'DOWNLOAD', detail: 'x'.repeat(200) })),
+      },
+      observedAt: new Date().toISOString(),
+    };
+    expect(Buffer.byteLength(JSON.stringify(oversized), 'utf8')).toBeGreaterThan(30_000);
+    const compacted = rt.compactHeartbeatLogPayload(oversized);
+    expect(Buffer.byteLength(JSON.stringify(compacted), 'utf8')).toBeLessThanOrEqual(14_000);
+    expect(compacted.compactedForLog).toBe(true);
+    expect(compacted.runtimeFingerprint).toEqual({ gitSha: 'fcdf8c1c', buildId: 'b1' });
+  });
+
+  it('claimNext allows paced P2 chapter admission when claimGateHeld uses the last chapter permit and retries softly on null', async () => {
+    const claimP2PacedChapter = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'p2-task-1', taskType: 'IMPORT_CHAPTER', priority: 'P2', payload: {} });
+    const mockPool = { query: vi.fn().mockResolvedValue({ rows: [] }), connect: vi.fn() } as unknown as Pool;
+    const rt = new ImporterLiteRuntime(
+      mockPool,
+      {} as any,
+      {} as SourceRegistry,
+      {} as StorageProvider,
+      {
+        IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009',
+        WORKER_ID: 'test-worker',
+        DOWNLOAD_INFLIGHT_CONCURRENCY: 8,
+        BUFFERED_PAGE_CONCURRENCY: 16,
+        LITE_CHAPTER_WORKERS: 2,
+        MAX_CONCURRENT_CHAPTERS: 2,
+        TESTED_CONCURRENCY_CEILING: 2,
+        BATCH_PAGE_DOWNLOAD_CONCURRENCY: 4,
+        SOURCE_OPERATION_TIMEOUT_MS: 30_000,
+        TELEGRAM_MEDIA_CONCURRENCY: 4,
+        UPLOAD_RATE_LIMIT_BYTES_PER_SEC: 10_000_000,
+        QUEUE_LEASE_DURATION_SECONDS: 180,
+      } as any,
+    );
+    vi.stubEnv('V3_P2_CHAPTER_PACED_INTERVAL_MS', '25000');
+    try {
+      (rt as any).isRuntimeLeader = true;
+      (rt as any).manualProtectiveStop = { active: false, reason: null, checkedAt: new Date().toISOString() };
+      (rt as any).queue = {
+        claimFreshP0Chapter: vi.fn().mockResolvedValue(null),
+        claimP2PacedChapter,
+        claim: vi.fn().mockResolvedValue(null),
+        getP1FocusWorkKeys: () => [],
+      };
+      // Simulate all 2 permits held by active workers (available === 0, active === capacity)
+      await (rt as any).chapterAdmissionGate.acquire();
+      await (rt as any).chapterAdmissionGate.acquire();
+      expect((rt as any).chapterAdmissionGate.available).toBe(0);
+
+      const first = await (rt as any).claimNext('w-1', true);
+      expect(first).toBeNull();
+      expect(claimP2PacedChapter).toHaveBeenCalledTimes(1);
+      // Should schedule a short 3s retry backoff rather than consuming the full 25s interval
+      const elapsedAfterNull = Date.now() - (rt as any).lastP2ChapterPacedAt;
+      expect(elapsedAfterNull).toBeGreaterThanOrEqual(21_000);
+
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_500);
+      const second = await (rt as any).claimNext('w-1', true);
+      expect(second?.id).toBe('p2-task-1');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('WpGalleryAdapter logs transient timeouts as WARN, extracts fallback synopsis/aliases, and UniversoHentaiAdapter blocks offsite anchors', async () => {
+    const uh = new UniversoHentaiAdapter();
+    expect((uh as any).preferLargestSrcset).toBe(true);
+    expect((uh as any).filterOffsiteAnchorImages).toBe(true);
+
+    const warnSpy = vi.spyOn((uh as any).logger, 'warn');
+    const errorSpy = vi.spyOn((uh as any).logger, 'error');
+    const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    (uh as any).transport = vi.fn().mockRejectedValue(timeoutErr);
+    await expect(uh.fetchWorkSnapshot('999')).rejects.toThrow(/timeout/i);
+    expect(warnSpy).toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    const hh = new HentaiHomeAdapter(undefined, (async () => new Response(JSON.stringify({
+      id: 42,
+      slug: 'visita-inesperada-da-prima',
+      link: 'https://www.hentaihome.net/visita-inesperada-da-prima/',
+      title: { rendered: 'Visita Inesperada da Prima [PT-BR]' },
+      excerpt: { rendered: '' },
+      content: { rendered: '<img src="https://cdn.hentaihome.net/p1.jpg" />' },
+      _embedded: {
+        'wp:term': [[{ name: 'Incesto' }, { name: 'Colorido' }]],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as any);
+    const snap = await hh.fetchWorkSnapshot('42');
+    expect(snap.details.synopsis).toContain('Visita Inesperada da Prima');
+    expect(snap.details.synopsis).toContain('Incesto');
+    expect((snap.details.alternativeTitles || []).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('LiteMemoryPressureGuard respects explicit 1448 MiB budget and keeps 619 MiB in NORMAL state', () => {
+    vi.stubEnv('DISCLOUD_RAM_MB', '1448');
+    try {
+      const containerRam = detectContainerRamMiB();
+      expect(containerRam).toBe(1448);
+      const guard = new LiteMemoryPressureGuard(
+        new AsyncSemaphore(24, 'mem_1448_pages'),
+        new PageByteBudget(128 * 1024 * 1024),
+        24,
+        128 * 1024 * 1024,
+        containerRam,
+      );
+      const snap = guard.sample({
+        rss: 619 * 1024 * 1024,
+        heapUsed: 90 * 1024 * 1024,
+        heapTotal: 140 * 1024 * 1024,
+        external: 12 * 1024 * 1024,
+        arrayBuffers: 8 * 1024 * 1024,
+      });
+      expect(snap.state).toBe('NORMAL');
+      expect(snap.pauseLowPriorityMetadata).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });
