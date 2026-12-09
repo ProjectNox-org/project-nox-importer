@@ -681,7 +681,7 @@ export class LiteExecutor {
 
   private applyWorkConservingExpansion(source: string, baseCap: number): number {
     const isSlow = this.performanceTracker?.getTier(source) === 'SLOW';
-    if (isSlow && this.performanceTracker?.isSeverelyFailing?.(source)) {
+    if (isSlow && (this.effectiveChapterAdmissionCap < 8 || this.performanceTracker?.isSeverelyFailing?.(source))) {
       return baseCap;
     }
     const sourceLimits = SOURCE_CONCURRENCY_LIMITS[source];
@@ -689,7 +689,7 @@ export class LiteExecutor {
     const fairCap = Math.min(configured, sourceLimits?.fairMaxChapters ?? configured);
     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
     const idleWorkers = Math.max(0, this.effectiveChapterAdmissionCap - totalActive);
-    if (idleWorkers < 2) return baseCap;
+    if (idleWorkers < (isSlow ? 4 : 2)) return baseCap;
     const effectiveMax = isSlow ? Math.min(fairCap, 2) : fairCap;
     if (baseCap >= effectiveMax) return baseCap;
     // B-097: a expansão nunca passa do teto efetivo de admissão (uma fonte não tem mais assentos que o total).
