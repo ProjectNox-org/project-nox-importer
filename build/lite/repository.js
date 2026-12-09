@@ -2953,7 +2953,7 @@ export class LiteRepository {
                     return false;
                 const isSlow = isSlowCandidate(cand);
                 const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
-                if (isSlow && ((totalSlowCount >= maxTotalSlowInFocus && !catDeficitNeeded) || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
+                if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
                     return false;
                 const effSrc = resolveEffectiveSource(cand);
                 const srcCount = sourceCounts.get(effSrc) || 0;
@@ -2991,7 +2991,7 @@ export class LiteRepository {
                 }
                 const isSlow = isSlowCandidate(cand);
                 const categoryHasHealthyP1A = healthyP1AByCategory[cand.category];
-                if (isSlow && ((totalSlowCount >= maxTotalSlowInFocus && !catDeficitNeeded) || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
+                if (isSlow && (totalSlowCount >= maxTotalSlowInFocus || (categoryHasHealthyP1A && cand.tier === 'P1_A' && !catDeficitNeeded)))
                     continue;
                 const effSrc = resolveEffectiveSource(cand);
                 const srcCount = sourceCounts.get(effSrc) || 0;
