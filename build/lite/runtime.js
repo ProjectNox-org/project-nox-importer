@@ -388,6 +388,7 @@ export class ImporterLiteRuntime {
     // Backoff after an exhausted V5 source-metadata probe chain. Incremental
     // coverage continues; it just stops rescanning empty horizons every 15 s.
     sourceMetadataNoCandidateUntil = 0;
+    complementarySourceCooldownUntil = new Map();
     lastManifestP1RepairAt = 0;
     manifestP1CatchupActive = false;
     // P0 observation has eighteen bounded network slots. They keep independent
@@ -3262,6 +3263,19 @@ export class ImporterLiteRuntime {
                     const source = sourceIds[cursor++];
                     if (!source)
                         return;
+                    if (!this.metadataTurboMode.enabled && !input.knownMappings?.get(source)) {
+                        const cdUntil = this.complementarySourceCooldownUntil.get(source) ?? 0;
+                        if (cdUntil > Date.now()) {
+                            result.deferredSources.push(source);
+                            result.sourceProbes[source] = {
+                                outcome: 'DEFERRED_EXTERNAL_ERROR',
+                                queries: [],
+                                candidateCount: 0,
+                                error: 'COMPLEMENTARY_SOURCE_COOLDOWN',
+                            };
+                            continue;
+                        }
+                    }
                     const adapter = this.registry.get(source);
                     if (!adapter) {
                         result.deferredSources.push(source);
@@ -3498,15 +3512,19 @@ export class ImporterLiteRuntime {
                     catch (error) {
                         // Provider failures are external and must never turn an otherwise
                         // complete new work into a permanently blocked onboarding task.
+                        const errMsg = String(error?.message || 'UNKNOWN_ERROR');
+                        if (/403|TIMEOUT|rate-limit|fetch failed|ECONN|ABORT/i.test(errMsg)) {
+                            this.complementarySourceCooldownUntil.set(source, Date.now() + 10 * 60_000);
+                        }
                         this.logger.warn('Complementary source metadata probe skipped', {
-                            workId: input.workId, source, error: error?.message,
+                            workId: input.workId, source, error: errMsg,
                         });
                         result.deferredSources.push(source);
                         result.sourceProbes[source] = {
                             outcome: 'DEFERRED_EXTERNAL_ERROR',
                             queries: queriesExecuted,
                             candidateCount,
-                            error: String(error?.message || 'UNKNOWN_ERROR'),
+                            error: errMsg,
                         };
                     }
                 }
@@ -5270,7 +5288,9 @@ export class ImporterLiteRuntime {
                 else {
                     this.triggerAsyncAliasOnlyEnrichment(resolved.workId);
                 }
-                const deferAdultComplementaryToV7 = snapshot.details.contentRating === 'ADULT_18';
+                const deferAdultComplementaryToV7 = snapshot.details.contentRating === 'ADULT_18'
+                    || this.shouldPauseLowPriorityMetadata()
+                    || this.chapterAdmissionGate.active >= 6;
                 const complementaryOutcome = deferAdultComplementaryToV7
                     ? {
                         busy: true,

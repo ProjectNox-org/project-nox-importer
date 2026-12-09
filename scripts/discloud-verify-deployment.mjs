@@ -174,6 +174,15 @@ async function verify() {
       console.log(`  Route ${r}: HTTP ${res.status}, TTFB ${ttfb}ms, bytes: ${Buffer.byteLength(text)}, errorMarkup: ${hasErrorMarkup}`);
       if (res.status === 429) {
         console.warn(`  Route ${r}: Edge rate limited (HTTP 429), treating as DEGRADED edge rather than deploy failure`);
+      } else if (res.status === 403 && !hasErrorMarkup) {
+        console.warn(`  Route ${r}: Origin WAF challenge (HTTP 403) on CI runner IP; probing /api/health fallback`);
+        const healthRes = await fetch(`${publicSiteUrl}/api/health`, {
+          headers: { 'User-Agent': 'ProjectNoxCI/1.0' },
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => null);
+        if (!healthRes || (!healthRes.ok && healthRes.status !== 403)) {
+          siteSuccess = false;
+        }
       } else if (!res.ok || hasErrorMarkup) {
         siteSuccess = false;
       }

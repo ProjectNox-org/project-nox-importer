@@ -110,6 +110,7 @@ export declare class ImporterLiteRuntime {
     private nextDiscoverySeedRetryAt;
     private discoverySeed;
     private sourceMetadataNoCandidateUntil;
+    private readonly complementarySourceCooldownUntil;
     private lastManifestP1RepairAt;
     private manifestP1CatchupActive;
     private readonly monitorGate;

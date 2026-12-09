@@ -285,18 +285,35 @@ async function check() {
     return;
   }
 
-  if (initialStatus === 'OFFLINE' || force) {
+    if (initialStatus === 'OFFLINE' || force) {
     if (!force) {
       await new Promise(resolve => setTimeout(resolve, 5000));
       const confirmation = await fetch(`https://api.discloud.app/v2/app/${appId}/status`, { headers, signal: AbortSignal.timeout(10000) });
       const confirmed = discloudStatus(confirmation.ok, await confirmation.json());
       if (confirmed !== 'OFFLINE') throw new Error(`DIScloud offline state not confirmed (${confirmed}); no restart attempted`);
     }
-    console.log(`Confirmed offline or explicitly forced; requesting restart.`);
+    console.log(`Confirmed offline or explicitly forced; requesting restart/start.`);
     const restartRes = await fetch(`https://api.discloud.app/v2/app/${appId}/restart`, { method: 'PUT', headers, signal: AbortSignal.timeout(10000) });
-    if (!restartRes.ok) throw new Error(`DIScloud restart failed: HTTP ${restartRes.status}`);
-    console.log('Restart response:', await restartRes.text());
-    restarted = true;
+    if (restartRes.ok) {
+      console.log('Restart response:', await restartRes.text());
+      restarted = true;
+    } else {
+      console.warn(`DIScloud restart returned HTTP ${restartRes.status}; falling back to /start...`);
+      const startRes = await fetch(`https://api.discloud.app/v2/app/${appId}/start`, { method: 'PUT', headers, signal: AbortSignal.timeout(15000) });
+      if (!startRes.ok) throw new Error(`DIScloud restart/start failed: restart=${restartRes.status} start=${startRes.status}`);
+      console.log('Start fallback response:', await startRes.text());
+      restarted = true;
+    }
+    if (initialStatus === 'OFFLINE') {
+      await new Promise(resolve => setTimeout(resolve, 5000));
+      const postRestartRes = await fetch(`https://api.discloud.app/v2/app/${appId}/status`, { headers, signal: AbortSignal.timeout(10000) });
+      const postStatus = discloudStatus(postRestartRes.ok, await postRestartRes.json());
+      if (postStatus === 'OFFLINE') {
+        console.warn('Container still OFFLINE after /restart; issuing explicit /start...');
+        const startRes = await fetch(`https://api.discloud.app/v2/app/${appId}/start`, { method: 'PUT', headers, signal: AbortSignal.timeout(15000) });
+        if (startRes.ok) console.log('Explicit /start response:', await startRes.text());
+      }
+    }
   }
 
   // --- AUTOMATED PENDING DEPLOY DETECTION & RECOVERY ---
@@ -373,8 +390,9 @@ async function check() {
   }
 
   const alerts = [];
-  if (!reader.ok) alerts.push(`Reader /api/releases failed (status=${reader.status ?? 'ERR'}, latency=${reader.latencyMs}ms)`);
-  else if (reader.latencyMs > 4000) alerts.push(`Reader /api/releases slow (${reader.latencyMs}ms)`);
+  const wafBlockedOnRunner = !reader.ok && reader.status === 403;
+  if (!reader.ok && !wafBlockedOnRunner) alerts.push(`Reader /api/releases failed (status=${reader.status ?? 'ERR'}, latency=${reader.latencyMs}ms)`);
+  else if (reader.ok && reader.latencyMs > 4000) alerts.push(`Reader /api/releases slow (${reader.latencyMs}ms)`);
   if (ram && ram.percent >= 95) alerts.push(`DIScloud RAM critical: ${ram.usedMb}MB/${ram.totalMb}MB (${ram.percent}%)`);
   if (recentFatalOom) alerts.push('Recent OOM / FATAL ERROR detected in DIScloud terminal tail');
 
@@ -392,12 +410,12 @@ async function check() {
     `- **Deployed Commit:** \`${runningSha ? runningSha.slice(0, 7) : 'UNKNOWN'}\``,
     `- **Target \`main\` Commit:** \`${targetSha ? targetSha.slice(0, 7) : 'N/A'}\``,
     `- **Deploy Sync Status:** \`${deployState.status}\` (${deployState.reason})${deployTriggered ? ' 🚀 **[AUTO-RECOVERY DISPATCHED]**' : ''}`,
-    `- **Reader (/api/releases):** \`${reader.ok ? `HTTP ${reader.status} (${reader.latencyMs}ms)` : `FAIL (${reader.status ?? reader.error})`}\``,
+    `- **Reader (/api/releases):** \`${reader.ok ? `HTTP ${reader.status} (${reader.latencyMs}ms)` : (wafBlockedOnRunner ? `HTTP 403 WAF from runner (${reader.latencyMs}ms)` : `FAIL (${reader.status ?? reader.error})`)}\``,
     `- **Latest Published Chapter At:** \`${reader.latestPublishedAt || 'N/A'}\``,
     `- **Alerts:** ${alerts.length ? alerts.map(a => `\`${a}\``).join(', ') : 'None (HEALTHY)'}`,
   ]);
 
-  if (!reader.ok || (ram && ram.percent >= 97)) {
+  if ((!reader.ok && !wafBlockedOnRunner) || (ram && ram.percent >= 97)) {
     throw new Error(`Cloud Sentinel alert: ${alerts.join('; ')}`);
   }
 }

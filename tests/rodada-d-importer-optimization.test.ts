@@ -195,4 +195,23 @@ describe('Rodada D Importer Optimization Regressions', () => {
     await executor.importChapter(task, 'worker-test');
     expect(createOrLoadSpy).toHaveLength(0);
   });
+
+  it('WpGalleryAdapter rejects offsite ad/affiliate links and adult sources avoid SLOW starvation while keeping anti-OOM headroom', async () => {
+    const adapter = new WpGalleryAdapter(
+      { id: 'hentaihome', name: 'Hentai Home', baseUrl: 'https://hentaihome.net', rateLimitRps: 4 },
+      new HostRateLimiter(100),
+      (async () => new Response(JSON.stringify({ id: 202274, link: 'https://www.pontogay.com/?utm_source=hentaih', content: { rendered: '' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch,
+    );
+    await expect(adapter.fetchChapterPages('202274|https://www.pontogay.com/?utm_source=hentaih'))
+      .rejects.toThrow('CHAPTER_CONTENT_INVALID_PLACEHOLDER');
+
+    const tracker = new SourcePerformanceTracker({ useWarmStartPriors: true });
+    expect(tracker.getTier('fleurblanche')).toBe('NORMAL');
+    expect(tracker.getTier('nhentaibr')).toBe('NORMAL');
+    expect(tracker.getTier('mundohentai')).toBe('NORMAL');
+    expect(tracker.getTier('instahentai')).toBe('NORMAL');
+  });
 });

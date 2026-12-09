@@ -133,12 +133,11 @@ export class LiteMemoryPressureGuard {
     const isPlatinum = this.containerRamMiB >= 900;
     const is600Plus = this.containerRamMiB >= 600;
     const defaultNormal = isPlatinum
-      ? Math.round(this.containerRamMiB * 0.72)
+      ? Math.round(this.containerRamMiB * 0.62)
       : (is600Plus ? 450 : NORMAL_RSS_MIB);
     const defaultCritical = isPlatinum
-      ? Math.round(this.containerRamMiB * 0.84)
+      ? Math.round(this.containerRamMiB * 0.74)
       : (is600Plus ? 505 : CRITICAL_RSS_MIB);
-
     this.normalRssMiB = overrides?.normalRssMiB
       ? Math.max(360, Math.min(this.containerRamMiB - 40, Math.floor(overrides.normalRssMiB)))
       : defaultNormal;
@@ -153,7 +152,7 @@ export class LiteMemoryPressureGuard {
       : (isPlatinum ? this.criticalRssMiB - 60 : (is600Plus ? 475 : CRITICAL_RECOVERY_RSS_MIB));
     this.retainedRssMetadataMaxMiB = overrides?.criticalRssMiB
       ? Math.min(this.containerRamMiB - 8, this.criticalRssMiB + 15)
-      : (isPlatinum ? Math.round(this.containerRamMiB * 0.88) : (is600Plus ? 525 : RETAINED_RSS_METADATA_MAX_MIB));
+      : (isPlatinum ? Math.round(this.containerRamMiB * 0.80) : (is600Plus ? 525 : RETAINED_RSS_METADATA_MAX_MIB));
     this.idleGcRssMiB = isPlatinum
       ? Math.round(this.containerRamMiB * 0.55)
       : (330 + Math.round(extraMiB * 0.75));

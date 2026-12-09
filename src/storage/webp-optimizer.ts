@@ -19,16 +19,16 @@ function resolveRssBypassBytes(): number {
     return Math.floor(explicit) * 1024 * 1024;
   }
   const containerMiB = detectContainerRamMiB();
-  const mib = containerMiB >= 900 ? Math.round(containerMiB * 0.76) : 460;
+  const mib = containerMiB >= 900 ? Math.round(containerMiB * 0.64) : 460;
   return mib * 1024 * 1024;
 }
 
 sharp.cache(false);
 sharp.concurrency(1);
 
-// Bounds simultaneous native libvips decodes/encodes so worker RSS stays inside 624 MiB.
+// Bounds simultaneous native libvips decodes/encodes so worker RSS stays inside container envelope.
 // Heavy strips (> 4.5 MP) are serialized on a 1-slot native lane so 800x15587 strips never overlap (~200 MiB libwebp spikes).
-const MAX_CONCURRENT_SHARP_JOBS = Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT || '3'));
+const MAX_CONCURRENT_SHARP_JOBS = Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT || '1'));
 const HEAVY_STRIP_PIXELS = 4_500_000;
 const MAX_CONCURRENT_HEAVY_STRIPS = Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT_HEAVY || '1'));
 const WEBP_SLOT_WAIT_TIMEOUT_MS = Math.max(1_000, Number(process.env.WEBP_SLOT_WAIT_TIMEOUT_MS || '8000'));
@@ -40,12 +40,14 @@ const sharpWaiters: Array<() => void> = [];
 const heavyStripWaiters: Array<() => void> = [];
 
 function maybeHintGcForLargeImage(bytesIn: number, pixels: number): void {
-  if (bytesIn <= 2_500_000 && pixels <= 4_500_000) return;
+  const rss = process.memoryUsage().rss;
+  const highNativeRssBytes = Math.min(720, Math.round(detectContainerRamMiB() * 0.48)) * 1024 * 1024;
+  if (bytesIn <= 2_500_000 && pixels <= 4_500_000 && rss <= highNativeRssBytes) return;
   const gcFn = (globalThis as { gc?: () => void }).gc;
   if (typeof gcFn !== 'function') return;
   const now = Date.now();
-  if (now - lastGcHintAt < 30_000) return;
-  if (process.memoryUsage().rss > 460 * 1024 * 1024) {
+  if (now - lastGcHintAt < 10_000) return;
+  if (rss > 460 * 1024 * 1024) {
     lastGcHintAt = now;
     gcFn();
   }

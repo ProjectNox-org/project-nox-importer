@@ -5,7 +5,7 @@ export class MundoHentaiAdapter extends WpGalleryAdapter {
             id: 'mundohentai',
             name: 'Mundo Hentai',
             baseUrl: 'https://mundohentaioficial.com',
-            rateLimitRps: 2.0,
+            rateLimitRps: 6.0,
         }, rateLimiter, transport);
     }
 }
