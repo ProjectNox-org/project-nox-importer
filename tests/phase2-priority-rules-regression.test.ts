@@ -87,8 +87,8 @@ describe('PROJECT NOX — FASE 2: REGRESSÃO OBRIGATÓRIA (TESTES A a G)', () =>
     // Other sources have dedicated concurrency slots while respecting anti-429 burst caps
     expect(mangaflixConfig.fairMaxChapters).toBeGreaterThanOrEqual(6);
     expect(manhastroConfig.fairMaxChapters).toBeGreaterThanOrEqual(2);
-    // B-097: manhastro fair == max == 3 (concurrency.ts:201, f206f781 #1109)
-    expect(manhastroConfig.maxChapters).toBe(3);
+    // Rodada D: manhastro fair == max == 4 (concurrency.ts)
+    expect(manhastroConfig.maxChapters).toBe(4);
     expect(manhastroConfig.fairMaxChapters).toBe(manhastroConfig.maxChapters);
     expect(taimumangasConfig.fairMaxChapters).toBeGreaterThanOrEqual(8);
   });

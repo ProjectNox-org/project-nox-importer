@@ -120,7 +120,7 @@ describe('source fair-share chapter capacity', () => {
     expect(manhastro.capacity).toBe(2);
     expect(manhastro.tryAcquire()).toBe(true);
     expect(autotuner.refreshSourceFairnessFromActiveSources(['manhastro', 'nexus', 'hanamiheaven'])).toBe(1);
-    expect(manhastro.capacity).toBe(3);
+    expect(manhastro.capacity).toBe(4);
     expect(autotuner.getSourceDownloadSemaphore('manhastro').capacity).toBe(5);
 
     // As independent sources receive work, local caps narrow again without

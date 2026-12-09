@@ -172,7 +172,13 @@ export class HostRateLimiter {
                 const now = Date.now();
                 // Check if blocked due to 429 Retry-After
                 if (bucket.blockedUntil > now) {
-                    const waitMs = Math.min(bucket.blockedUntil - now, Math.max(1, maxWaitMs - (performance.now() - t0)));
+                    const remainingBlockMs = bucket.blockedUntil - now;
+                    if (remainingBlockMs > 15_000 && maxWaitMs > 15_000) {
+                        const err = new Error(`SOURCE_RATE_LIMITED: ${host} blocked for ${Math.ceil(remainingBlockMs / 1000)}s`);
+                        err.retryAfter = Math.ceil(remainingBlockMs / 1000);
+                        throw err;
+                    }
+                    const waitMs = Math.min(remainingBlockMs, Math.max(1, maxWaitMs - (performance.now() - t0)));
                     this.logger.debug(`Host ${host} is rate-blocked, waiting ${waitMs}ms`);
                     await abortableDelay(waitMs, signal);
                     continue;

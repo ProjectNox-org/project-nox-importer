@@ -352,7 +352,7 @@ export class WpGalleryAdapter {
                     let scopedHtml = startMatch && startMatch.index !== undefined
                         ? html.slice(startMatch.index)
                         : html;
-                    const stopIdx = scopedHtml.search(/<div\b[^>]*class=["'][^"']*\b(?:post-reacoes|reacoes|related|relacionad|comments-area|wp-post-navigation)\b|<section\b[^>]*id=["']comments["']|Você também pode gostar|Veja também/i);
+                    const stopIdx = scopedHtml.search(/<div\b[^>]*class=["'][^"']*\b(?:thumb-conteudo|post-reacoes|reacoes|related|relacionad|comments-area|wp-post-navigation)\b|<section\b[^>]*id=["']comments["']|Você também pode gostar|Veja também/i);
                     if (stopIdx > 0) {
                         scopedHtml = scopedHtml.slice(0, stopIdx);
                     }
@@ -362,6 +362,9 @@ export class WpGalleryAdapter {
                     const candidatePairs = [];
                     for (const gm of galleryImgs) {
                         const tag = gm[0];
+                        if (/\b(?:wp-post-image|attachment-post-thumbnail|size-post-thumbnail)\b/i.test(tag)) {
+                            continue;
+                        }
                         const srcMatch = tag.match(/\b(?:data-lazy-src|data-src|src)=["']([^"']+)["']/i);
                         if (!srcMatch?.[1])
                             continue;

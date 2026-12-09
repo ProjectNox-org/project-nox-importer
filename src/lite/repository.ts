@@ -2374,6 +2374,7 @@ export class LiteRepository {
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
+           OR (COALESCE(sh.health, 'HEALTHY') = 'DEGRADED' AND COALESCE(sh.consecutive_failures, 0) >= 2)
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
@@ -2588,6 +2589,7 @@ export class LiteRepository {
             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now() + interval '30 seconds')
           ) AS is_runnable,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
+           OR (COALESCE(sh.health, 'HEALTHY') = 'DEGRADED' AND COALESCE(sh.consecutive_failures, 0) >= 2)
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
         LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
@@ -2606,7 +2608,7 @@ export class LiteRepository {
             count(t.id)::int AS remaining_chapters,
             min(t.created_at) AS oldest_task_at,
             min(NULLIF(t.payload->>'orderKey', '')) AS min_ready_order_key,
-            bool_and(t.checkpoint ? 'forceReimportBrokenMedia') AS reimport_only
+            bool_and((t.checkpoint ? 'forceReimportBrokenMedia') OR (t.payload ? 'forceReimportBrokenMedia')) AS reimport_only
           FROM importer_lite_tasks t
           WHERE t.work_key = rpw.work_key
             AND t.state = 'READY'
@@ -2780,7 +2782,7 @@ export class LiteRepository {
       const explicitAdultPriorityBonus = category === 'ADULT_18'
         ? (isExplicitAdultRating ? 20 : -20)
         : 0;
-      const reimportBalancePenalty = isReimportOnly ? -90 : 0;
+      const reimportBalancePenalty = isReimportOnly ? -900 : 0;
       const viewsTotal = Number(row.views_total || 0);
       const genres = normalizeDynamicTaxonomyTags(rawGenres);
       candidateByKey.set(String(row.work_key), {
@@ -2883,6 +2885,7 @@ export class LiteRepository {
       ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
       ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
     ];
+    const prioritizeAdultMixed = adultCohortCap >= normalCohortCap;
     const adultMixedPrioritySources = new Set(['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans']);
     const retentionSourceSet = new Set(
       retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s): s is string => Boolean(s)),
@@ -2929,7 +2932,8 @@ export class LiteRepository {
         continue;
       }
       if (
-        cand.category === 'NORMAL'
+        prioritizeAdultMixed
+        && cand.category === 'NORMAL'
         && adultMixedPrioritySources.has(cand.source)
         && prevSrcCount >= 1
         && [...candidateByKey.values()].some(
@@ -2976,7 +2980,7 @@ export class LiteRepository {
     const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
     const maxCohortSourceCeiling = (source: string, category?: PublicationCategory): number => {
       if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix')) return Math.max(6, maxEmergencySourceCeiling);
-      if (desiredSize >= 20 && source === 'manhastro') return 3;
+      if (desiredSize >= 20 && source === 'manhastro') return 4;
       if (desiredSize >= 20 && source === 'mrtenzus') return 1;
       if (desiredSize >= 28 && (source === 'hentaitokyo' || source === 'nhentaibr')) return 2;
       if (source === 'mangotoons') return (desiredSize >= 20 && sourceTiers?.get('mangotoons') !== 'FAST') ? 2 : Math.max(4, maxPerSource);
@@ -3012,7 +3016,8 @@ export class LiteRepository {
       ADULT_18: remainingCandidates.some((c) => c.category === 'ADULT_18' && c.tier === 'P1_A' && !isSlowCandidate(c)),
     };
     const hasPickableSameSourceAdult = (source: string): boolean =>
-      adultMixedPrioritySources.has(source)
+      prioritizeAdultMixed
+      && adultMixedPrioritySources.has(source)
       && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
       && remainingCandidates.some(
         (c) => !selectedSet.has(c.workKey) && !c.isDegraded && c.category === 'ADULT_18' && c.source === source
@@ -7688,27 +7693,27 @@ export class LiteRepository {
         ), work_row AS (
           UPDATE works SET
             published=CASE
-              WHEN $9::boolean THEN true
+              WHEN ($9::boolean OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) THEN true
               WHEN works.content_rating = 'ADULT_18' THEN true
               WHEN COALESCE(works.metadata_provenance->'content_rating'->>'status', '') IN ('PENDING_VERIFICATION', 'CONFLICT_REVIEW') THEN works.published
               ELSE true
             END,
             content_rating=CASE
-              WHEN $9::boolean AND works.content_rating <> 'ADULT_18' THEN 'ADULT_18'
+              WHEN ($9::boolean OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) AND works.content_rating <> 'ADULT_18' THEN 'ADULT_18'
               ELSE works.content_rating
             END,
             age_rating=CASE
-              WHEN ($9::boolean OR works.content_rating = 'ADULT_18') AND COALESCE(works.age_rating, 0) < 18 THEN 18
+              WHEN ($9::boolean OR works.content_rating = 'ADULT_18' OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) AND COALESCE(works.age_rating, 0) < 18 THEN 18
               ELSE works.age_rating
             END,
             metadata_provenance=CASE
-              WHEN $9::boolean AND works.content_rating <> 'ADULT_18' THEN
+              WHEN ($9::boolean OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags tg ON tg.id = wt.tag_id WHERE wt.work_id = $4::uuid AND ${buildAdultTagPredicateSql('tg')})) AND works.content_rating <> 'ADULT_18' THEN
                 jsonb_set(
                   COALESCE(works.metadata_provenance, '{}'::jsonb),
                   '{content_rating}',
                   jsonb_build_object(
                     'source', $3::text,
-                    'evidence_type', 'ADULT_ONLY_SOURCE',
+                    'evidence_type', CASE WHEN $9::boolean THEN 'ADULT_ONLY_SOURCE' ELSE 'EXPLICIT_ADULT_TAGS' END,
                     'confidence', 0.99,
                     'status', 'CONFIRMED',
                     'reconciliation_outcome', 'UPGRADED_ON_PUBLISH',
