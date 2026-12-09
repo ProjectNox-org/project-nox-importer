@@ -1,8 +1,8 @@
 /**
  * Project Nox Importer Supremo V3.0 — Adaptive Pre-Telegram WebP Optimizer (Gate G3)
  *
- * - Configures sharp.cache(false) & sharp.concurrency(2) to stay safely inside the
- *   Discloud 624 MiB RAM envelope.
+ * - Configures sharp.cache(false) & sharp.concurrency(1) with a bounded global
+ *   semaphore to prevent native libvips arena bloat and OOM kills.
  * - Aims for ~5 MB average per chapter while preserving small-text readability (quality
  *   floor >= 64), alpha/transparency, and animated frames without wasteful re-encoding
  *   of already-small WebP images.
@@ -19,8 +19,18 @@ function resolveRssBypassBytes(): number {
     return Math.floor(explicit) * 1024 * 1024;
   }
   const containerMiB = detectContainerRamMiB();
-  const mib = containerMiB >= 900 ? Math.round(containerMiB * 0.64) : 460;
+  const mib = containerMiB >= 900 ? Math.round(containerMiB * 0.56) : 460;
   return mib * 1024 * 1024;
+}
+
+function isUnderRssPressure(): boolean {
+  return process.memoryUsage().rss >= resolveRssBypassBytes();
+}
+
+function toZeroCopyBuffer(bytes: Uint8Array): Buffer {
+  return Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
 sharp.cache(false);
@@ -28,11 +38,13 @@ sharp.concurrency(1);
 
 // Bounds simultaneous native libvips decodes/encodes so worker RSS stays inside container envelope.
 // Heavy strips (> 4.5 MP) are serialized on a 1-slot native lane so 800x15587 strips never overlap (~200 MiB libwebp spikes).
-const MAX_CONCURRENT_SHARP_JOBS = Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT || '1'));
+const MAX_CONCURRENT_SHARP_JOBS = Math.min(2, Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT || '1')));
 const HEAVY_STRIP_PIXELS = 4_500_000;
 const MAX_CONCURRENT_HEAVY_STRIPS = Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT_HEAVY || '1'));
 const WEBP_SLOT_WAIT_TIMEOUT_MS = Math.max(1_000, Number(process.env.WEBP_SLOT_WAIT_TIMEOUT_MS || '8000'));
 const WEBP_ENCODE_TIMEOUT_MS = Math.max(2_000, Number(process.env.WEBP_ENCODE_TIMEOUT_MS || '12000'));
+const NORMALIZE_LIMIT_INPUT_PIXELS = 64_000_000;
+const OPTIMIZE_LIMIT_INPUT_PIXELS = 32_000_000;
 let activeSharpJobs = 0;
 let activeHeavyStrips = 0;
 let lastGcHintAt = 0;
@@ -139,6 +151,18 @@ async function withEncodeDeadline<T>(fn: () => Promise<T>, timeoutMs: number): P
   }
 }
 
+async function runBoundedSharpTask<T>(
+  isHeavy: boolean,
+  fn: () => Promise<T>,
+  timeoutMs = WEBP_ENCODE_TIMEOUT_MS,
+): Promise<T> {
+  const run = () => withSharpSlot(fn);
+  return withEncodeDeadline(
+    () => (isHeavy ? withHeavyStripSlot(run) : run()),
+    timeoutMs,
+  );
+}
+
 export const DEFAULT_CHAPTER_TARGET_BYTES = 5 * 1024 * 1024; // 5 MiB average per chapter
 export const DEFAULT_READABLE_MIN_QUALITY = 64;
 
@@ -179,10 +203,19 @@ export function isAnimatedGif(bytes: Uint8Array): boolean {
 export async function convertAnimatedWebpToStaticWebp(
   inputBytes: Uint8Array,
 ): Promise<{ bytes: Uint8Array; info: ImageInfo }> {
-  return withSharpSlot(async () => {
-    const out = await sharp(Buffer.from(inputBytes), { animated: false, page: 0, limitInputPixels: 90_000_000 })
+  if (isUnderRssPressure() && inputBytes.byteLength > 8_000_000) {
+    throw new Error('RSS_PRESSURE_ANIMATED_WEBP_SKIPPED');
+  }
+  const isHeavy = inputBytes.byteLength > 2_500_000;
+  return runBoundedSharpTask(isHeavy, async () => {
+    const out = await sharp(toZeroCopyBuffer(inputBytes), {
+      animated: false,
+      page: 0,
+      limitInputPixels: 48_000_000,
+      sequentialRead: true,
+    })
       .resize({ width: 4096, height: 16000, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 82, effort: 2 })
+      .webp({ quality: 82, effort: 1 })
       .toBuffer();
     const outBytes = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
     return { bytes: outBytes, info: inspectImage(outBytes) };
@@ -232,28 +265,44 @@ export async function normalizePageImageBeforeInspect(
     }
   }
 
-  return withSharpSlot(async () => {
-    const meta = await sharp(Buffer.from(inputBytes), { animated: false, page: 0, limitInputPixels: 160_000_000 })
+  if (isUnderRssPressure() && inputBytes.byteLength > 4_000_000) {
+    throw new Error('RSS_PRESSURE_NORMALIZE_SKIPPED');
+  }
+
+  const inputView = toZeroCopyBuffer(inputBytes);
+  const normalizeSharpOpts = {
+    animated: false,
+    page: 0,
+    limitInputPixels: NORMALIZE_LIMIT_INPUT_PIXELS,
+    sequentialRead: true,
+  } as const;
+
+  return runBoundedSharpTask(true, async () => {
+    const meta = await sharp(inputView, normalizeSharpOpts)
       .metadata()
       .catch(() => null);
     const width = Number(meta?.width || 0);
     const height = Number(meta?.height || 0);
+    if (width > 0 && height > 0 && width * height > NORMALIZE_LIMIT_INPUT_PIXELS) {
+      throw new Error(`Dimensões inválidas ou imagem muito grande (${width}x${height}).`);
+    }
     const isWebtoonStrip = width > 0 && height > 0 && width <= 2600 && height / width >= 4;
     const maxW = isWebtoonStrip ? Math.min(width, 2000) : Math.min(width || 2400, 2400);
     const maxH = isWebtoonStrip ? Math.min(height, 16000) : Math.min(height || 16000, 16000);
+    const qualities = inputBytes.byteLength > 20_000_000 ? [72] : [78, 68];
 
-    for (const quality of [82, 74, 66]) {
-      const out = await sharp(Buffer.from(inputBytes), { animated: false, page: 0, limitInputPixels: 160_000_000 })
+    for (const quality of qualities) {
+      const out = await sharp(inputView, normalizeSharpOpts)
         .resize({ width: maxW, height: maxH, fit: 'inside', withoutEnlargement: true })
-        .webp({ quality, effort: 2 })
+        .webp({ quality, effort: 1 })
         .toBuffer();
-      if (out.byteLength <= 18_500_000 || quality === 66) {
+      if (out.byteLength <= 18_500_000 || quality === qualities[qualities.length - 1]) {
         const outBytes = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
         return { bytes: outBytes, info: inspectImage(outBytes) };
       }
     }
     throw new Error('Cada página deve ter no máximo 19 MB e no mínimo 24 bytes.');
-  });
+  }, 18_000);
 }
 
 export async function optimizePageToWebp(
@@ -363,8 +412,8 @@ export async function optimizePageToWebp(
     };
   }
 
-  // Protect 624 MiB containers from giant vertical webtoon strips (>28M pixels allocates >112 MiB raw RGBA in libvips)
-  if (pixels > 28_000_000 && bytesIn <= 8_000_000) {
+  // Protect containers from giant vertical webtoon strips (>28M pixels allocates >112 MiB raw RGBA in libvips)
+  if (pixels > 28_000_000) {
     return {
       bytes: inputBytes,
       info: preInfo,
@@ -380,8 +429,9 @@ export async function optimizePageToWebp(
     };
   }
 
-  // Under high RSS for the container envelope, skip native libvips allocations for already-valid images <= 8 MB
-  if (process.memoryUsage().rss >= resolveRssBypassBytes() && bytesIn <= 8_000_000) {
+  // Under high RSS for the container envelope, bypass sharp allocations unconditionally for any
+  // already-validated image (including >8 MB pages) so libvips never triggers a native OOM kill.
+  if (isUnderRssPressure()) {
     return {
       bytes: inputBytes,
       info: preInfo,
@@ -398,10 +448,11 @@ export async function optimizePageToWebp(
   }
 
   const t0 = performance.now();
-  const useSequentialRead = pixels > 2_000_000 || bytesIn > 600_000;
-  const sharpOpts = { limitInputPixels: 32_000_000, ...(useSequentialRead ? { sequentialRead: true } : {}) };
-  const isHeavyStrip = pixels > HEAVY_STRIP_PIXELS;
-  const encodeTask = (): Promise<WebpOptimizeResult> => withSharpSlot<WebpOptimizeResult>(async () => {
+  const inputView = toZeroCopyBuffer(inputBytes);
+  const sharpOpts = { limitInputPixels: OPTIMIZE_LIMIT_INPUT_PIXELS, sequentialRead: true } as const;
+  const isHeavyStrip = pixels > HEAVY_STRIP_PIXELS || bytesIn > 4_000_000;
+  const encodeTask = (): Promise<WebpOptimizeResult> => {
+    return (async () => {
     let hasAlpha = false;
     let isMultiFrame = false;
     if (preInfo.mime === 'image/jpeg') {
@@ -410,7 +461,7 @@ export async function optimizePageToWebp(
       // IHDR colorType at offset 25: 4 = Grayscale+Alpha, 6 = RGBA
       hasAlpha = inputBytes.byteLength > 25 && (inputBytes[25] === 4 || inputBytes[25] === 6);
     } else {
-      const imgMeta = await sharp(inputBytes, sharpOpts).metadata();
+      const imgMeta = await sharp(inputView, sharpOpts).metadata();
       hasAlpha = Boolean(imgMeta.hasAlpha);
       isMultiFrame = (imgMeta.pages ?? 1) > 1;
     }
@@ -446,7 +497,7 @@ export async function optimizePageToWebp(
     let bestQuality: number = qualityLadder[0];
 
     for (const quality of qualityLadder) {
-      const outBuf = await sharp(inputBytes, sharpOpts)
+      const outBuf = await sharp(inputView, sharpOpts)
         .webp({
           quality,
           alphaQuality: hasAlpha ? 90 : undefined,
@@ -497,13 +548,11 @@ export async function optimizePageToWebp(
       animated: false,
       skippedReason: null,
     };
-  });
+    })();
+  };
 
   try {
-    return await withEncodeDeadline(
-      () => (isHeavyStrip ? withHeavyStripSlot(encodeTask) : encodeTask()),
-      WEBP_ENCODE_TIMEOUT_MS,
-    );
+    return await runBoundedSharpTask(isHeavyStrip, encodeTask, WEBP_ENCODE_TIMEOUT_MS);
   } catch {
     return {
       bytes: inputBytes,

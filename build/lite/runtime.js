@@ -457,6 +457,7 @@ export class ImporterLiteRuntime {
     adaptiveChapterAdmissionCap = 0;
     adaptiveHealthyStreak = 0;
     adaptiveAdmissionReason = 'operator-ceiling';
+    lastMemoryAdaptiveCheckAt = 0;
     lastLegacyBlockedRepairAt = 0;
     p0CoverageZeroStreak = 0;
     lastP0CoverageRefillAt = 0;
@@ -643,7 +644,7 @@ export class ImporterLiteRuntime {
      * writes). Steps down when Reader latency or YSQL pool pressure rises, and
      * ramps back +1 only after 2 consecutive healthy 30-second observations.
      */
-    updateAdaptiveAdmissionControl() {
+    updateAdaptiveAdmissionControl(options) {
         if (this.manualProtectiveStop.active) {
             this.adaptiveHealthyStreak = 0;
             return;
@@ -654,20 +655,16 @@ export class ImporterLiteRuntime {
         if (this.adaptiveChapterAdmissionCap <= 0) {
             this.adaptiveChapterAdmissionCap = ceiling;
         }
-        const floor = Math.min(this.operatorChapterAdmissionCap >= 15 ? 12 : 8, ceiling);
-        const current = Math.min(ceiling, Math.max(floor, this.adaptiveChapterAdmissionCap));
-        const siteLatencyMs = this.lastSiteProbe.latencyMs;
-        const dbSnap = telemetryCollector.getSnapshotReport()?.database || {};
-        const sqlP95Ms = Number(dbSnap.sqlP95Ms || 0);
-        const poolWaiting = Number(this.pool.waitingCount || 0);
+        const siteFloor = Math.min(this.operatorChapterAdmissionCap >= 15 ? 12 : 8, ceiling);
+        const memHardFloor = Math.min(2, ceiling);
+        const current = Math.min(ceiling, Math.max(memHardFloor, this.adaptiveChapterAdmissionCap));
         const memSnap = this.memoryPressureGuard.snapshot();
         const memState = memSnap.state;
         const memNormalCeil = memSnap.normalRssMiB ?? 450;
         const memCriticalCeil = memSnap.criticalRssMiB ?? 505;
         if (memState === 'CRITICAL') {
             this.adaptiveHealthyStreak = 0;
-            const memFloor = Math.min(2, ceiling);
-            const reduced = Math.max(memFloor, Math.min(current - 2, Math.floor(current * 0.6)));
+            const reduced = Math.max(memHardFloor, Math.min(current - 2, Math.floor(current * 0.5)));
             this.adaptiveAdmissionReason = 'adaptive-memory-critical';
             if (reduced < current) {
                 this.adaptiveChapterAdmissionCap = reduced;
@@ -675,10 +672,10 @@ export class ImporterLiteRuntime {
             }
             return;
         }
-        if (memState === 'REDUCED' && memSnap.rssMiB >= memCriticalCeil - 25) {
+        if (memState === 'REDUCED' && memSnap.rssMiB >= Math.max(memNormalCeil, memCriticalCeil - 40)) {
             this.adaptiveHealthyStreak = 0;
-            const memFloor = Math.min(4, ceiling);
-            const reduced = Math.max(memFloor, current - 1);
+            const memReducedFloor = Math.min(4, ceiling);
+            const reduced = Math.max(memReducedFloor, current - 1);
             this.adaptiveAdmissionReason = 'adaptive-memory-reduced';
             if (reduced < current) {
                 this.adaptiveChapterAdmissionCap = reduced;
@@ -686,6 +683,24 @@ export class ImporterLiteRuntime {
             }
             return;
         }
+        const siteLatencyMs = this.lastSiteProbe?.latencyMs ?? null;
+        if (options?.memoryOnly) {
+            if (memState === 'NORMAL'
+                && memSnap.rssMiB <= memNormalCeil - 40
+                && this.adaptiveAdmissionReason.startsWith('adaptive-memory-')
+                && this.lastSiteProbe?.state !== 'PAUSED'
+                && (siteLatencyMs === null || siteLatencyMs <= 3_800)
+                && current < ceiling) {
+                const steppedUp = Math.min(ceiling, current + 1);
+                this.adaptiveChapterAdmissionCap = steppedUp;
+                this.adaptiveAdmissionReason = steppedUp === ceiling ? 'adaptive-restored-ceiling' : 'adaptive-memory-recover';
+                this.applyEffectiveChapterAdmissionCap(steppedUp, this.adaptiveAdmissionReason, current);
+            }
+            return;
+        }
+        const dbSnap = telemetryCollector.getSnapshotReport()?.database || {};
+        const sqlP95Ms = Number(dbSnap.sqlP95Ms || 0);
+        const poolWaiting = Number(this.pool?.waitingCount || 0);
         const highSitePressure = this.lastSiteProbe.state === 'PAUSED'
             || (this.lastSiteProbe.state !== 'HEALTHY' && typeof siteLatencyMs === 'number' && siteLatencyMs > 5_000)
             || (typeof siteLatencyMs === 'number' && siteLatencyMs > 4_500);
@@ -693,7 +708,7 @@ export class ImporterLiteRuntime {
             || (poolWaiting >= 2 && sqlP95Ms > 4_500);
         if (highSitePressure || highYsqlPressure) {
             this.adaptiveHealthyStreak = 0;
-            const reduced = Math.max(floor, Math.min(current - 1, Math.floor(current * 0.75)));
+            const reduced = Math.max(siteFloor, Math.min(current - 1, Math.floor(current * 0.75)));
             this.adaptiveAdmissionReason = highSitePressure ? 'adaptive-site-pressure' : 'adaptive-ysql-pressure';
             if (reduced < current) {
                 this.adaptiveChapterAdmissionCap = reduced;
@@ -750,10 +765,16 @@ export class ImporterLiteRuntime {
         // Source metadata is P2 and yields first, but a retained native RSS high
         // watermark must not freeze aliases/tags forever. Reduced mode keeps one
         // fetch/merge lane; critical mode accepts no new metadata work.
-        this.sourceMetadataLaneGate.setCapacity(snapshot.state === 'NORMAL' && this.metadataTurboMode.enabled ? 6 : 1);
+        this.sourceMetadataLaneGate?.setCapacity(snapshot.state === 'NORMAL' && this.metadataTurboMode?.enabled ? 6 : 1);
         if (snapshot.state !== before) {
             const log = snapshot.state === 'NORMAL' ? this.logger.info.bind(this.logger) : this.logger.warn.bind(this.logger);
             log('Adjusted Lite page admission for memory pressure', snapshot);
+        }
+        const now = Date.now();
+        if (typeof this.updateAdaptiveAdmissionControl === 'function'
+            && (snapshot.state !== before || now - (this.lastMemoryAdaptiveCheckAt || 0) >= 2_000)) {
+            this.lastMemoryAdaptiveCheckAt = now;
+            this.updateAdaptiveAdmissionControl({ memoryOnly: true });
         }
         return snapshot;
     }
@@ -780,25 +801,27 @@ export class ImporterLiteRuntime {
     mediaProfileForChapterAdmissionCap(cap) {
         const normalizedCap = Math.max(1, Math.floor(cap));
         const configuredByteCapMiB = this.config.MEMORY_PAGE_BYTE_BUDGET_MIB;
+        const widePlatinum = this.containerRamMiB >= 1550;
+        const midLarge = this.containerRamMiB >= 900 && !widePlatinum;
         if (normalizedCap >= 3 && normalizedCap <= 7) {
-            const platinum = this.containerRamMiB >= 900;
             const highRam = this.containerRamMiB >= 600 && normalizedCap >= 5;
-            const defaultMiB = platinum ? 96 : (highRam ? 64 : (normalizedCap >= 5 ? 56 : 40));
+            const defaultMiB = widePlatinum ? 96 : (midLarge ? 64 : (highRam ? 64 : (normalizedCap >= 5 ? 56 : 40)));
             return {
-                pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, platinum ? 48 : (highRam ? 32 : (normalizedCap >= 5 ? 32 : 20))),
+                pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, widePlatinum ? 48 : (midLarge ? 24 : (highRam ? 32 : (normalizedCap >= 5 ? 32 : 20)))),
                 pageByteCapacity: (configuredByteCapMiB ?? defaultMiB) * 1024 * 1024,
             };
         }
-        const platinum = this.containerRamMiB >= 900;
         return {
-            pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, Math.max(8, normalizedCap * 8)),
+            pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, midLarge ? Math.max(8, Math.min(32, normalizedCap * 4)) : Math.max(8, normalizedCap * 8)),
             pageByteCapacity: normalizedCap <= 2
                 ? 48 * 1024 * 1024
-                : platinum
+                : widePlatinum
                     ? (configuredByteCapMiB ?? 128) * 1024 * 1024
-                    : this.containerRamMiB >= 600
-                        ? (configuredByteCapMiB ?? 64) * 1024 * 1024
-                        : LITE_PAGE_BUFFER_BUDGET_BYTES,
+                    : midLarge
+                        ? (configuredByteCapMiB ?? 80) * 1024 * 1024
+                        : this.containerRamMiB >= 600
+                            ? (configuredByteCapMiB ?? 64) * 1024 * 1024
+                            : LITE_PAGE_BUFFER_BUDGET_BYTES,
         };
     }
     constructor(pool, catalogClient, registry, storage, config, sourceRateLimiter = new HostRateLimiter(5.0), sourceMetadataPool = pool) {
@@ -820,7 +843,7 @@ export class ImporterLiteRuntime {
         this.bufferedPages = new AsyncSemaphore(this.configuredPageBufferCapacity, 'lite_global_page_buffers');
         this.containerRamMiB = detectContainerRamMiB();
         const initialNormalPageBytes = (config.MEMORY_PAGE_BYTE_BUDGET_MIB
-            ?? (this.containerRamMiB >= 900 ? 128 : (this.containerRamMiB >= 600 ? 64 : 96))) * 1024 * 1024;
+            ?? (this.containerRamMiB >= 1550 ? 128 : (this.containerRamMiB >= 900 ? 80 : (this.containerRamMiB >= 600 ? 64 : 96)))) * 1024 * 1024;
         this.bufferedPageBytes = new PageByteBudget(initialNormalPageBytes);
         this.memoryPressureGuard = new LiteMemoryPressureGuard(this.bufferedPages, this.bufferedPageBytes, this.bufferedPages.capacity, initialNormalPageBytes, this.containerRamMiB, {
             normalRssMiB: config.MEMORY_NORMAL_RSS_MIB,

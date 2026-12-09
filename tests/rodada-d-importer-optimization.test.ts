@@ -7,6 +7,10 @@ import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapt
 import { WpGalleryAdapter } from '../src/sources/common/wpgallery-adapter.js';
 import { ZeistMangaAdapter } from '../src/sources/common/zeistmanga-adapter.js';
 import { KNOWN_PLACEHOLDER_HASHES, LiteExecutor } from '../src/lite/executor.js';
+import { LiteMemoryPressureGuard } from '../src/lite/memory-pressure.js';
+import { PageByteBudget } from '../src/lite/page-byte-budget.js';
+import { normalizePageImageBeforeInspect, optimizePageToWebp } from '../src/storage/webp-optimizer.js';
+import sharp from 'sharp';
 import {
   P0CycleCoordinator,
   SettingsP0CyclePersistence,
@@ -839,5 +843,134 @@ describe('Rodada D Importer Optimization Regressions', () => {
     expect(snap.focusWorkCount).toBe(36);
     expect(snap.focusSources.gomangas ?? 0).toBe(0);
     expect(snap.focusSources.hipercool ?? 0).toBeLessThanOrEqual(4);
+  });
+
+  it('bypasses sharp for >8MB valid images under RSS pressure while keeping magic-byte validation intact', async () => {
+    const basePng = await sharp({
+      create: { width: 400, height: 600, channels: 3, background: { r: 210, g: 210, b: 210 } },
+    })
+      .png()
+      .toBuffer();
+    // Append a valid ancillary PNG tEXt chunk > 8.5 MB before IEND so inspectImage validates full PNG structure
+    const iendOffset = basePng.byteLength - 12;
+    const textPayload = Buffer.concat([Buffer.from('Comment\0'), Buffer.alloc(8_600_000, 0x41)]);
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(textPayload.byteLength, 0);
+    const typeBuf = Buffer.from('tEXt');
+    const crcBuf = Buffer.alloc(4, 0);
+    const largeValidPng = Buffer.concat([
+      basePng.subarray(0, iendOffset),
+      lenBuf,
+      typeBuf,
+      textPayload,
+      crcBuf,
+      basePng.subarray(iendOffset),
+    ]);
+    expect(largeValidPng.byteLength).toBeGreaterThan(8_500_000);
+
+    const origMem = process.memoryUsage;
+    vi.spyOn(process, 'memoryUsage').mockImplementation((() => ({
+      rss: 470 * 1024 * 1024,
+      heapUsed: 80 * 1024 * 1024,
+      heapTotal: 110 * 1024 * 1024,
+      external: 12 * 1024 * 1024,
+      arrayBuffers: 8 * 1024 * 1024,
+    })) as typeof origMem);
+
+    try {
+      const opt = await optimizePageToWebp(largeValidPng, { pageCount: 15 });
+      expect(opt.reencoded).toBe(false);
+      expect(opt.skippedReason).toBe('RSS_PRESSURE_BYPASS');
+      expect(opt.encodeMs).toBe(0);
+      expect(opt.mime).toBe('image/png');
+      expect(opt.bytesOut).toBe(largeValidPng.byteLength);
+
+      // Magic-byte / HTML rejection must still reject invalid payloads under RSS pressure
+      await expect(optimizePageToWebp(Buffer.from('<!doctype html><html>error</html>'))).rejects.toThrow();
+      await expect(normalizePageImageBeforeInspect(Buffer.from('<!doctype html><html>error</html>'))).rejects.toThrow(
+        'PAGE_NON_IMAGE_RESPONSE',
+      );
+
+      // Oversized >19MB un-inspectable image under RSS pressure fails fast without touching sharp
+      const oversizedFakePng = Buffer.concat([largeValidPng, Buffer.alloc(12_000_000, 0)]);
+      await expect(normalizePageImageBeforeInspect(oversizedFakePng)).rejects.toThrow('RSS_PRESSURE_NORMALIZE_SKIPPED');
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('tightens 1448 MiB native OOM thresholds (<1050 MiB) and reacts in <=2s via refreshMemoryPressure', async () => {
+    const MIB = 1024 * 1024;
+    const buffers = new AsyncSemaphore(64, 'test-1448-buffers');
+    const bytes = new PageByteBudget(80 * MIB);
+    const guard = new LiteMemoryPressureGuard(buffers, bytes, 32, 80 * MIB, 1448);
+
+    const normal = guard.sample({
+      rss: 700 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+    });
+    expect(normal.state).toBe('NORMAL');
+    expect(normal.normalRssMiB).toBe(811);
+    expect(normal.criticalRssMiB).toBe(956);
+    expect(normal.criticalRssMiB!).toBeLessThan(1050);
+
+    const reduced = guard.sample({
+      rss: 830 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+    });
+    expect(reduced.state).toBe('REDUCED');
+    expect(buffers.capacity).toBeLessThanOrEqual(24);
+    expect(bytes.capacityBytes).toBeLessThanOrEqual(48 * MIB);
+
+    const critical = guard.sample({
+      rss: 965 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+    });
+    expect(critical.state).toBe('CRITICAL');
+    expect(buffers.capacity).toBe(1);
+    expect(bytes.capacityBytes).toBe(20 * MIB);
+
+    // Verify refreshMemoryPressure() triggers fast 2s admission step-down all the way down to memHardFloor (2)
+    const runtime = Object.create(ImporterLiteRuntime.prototype) as any;
+    runtime.memoryPressureEnabled = true;
+    runtime.memoryPressureGuard = guard;
+    runtime.sourceMetadataLaneGate = new AsyncSemaphore(6, 'test-meta-lane');
+    runtime.metadataTurboMode = { enabled: false };
+    runtime.logger = { info: vi.fn(), warn: vi.fn() };
+    runtime.manualProtectiveStop = { active: false };
+    runtime.operatorChapterAdmissionCap = 24;
+    runtime.chapterWorkerCapacity = 24;
+    runtime.adaptiveChapterAdmissionCap = 24;
+    runtime.adaptiveHealthyStreak = 0;
+    runtime.adaptiveAdmissionReason = 'operator-ceiling';
+    runtime.lastMemoryAdaptiveCheckAt = 0;
+    runtime.lastSiteProbe = { state: 'HEALTHY', checkedAt: new Date().toISOString(), latencyMs: 120 };
+    runtime.chapterAdmissionGate = new AsyncSemaphore(24, 'test-ch-adm');
+    runtime.executor = {
+      getEffectiveChapterAdmissionCap: () => runtime.chapterAdmissionGate.capacity,
+      setEffectiveChapterAdmissionCap: vi.fn(),
+    };
+    runtime.configuredPageBufferCapacity = 48;
+    runtime.containerRamMiB = 1448;
+    runtime.config = {};
+
+    const memSpy = vi.spyOn(process, 'memoryUsage').mockReturnValue({
+      rss: 980 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+    } as NodeJS.MemoryUsage);
+    const nowSpy = vi.spyOn(Date, 'now');
+    try {
+      nowSpy.mockReturnValue(10_000);
+      runtime.refreshMemoryPressure(); // 24 -> 12
+      expect(runtime.chapterAdmissionGate.capacity).toBe(12);
+      nowSpy.mockReturnValue(12_000);
+      runtime.refreshMemoryPressure(); // 12 -> 6 (not clamped back to siteFloor 12!)
+      expect(runtime.chapterAdmissionGate.capacity).toBe(6);
+      nowSpy.mockReturnValue(14_000);
+      runtime.refreshMemoryPressure(); // 6 -> 3
+      expect(runtime.chapterAdmissionGate.capacity).toBe(3);
+      nowSpy.mockReturnValue(16_000);
+      runtime.refreshMemoryPressure(); // 3 -> 2 (memHardFloor)
+      expect(runtime.chapterAdmissionGate.capacity).toBe(2);
+    } finally {
+      memSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
   });
 });

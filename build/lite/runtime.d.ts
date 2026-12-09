@@ -151,6 +151,7 @@ export declare class ImporterLiteRuntime {
     private adaptiveChapterAdmissionCap;
     private adaptiveHealthyStreak;
     private adaptiveAdmissionReason;
+    private lastMemoryAdaptiveCheckAt;
     private lastLegacyBlockedRepairAt;
     private p0CoverageZeroStreak;
     private lastP0CoverageRefillAt;

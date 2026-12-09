@@ -89,14 +89,22 @@ export class LiteMemoryPressureGuard {
         this.pageBytes = pageBytes;
         this.containerRamMiB = Math.max(BASELINE_CONTAINER_RAM_MIB, Math.floor(containerRamMiB));
         const extraMiB = Math.max(0, Math.min(1024, this.containerRamMiB - BASELINE_CONTAINER_RAM_MIB));
-        const isPlatinum = this.containerRamMiB >= 900;
+        const isWidePlatinum = this.containerRamMiB >= 1550;
+        const isMidLarge = this.containerRamMiB >= 900 && !isWidePlatinum;
+        const isPlatinum = isWidePlatinum || isMidLarge;
         const is600Plus = this.containerRamMiB >= 600;
-        const defaultNormal = isPlatinum
+        // Mid-large (~1448 MiB) containers run Node + V8 + libvips native allocations; keep
+        // CRITICAL well below 1050 MiB so sudden native spikes cannot hit cgroup exit 137.
+        const defaultNormal = isWidePlatinum
             ? Math.round(this.containerRamMiB * 0.62)
-            : (is600Plus ? 450 : NORMAL_RSS_MIB);
-        const defaultCritical = isPlatinum
+            : isMidLarge
+                ? Math.round(this.containerRamMiB * 0.56)
+                : (is600Plus ? 450 : NORMAL_RSS_MIB);
+        const defaultCritical = isWidePlatinum
             ? Math.round(this.containerRamMiB * 0.74)
-            : (is600Plus ? 505 : CRITICAL_RSS_MIB);
+            : isMidLarge
+                ? Math.round(this.containerRamMiB * 0.66)
+                : (is600Plus ? 505 : CRITICAL_RSS_MIB);
         this.normalRssMiB = overrides?.normalRssMiB
             ? Math.max(360, Math.min(this.containerRamMiB - 40, Math.floor(overrides.normalRssMiB)))
             : defaultNormal;
@@ -105,22 +113,28 @@ export class LiteMemoryPressureGuard {
             : defaultCritical;
         this.reducedRecoveryRssMiB = overrides?.normalRssMiB
             ? this.normalRssMiB - 20
-            : (isPlatinum ? this.normalRssMiB - 60 : (is600Plus ? 425 : REDUCED_RECOVERY_RSS_MIB));
+            : (isPlatinum ? this.normalRssMiB - (isMidLarge ? 55 : 60) : (is600Plus ? 425 : REDUCED_RECOVERY_RSS_MIB));
         this.criticalRecoveryRssMiB = overrides?.criticalRssMiB
             ? this.criticalRssMiB - 20
-            : (isPlatinum ? this.criticalRssMiB - 60 : (is600Plus ? 475 : CRITICAL_RECOVERY_RSS_MIB));
+            : (isPlatinum ? this.criticalRssMiB - (isMidLarge ? 55 : 60) : (is600Plus ? 475 : CRITICAL_RECOVERY_RSS_MIB));
         this.retainedRssMetadataMaxMiB = overrides?.criticalRssMiB
             ? Math.min(this.containerRamMiB - 8, this.criticalRssMiB + 15)
-            : (isPlatinum ? Math.round(this.containerRamMiB * 0.80) : (is600Plus ? 525 : RETAINED_RSS_METADATA_MAX_MIB));
-        this.idleGcRssMiB = isPlatinum
+            : (isWidePlatinum
+                ? Math.round(this.containerRamMiB * 0.80)
+                : isMidLarge
+                    ? Math.round(this.containerRamMiB * 0.72)
+                    : (is600Plus ? 525 : RETAINED_RSS_METADATA_MAX_MIB));
+        this.idleGcRssMiB = isWidePlatinum
             ? Math.round(this.containerRamMiB * 0.55)
-            : (330 + Math.round(extraMiB * 0.75));
+            : isMidLarge
+                ? Math.round(this.containerRamMiB * 0.48)
+                : (330 + Math.round(extraMiB * 0.75));
         this.reducedPageBufferCap = overrides?.reducedPageBufferCap
             ? Math.max(4, Math.floor(overrides.reducedPageBufferCap))
-            : (is600Plus ? 48 : 40);
+            : (isMidLarge ? 24 : (is600Plus ? 48 : 40));
         this.reducedPageByteCap = overrides?.reducedPageByteCapMiB
             ? Math.max(24, Math.floor(overrides.reducedPageByteCapMiB)) * MIB
-            : (isPlatinum ? 96 : (is600Plus ? 64 : 48)) * MIB;
+            : (isWidePlatinum ? 96 : (isMidLarge ? 48 : (is600Plus ? 64 : 48))) * MIB;
         this.normalPageBufferCapacity = normalPageBufferCapacity;
         this.normalPageByteCapacity = normalPageByteCapacity;
         this.snapshotValue = this.buildSnapshot(process.memoryUsage());

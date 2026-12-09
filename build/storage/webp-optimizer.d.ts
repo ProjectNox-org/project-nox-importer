@@ -1,8 +1,8 @@
 /**
  * Project Nox Importer Supremo V3.0 — Adaptive Pre-Telegram WebP Optimizer (Gate G3)
  *
- * - Configures sharp.cache(false) & sharp.concurrency(2) to stay safely inside the
- *   Discloud 624 MiB RAM envelope.
+ * - Configures sharp.cache(false) & sharp.concurrency(1) with a bounded global
+ *   semaphore to prevent native libvips arena bloat and OOM kills.
  * - Aims for ~5 MB average per chapter while preserving small-text readability (quality
  *   floor >= 64), alpha/transparency, and animated frames without wasteful re-encoding
  *   of already-small WebP images.
