@@ -2594,11 +2594,8 @@ export class LiteRepository {
         //    within their category cap whenever the opposite category has candidates waiting,
         //    preventing one category (e.g. 10 GENERAL works) from locking the other out at 0/10.
         const rawRetentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
-        const retentionOrder = [
-            ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
-            ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
-        ];
-        const prioritizeAdultMixed = adultCohortCap >= normalCohortCap;
+        const prioritizeAdultMixed = adultCohortCap > normalCohortCap;
+        const retentionOrder = rawRetentionOrder;
         const adultMixedPrioritySources = new Set(['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans']);
         const retentionSourceSet = new Set(retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s) => Boolean(s)));
         const hasUnrepresentedHealthyCandidate = [...candidateByKey.values()].some((c) => !retentionSourceSet.has(c.source) && !c.isDegraded && !isSingleLaneOrSlowSource(c.source));
@@ -2637,6 +2634,7 @@ export class LiteRepository {
             }
             if (prioritizeAdultMixed
                 && cand.category === 'NORMAL'
+                && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap
                 && adultMixedPrioritySources.has(cand.source)
                 && prevSrcCount >= 1
                 && [...candidateByKey.values()].some((c) => !selectedSet.has(c.workKey) && c.category === 'ADULT_18' && c.source === cand.source && !c.isDegraded)) {
@@ -3046,8 +3044,8 @@ export class LiteRepository {
                     }
                 }
                 // Pass 4f: last-resort deficit fill only when Pass 4e still left empty focus slots (< desiredSize).
-                // Prioritizes ADULT_18 (up to adultCohortCap) using healthy non-degraded candidates (e.g. manhastro/mangaflix)
-                // so workers never sit idle with adultFocusPoolSize=4 while 500+ healthy ADULT_18 works wait in PG18.
+                // Prioritizes whichever category has the larger deficit up to its cohort cap before spilling,
+                // and caps unattributed fallbacks to at most 2 slots so confirmed-route works aren't displaced.
                 if (nextFocus.length < desiredSize) {
                     const allowWarmManhastroOverflow = Boolean(sourceTiers && sourceTiers.size > 0);
                     const lastResortSourceCap = Math.max(8, Math.ceil(desiredSize * 0.28));
@@ -3066,15 +3064,19 @@ export class LiteRepository {
                                     continue;
                                 if (targetCategory === 'ADULT_18' && (categoryCounts.get('ADULT_18') || 0) >= adultCohortCap)
                                     break;
+                                if (targetCategory === 'NORMAL' && (categoryCounts.get('NORMAL') || 0) >= normalCohortCap)
+                                    break;
                                 const effSrc = resolveEffectiveSource(chosen);
                                 const configuredMax = SOURCE_CONCURRENCY_LIMITS[effSrc]?.maxChapters;
-                                const srcCap = effSrc === 'manhastro'
-                                    ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 3) : 3)
-                                    : effSrc === 'mrtenzus'
-                                        ? 1
-                                        : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
-                                            ? 2
-                                            : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
+                                const srcCap = effSrc === 'unattributed'
+                                    ? 2
+                                    : effSrc === 'manhastro'
+                                        ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 6) : 3)
+                                        : effSrc === 'mrtenzus'
+                                            ? 1
+                                            : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
+                                                ? 2
+                                                : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
                                 if ((sourceCounts.get(effSrc) || 0) >= srcCap)
                                     continue;
                                 chosen.source = effSrc;
@@ -3094,7 +3096,13 @@ export class LiteRepository {
                             }
                         }
                     };
-                    fillLastResort('ADULT_18', false);
+                    const normalDef = Math.max(0, normalCohortCap - (categoryCounts.get('NORMAL') || 0));
+                    const adultDef = Math.max(0, adultCohortCap - (categoryCounts.get('ADULT_18') || 0));
+                    const firstDeficitCat = normalDef >= adultDef ? 'NORMAL' : 'ADULT_18';
+                    const secondDeficitCat = firstDeficitCat === 'NORMAL' ? 'ADULT_18' : 'NORMAL';
+                    fillLastResort(firstDeficitCat, false);
+                    if (nextFocus.length < desiredSize)
+                        fillLastResort(secondDeficitCat, false);
                     if (nextFocus.length < desiredSize)
                         fillLastResort(null, false);
                     if (nextFocus.length < desiredSize)
@@ -5298,8 +5306,18 @@ export class LiteRepository {
        VALUES('CATALOG',$1::uuid,$2,3,3,$3,$4,now()+($5::text || ' seconds')::interval,16,$6::jsonb,$7::jsonb,false)
        ON CONFLICT(idempotency_key) DO UPDATE SET
          checkpoint = EXCLUDED.checkpoint,
-         state = CASE WHEN importer_lite_tasks.state = 'DONE' THEN EXCLUDED.state ELSE importer_lite_tasks.state END,
-         next_run_at = CASE WHEN importer_lite_tasks.state = 'DONE' THEN EXCLUDED.next_run_at ELSE importer_lite_tasks.next_run_at END,
+         state = CASE
+           WHEN importer_lite_tasks.state = 'DONE'
+             OR (importer_lite_tasks.state <> 'RUNNING' AND EXCLUDED.state = 'DONE')
+           THEN EXCLUDED.state
+           ELSE importer_lite_tasks.state
+         END,
+         next_run_at = CASE
+           WHEN importer_lite_tasks.state = 'DONE'
+             OR (importer_lite_tasks.state <> 'RUNNING' AND EXCLUDED.state = 'DONE')
+           THEN EXCLUDED.next_run_at
+           ELSE importer_lite_tasks.next_run_at
+         END,
          updated_at = now()`, [
             input.workId,
             `work:${input.workId}`,

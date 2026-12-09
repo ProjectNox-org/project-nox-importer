@@ -377,6 +377,24 @@ export class ImporterLiteRuntime {
   // Reserve 3 permits (2 for background V7 discovery + 1 for NEW_WORK onboarding)
   // so background V7 tasks can never starve a newly created work's onboarding pass.
   private readonly crossSourceMetadataGate = new AsyncSemaphore(8, 'lite_cross_source_metadata');
+  private readonly onboardingComplementaryAsyncGate = new AsyncSemaphore(2, 'lite_onboarding_complementary_async');
+  private readonly pendingOnboardingComplementaryQueue: Array<{
+    workId: string;
+    originSource: string;
+    title: string;
+    slug: string;
+    aliases: string[];
+    author?: string;
+    artist?: string;
+    synopsis?: string;
+    kind?: string;
+    year?: number;
+    priorityMissingCore: boolean;
+    initialNotFoundAliasOnly: Array<'mangadex' | 'mangafire' | 'mangaball'>;
+    ageRating?: number | null;
+    isAdult18: boolean;
+  }> = [];
+  private readonly pendingOnboardingComplementaryWorkIds = new Set<string>();
   private readonly crossSourceDiscoveryLaneGate = new AsyncSemaphore(4, 'lite_cross_source_discovery_lane');
   private readonly blockedRecoveryDiscoveryGate = new AsyncSemaphore(4, 'lite_blocked_recovery_discovery');
   private sourceMetadataPoolWaitStartedAt = 0;
@@ -2021,18 +2039,18 @@ export class ImporterLiteRuntime {
       const slightMajor = Math.max(4, targetSize - slightMinor);
       const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
       if (sampleCount >= 15) {
-        if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 13)
-          || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 13.0)) {
+        if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 12)
+          || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 10.0)) {
           return { normal: minor, adult: major };
         }
-        if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 12.0) {
+        if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 10.5) {
           return { normal: slightMinor, adult: slightMajor };
         }
-        if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 13)
-          || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 13.0)) {
+        if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 12)
+          || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 10.0)) {
           return { normal: major, adult: minor };
         }
-        if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 12.0) {
+        if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 10.5) {
           return { normal: slightMajor, adult: slightMinor };
         }
       }
@@ -2045,7 +2063,7 @@ export class ImporterLiteRuntime {
     ]);
     this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({
       targetSize,
-      maxPerSource: 2,
+      maxPerSource: targetSize >= 24 ? 3 : 2,
       sourceTiers,
       categoryCaps,
     })
@@ -3663,6 +3681,129 @@ export class ImporterLiteRuntime {
     }
   }
 
+  private scheduleAsyncOnboardingComplementaryEnrichment(item: {
+    workId: string;
+    originSource: string;
+    title: string;
+    slug: string;
+    aliases: string[];
+    author?: string;
+    artist?: string;
+    synopsis?: string;
+    kind?: string;
+    year?: number;
+    priorityMissingCore: boolean;
+    initialNotFoundAliasOnly: Array<'mangadex' | 'mangafire' | 'mangaball'>;
+    ageRating?: number | null;
+    isAdult18: boolean;
+  }): void {
+    const workIds = (this as any).pendingOnboardingComplementaryWorkIds ??= new Set<string>();
+    const queue = (this as any).pendingOnboardingComplementaryQueue ??= [];
+    if (!item.workId || workIds.has(item.workId)) return;
+    if (queue.length >= 32) {
+      if (!item.priorityMissingCore) return;
+      const dropIdx = queue.findIndex((entry: { priorityMissingCore: boolean }) => !entry.priorityMissingCore);
+      if (dropIdx < 0) return;
+      const [dropped] = queue.splice(dropIdx, 1);
+      if (dropped?.workId) workIds.delete(dropped.workId);
+    }
+    workIds.add(item.workId);
+    if (item.priorityMissingCore) {
+      const insertIdx = queue.findIndex((entry: { priorityMissingCore: boolean }) => !entry.priorityMissingCore);
+      if (insertIdx >= 0) queue.splice(insertIdx, 0, item);
+      else queue.push(item);
+    } else {
+      queue.push(item);
+    }
+    if (process.env.NODE_ENV !== 'test' || (this as any).enableAsyncOnboardingComplementaryInTest) {
+      void this.drainAsyncOnboardingComplementaryEnrichment();
+    }
+  }
+
+  private async drainAsyncOnboardingComplementaryEnrichment(): Promise<void> {
+    const workIds = (this as any).pendingOnboardingComplementaryWorkIds ??= new Set<string>();
+    const queue = (this as any).pendingOnboardingComplementaryQueue ??= [];
+    const gate: AsyncSemaphore = (this as any).onboardingComplementaryAsyncGate
+      ??= new AsyncSemaphore(2, 'lite_onboarding_complementary_async');
+    if (!gate.tryAcquire()) return;
+    try {
+      while (queue.length > 0) {
+        if (
+          this.stopped
+          || this.manualProtectiveStop?.active
+          || Date.now() < (this.sitePausedUntil || 0)
+          || this.lastSiteProbe?.state === 'PAUSED'
+          || this.shouldPauseLowPriorityMetadata()
+          || ((this.pool?.waitingCount || 0) > 4)
+        ) {
+          break;
+        }
+        const item = queue.shift();
+        if (!item) break;
+        workIds.delete(item.workId);
+        const outcome = await withTimeout(
+          this.enrichNewWorkFromComplementarySources({
+            workId: item.workId,
+            originSource: item.originSource,
+            title: item.title,
+            slug: item.slug,
+            aliases: [...item.aliases],
+            author: item.author,
+            artist: item.artist,
+            synopsis: item.synopsis,
+            kind: item.kind,
+            year: item.year,
+            concurrency: item.isAdult18 ? 3 : 4,
+            allowFallbackDetailProbe: true,
+          }),
+          10_000,
+          'ONBOARDING_COMPLEMENTARY_TIMEOUT',
+        ).catch((error: any) => {
+          this.logger.warn('Async onboarding complementary cross-source pass failed; leaving V7 fallback', {
+            workId: item.workId, source: item.originSource, error: error?.message,
+          });
+          return null;
+        });
+        if (!outcome || outcome.busy) continue;
+        if (typeof (this.queue as any)?.recordOnboardingCrossSourceDiscovery === 'function') {
+          await (this.queue as any).recordOnboardingCrossSourceDiscovery({
+            workId: item.workId,
+            originSource: item.originSource,
+            busy: outcome.busy,
+            incomplete: outcome.incomplete,
+            attemptedSources: outcome.attemptedSources,
+            deferredSources: outcome.deferredSources,
+            attached: outcome.attached,
+            sourceProbes: outcome.sourceProbes,
+          }).catch(() => {});
+        }
+        if (outcome.attached.length > 0 && typeof (this.queue as any)?.enrollConfirmedP0Mappings === 'function') {
+          await (this.queue as any).enrollConfirmedP0Mappings(item.workId, outcome.attached).catch(() => {});
+          const p1Tasks: EnqueueLiteTask[] = outcome.attached.map((att) => ({
+            taskType: 'CATALOG',
+            workId: item.workId,
+            workKey: `work:${item.workId}`,
+            priority: 'P1',
+            idempotencyKey: `lite:catalog:${att.source}:${att.sourceWorkId}`,
+            payload: {
+              source: att.source,
+              sourceWorkId: att.sourceWorkId,
+              metadataCrossSourceP1Discovery: true,
+            },
+          }));
+          await this.queue.enqueueMany(p1Tasks).catch(() => {});
+          await this.queue.wakeCatalogBlocked(item.workId, `work:${item.workId}`).catch(() => {});
+        }
+        const addedAliases = outcome.attached.reduce((sum, entry) => sum + (entry.aliasesAdded || 0), 0);
+        if ((addedAliases > 0 || (outcome.discoveredAliases?.length || 0) > 0) && item.initialNotFoundAliasOnly.length > 0) {
+          this.triggerAsyncAliasOnlyEnrichment(item.workId);
+        }
+      }
+    } finally {
+      gate.release();
+    }
+  }
+
   private hasSustainedSourceMetadataPoolPressure(): boolean {
     const waiters = this.sourceMetadataPool.waitingCount;
     if (waiters <= 0) {
@@ -4078,6 +4219,9 @@ export class ImporterLiteRuntime {
           if (trackedClaimTaskId) {
             this.inFlightClaimSourceByTaskId.delete(trackedClaimTaskId);
           }
+          if (task) {
+            this.emptyTierClaimMemo?.clear();
+          }
           if (activeCategory) this.getCategoryBalancer().releaseActive(activeCategory);
           if (admissionAcquired) this.chapterAdmissionGate.release();
         }
@@ -4277,7 +4421,7 @@ export class ImporterLiteRuntime {
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
           const memo = memoMap.get(memoKey);
           const nowMs = Date.now();
-          const memoTtlMs = requireP1A ? 800 : 500;
+          const memoTtlMs = requireP1A ? 1200 : 900;
           if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
             return null;
           }
@@ -4296,24 +4440,17 @@ export class ImporterLiteRuntime {
           return null;
         };
 
-        // Keep P1-A strictly ahead of P1-B within each category, and exhaust fair-unsaturated sources across
-        // preferred/opposite categories before relaxing to hardExcluded caps. When preferredCat is <12/min
-        // in the last 60s, relax fairMaxChapters->maxChapters for P1-A before spilling workers to otherCat.
-        const prefUrgentLag = typeof balancer.countInWindow === 'function'
-          ? balancer.countInWindow(preferredCat, 60_000) < 15
-          : false;
+        // Keep P1-A strictly ahead of P1-B within each category, always exhausting hard-cap P1-A
+        // capacity in preferredCat before admitting P1-B, and only spilling to otherCat afterward.
         task = await tryClaimCategoryTier(preferredCat, true, false);
-        if (!task && prefUrgentLag && hardExcludedForMemo.length < excludedSources.length) {
+        if (!task && hardExcludedForMemo.length < excludedSources.length) {
           task = await tryClaimCategoryTier(preferredCat, true, true);
         }
         if (!task) task = await tryClaimCategoryTier(preferredCat, false, false);
         if (!task) task = await tryClaimCategoryTier(otherCat, true, false);
         if (!task) task = await tryClaimCategoryTier(otherCat, false, false);
         if (!task && hardExcludedForMemo.length < excludedSources.length) {
-          if (!prefUrgentLag) {
-            task = await tryClaimCategoryTier(preferredCat, true, true);
-          }
-          if (!task) task = await tryClaimCategoryTier(preferredCat, false, true);
+          task = await tryClaimCategoryTier(preferredCat, false, true);
           if (!task) task = await tryClaimCategoryTier(otherCat, true, true);
           if (!task) task = await tryClaimCategoryTier(otherCat, false, true);
         }
@@ -5447,10 +5584,18 @@ export class ImporterLiteRuntime {
           this.triggerAsyncAliasOnlyEnrichment(resolved.workId);
         }
 
+        const sanitizedOriginSynopsis = sanitizeSynopsis(snapshot.details.synopsis) || undefined;
+        const missingOriginCoreMetadata = !sanitizedOriginSynopsis || onboardingAliases.length === 0;
+        const isAdult18 = snapshot.details.contentRating === 'ADULT_18' || snapshotRatingCls.decision === 'CONFIRMED_ADULT_18';
+        const chapterCap = Math.max(8, this.chapterAdmissionGate?.capacity || this.chapterWorkerCapacity || 12);
+        const inlineChapterThreshold = missingOriginCoreMetadata
+          ? Math.max(10, Math.floor(chapterCap * 0.8))
+          : Math.max(8, Math.floor(chapterCap * 0.65));
+        const memoryPausedForComplementary = this.shouldPauseLowPriorityMetadata();
         const deferAdultComplementaryToV7 =
-          snapshot.details.contentRating === 'ADULT_18'
-          || this.shouldPauseLowPriorityMetadata()
-          || this.chapterAdmissionGate.active >= 6;
+          memoryPausedForComplementary
+          || (!missingOriginCoreMetadata && isAdult18)
+          || (this.chapterAdmissionGate?.active || 0) >= inlineChapterThreshold;
         const complementaryOutcome = deferAdultComplementaryToV7
           ? {
               busy: true,
@@ -5466,7 +5611,8 @@ export class ImporterLiteRuntime {
               this.enrichNewWorkFromComplementarySources({
                 workId: resolved.workId, originSource: source, title: snapshot.details.title, slug: snapshot.details.slug,
                 aliases: onboardingAliases, author: snapshot.details.author, artist: snapshot.details.artist,
-                synopsis: sanitizeSynopsis(snapshot.details.synopsis) || undefined, kind: snapshot.details.kind, year: snapshot.details.year,
+                synopsis: sanitizedOriginSynopsis, kind: snapshot.details.kind, year: snapshot.details.year,
+                concurrency: isAdult18 ? 3 : undefined,
                 allowFallbackDetailProbe: true,
               }),
               10_000,
@@ -5501,6 +5647,25 @@ export class ImporterLiteRuntime {
             this.logger.warn('Failed to persist onboarding cross-source V7 record', {
               workId: resolved.workId, error: error?.message,
             });
+          });
+        }
+
+        if (deferAdultComplementaryToV7 && !memoryPausedForComplementary) {
+          this.scheduleAsyncOnboardingComplementaryEnrichment({
+            workId: resolved.workId,
+            originSource: source,
+            title: snapshot.details.title,
+            slug: snapshot.details.slug,
+            aliases: [...onboardingAliases],
+            author: snapshot.details.author,
+            artist: snapshot.details.artist,
+            synopsis: sanitizedOriginSynopsis,
+            kind: snapshot.details.kind,
+            year: snapshot.details.year,
+            priorityMissingCore: missingOriginCoreMetadata,
+            initialNotFoundAliasOnly,
+            ageRating: snapshotRatingCls.decision === 'UNKNOWN' ? (snapshot.details.ageRating ?? null) : snapshotRatingCls.ageRating,
+            isAdult18,
           });
         }
 
