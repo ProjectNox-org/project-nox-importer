@@ -4548,11 +4548,13 @@ export class ImporterLiteRuntime {
           // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
           const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);
           if (claimed) return claimed;
-          memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
-          if (useHardExcluded) {
-            // Hard exclusions are a subset of soft exclusions: if hard-excluded returned null,
-            // soft-excluded cannot return anything either until a hard-excluded source frees up.
-            memoMap.set(`${cat}:${requireP1A ? 'A' : 'B'}:S`, { at: nowMs, focusSig, exclSet });
+          if (exclSet.size > 0) {
+            memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
+            if (useHardExcluded) {
+              // Hard exclusions are a subset of soft exclusions: if hard-excluded returned null,
+              // soft-excluded cannot return anything either until a hard-excluded source frees up.
+              memoMap.set(`${cat}:${requireP1A ? 'A' : 'B'}:S`, { at: nowMs, focusSig, exclSet });
+            }
           }
           if (memoMap.size > 32) {
             const oldestKey = memoMap.keys().next().value;
@@ -4594,7 +4596,7 @@ export class ImporterLiteRuntime {
               excludedSources: hardExcludedForMemo,
               chaptersOnly: true,
             });
-            if (!task) {
+            if (!task && anyExclSet.size > 0) {
               memoMap.set('ANY:ANY:H', { at: anyNowMs, focusSig, exclSet: anyExclSet });
             }
           }
