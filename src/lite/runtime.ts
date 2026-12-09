@@ -4510,7 +4510,8 @@ export class ImporterLiteRuntime {
           const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
           const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
           const reserveAdultMixed =
-            cat === 'NORMAL'
+            !useHardExcluded
+            && cat === 'NORMAL'
             && a5mRate < 8.5
             && n5mRate >= 8.5
             && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
@@ -4521,8 +4522,8 @@ export class ImporterLiteRuntime {
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
           const memo = memoMap.get(memoKey);
           const nowMs = Date.now();
-          const memoTtlMs = requireP1A ? 1500 : 1200;
-          const isSupersetOfMemoExcl = memo
+          const memoTtlMs = requireP1A ? 350 : 250;
+          const isSupersetOfMemoExcl = memo && memo.exclSet.size > 0
             ? [...memo.exclSet].every((s) => exclSet.has(s))
             : false;
           if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs && isSupersetOfMemoExcl) {
@@ -4535,11 +4536,13 @@ export class ImporterLiteRuntime {
           // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
           const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);
           if (claimed) return claimed;
-          memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
-          if (useHardExcluded) {
-            // Hard exclusions are a subset of soft exclusions: if hard-excluded returned null,
-            // soft-excluded cannot return anything either until a hard-excluded source frees up.
-            memoMap.set(`${cat}:${requireP1A ? 'A' : 'B'}:S`, { at: nowMs, focusSig, exclSet });
+          if (exclSet.size > 0) {
+            memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
+            if (useHardExcluded) {
+              // Hard exclusions are a subset of soft exclusions: if hard-excluded returned null,
+              // soft-excluded cannot return anything either until a hard-excluded source frees up.
+              memoMap.set(`${cat}:${requireP1A ? 'A' : 'B'}:S`, { at: nowMs, focusSig, exclSet });
+            }
           }
           if (memoMap.size > 32) {
             const oldestKey = memoMap.keys().next().value;
@@ -4561,6 +4564,27 @@ export class ImporterLiteRuntime {
           task = await tryClaimCategoryTier(preferredCat, false, true);
           if (!task) task = await tryClaimCategoryTier(otherCat, true, true);
           if (!task) task = await tryClaimCategoryTier(otherCat, false, true);
+        }
+        if (!task) {
+          const anyExclSet = new Set(hardExcludedForMemo);
+          const anyMemo = memoMap.get('ANY:ANY:H');
+          const anyNowMs = Date.now();
+          const anySuperset = anyMemo && anyMemo.exclSet.size > 0
+            ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
+            : false;
+          if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 250 && anySuperset)) {
+            activeExcluded = hardExcludedForMemo;
+            task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+              focusWorkKeys: effectiveFocusKeys,
+              preferFocus: false,
+              strictFocus: false,
+              excludedSources: hardExcludedForMemo,
+              chaptersOnly: true,
+            });
+            if (!task && anyExclSet.size > 0) {
+              memoMap.set('ANY:ANY:H', { at: anyNowMs, focusSig, exclSet: anyExclSet });
+            }
+          }
         }
         if (!task && hasP1APools) {
           // Throttled refresh (>=8s guard in refreshP1FocusGroupNow prevents tight-loop PG storms).

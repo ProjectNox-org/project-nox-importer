@@ -680,18 +680,20 @@ export class LiteExecutor {
   }
 
   private applyWorkConservingExpansion(source: string, baseCap: number): number {
-    if (this.performanceTracker && this.performanceTracker.getTier(source) === 'SLOW') {
+    const isSlow = this.performanceTracker?.getTier(source) === 'SLOW';
+    if (isSlow && (this.effectiveChapterAdmissionCap < 8 || this.performanceTracker?.isSeverelyFailing?.(source))) {
       return baseCap;
     }
     const sourceLimits = SOURCE_CONCURRENCY_LIMITS[source];
     const configured = sourceLimits?.maxChapters ?? 2;
     const fairCap = Math.min(configured, sourceLimits?.fairMaxChapters ?? configured);
-    if (baseCap >= fairCap) return baseCap;
     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
     const idleWorkers = Math.max(0, this.effectiveChapterAdmissionCap - totalActive);
-    if (idleWorkers < 2) return baseCap;
+    if (idleWorkers < (isSlow ? 4 : 2)) return baseCap;
+    const effectiveMax = isSlow ? Math.min(fairCap, 2) : fairCap;
+    if (baseCap >= effectiveMax) return baseCap;
     // B-097: a expansão nunca passa do teto efetivo de admissão (uma fonte não tem mais assentos que o total).
-    return Math.min(fairCap, this.effectiveChapterAdmissionCap, baseCap + Math.min(3, idleWorkers - 1));
+    return Math.min(effectiveMax, this.effectiveChapterAdmissionCap, baseCap + Math.min(isSlow ? 1 : 3, idleWorkers - 1));
   }
 
   public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
