@@ -458,6 +458,7 @@ export class ImporterLiteRuntime {
     adaptiveHealthyStreak = 0;
     adaptiveAdmissionReason = 'operator-ceiling';
     lastMemoryAdaptiveCheckAt = 0;
+    lastMemoryPressureWarnAt = 0;
     lastLegacyBlockedRepairAt = 0;
     p0CoverageZeroStreak = 0;
     lastP0CoverageRefillAt = 0;
@@ -686,12 +687,13 @@ export class ImporterLiteRuntime {
         const siteLatencyMs = this.lastSiteProbe?.latencyMs ?? null;
         if (options?.memoryOnly) {
             if (memState === 'NORMAL'
-                && memSnap.rssMiB <= memNormalCeil - 40
-                && this.adaptiveAdmissionReason.startsWith('adaptive-memory-')
+                && memSnap.rssMiB <= memNormalCeil - 20
+                && (this.adaptiveAdmissionReason.startsWith('adaptive-memory-') || this.adaptiveAdmissionReason === 'adaptive-step-up')
                 && this.lastSiteProbe?.state !== 'PAUSED'
                 && (siteLatencyMs === null || siteLatencyMs <= 3_800)
                 && current < ceiling) {
-                const steppedUp = Math.min(ceiling, current + 1);
+                const step = memSnap.rssMiB <= memNormalCeil - 40 ? 2 : 1;
+                const steppedUp = Math.min(ceiling, current + step);
                 this.adaptiveChapterAdmissionCap = steppedUp;
                 this.adaptiveAdmissionReason = steppedUp === ceiling ? 'adaptive-restored-ceiling' : 'adaptive-memory-recover';
                 this.applyEffectiveChapterAdmissionCap(steppedUp, this.adaptiveAdmissionReason, current);
@@ -766,11 +768,16 @@ export class ImporterLiteRuntime {
         // watermark must not freeze aliases/tags forever. Reduced mode keeps one
         // fetch/merge lane; critical mode accepts no new metadata work.
         this.sourceMetadataLaneGate?.setCapacity(snapshot.state === 'NORMAL' && this.metadataTurboMode?.enabled ? 6 : 1);
-        if (snapshot.state !== before) {
-            const log = snapshot.state === 'NORMAL' ? this.logger.info.bind(this.logger) : this.logger.warn.bind(this.logger);
-            log('Adjusted Lite page admission for memory pressure', snapshot);
-        }
         const now = Date.now();
+        if (snapshot.state !== before) {
+            if (snapshot.state === 'NORMAL') {
+                this.logger.info('Adjusted Lite page admission for memory pressure', snapshot);
+            }
+            else if (snapshot.state === 'CRITICAL' || !this.lastMemoryPressureWarnAt || now - this.lastMemoryPressureWarnAt >= 30_000) {
+                this.lastMemoryPressureWarnAt = now;
+                this.logger.warn('Adjusted Lite page admission for memory pressure', snapshot);
+            }
+        }
         if (typeof this.updateAdaptiveAdmissionControl === 'function'
             && (snapshot.state !== before || now - (this.lastMemoryAdaptiveCheckAt || 0) >= 2_000)) {
             this.lastMemoryAdaptiveCheckAt = now;

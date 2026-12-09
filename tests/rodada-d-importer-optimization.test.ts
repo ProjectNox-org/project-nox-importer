@@ -975,6 +975,35 @@ describe('Rodada D Importer Optimization Regressions', () => {
       nowSpy.mockReturnValue(16_000);
       runtime.refreshMemoryPressure(); // 3 -> 2 (memHardFloor)
       expect(runtime.chapterAdmissionGate.capacity).toBe(2);
+
+      // Recovery must not lock out when reason transitioned to adaptive-step-up,
+      // and REDUCED WARN logs must be throttled to 30s.
+      memSpy.mockReturnValue({
+        rss: 820 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+      } as NodeJS.MemoryUsage);
+      nowSpy.mockReturnValue(20_000);
+      runtime.refreshMemoryPressure(); // CRITICAL -> REDUCED (first REDUCED warn)
+      expect(runtime.logger.warn).toHaveBeenCalledTimes(1);
+
+      memSpy.mockReturnValue({
+        rss: 640 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+      } as NodeJS.MemoryUsage);
+      runtime.adaptiveChapterAdmissionCap = 6;
+      runtime.adaptiveAdmissionReason = 'adaptive-step-up';
+      runtime.applyEffectiveChapterAdmissionCap(6, 'adaptive-step-up', 2);
+
+      nowSpy.mockReturnValue(22_000);
+      runtime.refreshMemoryPressure(); // REDUCED -> NORMAL, 6 -> 8 (+2 at rss <= normalRssMiB - 40)
+      expect(runtime.chapterAdmissionGate.capacity).toBe(8);
+      expect(runtime.adaptiveAdmissionReason).toBe('adaptive-memory-recover');
+
+      // Second REDUCED transition within 30s must NOT emit another WARN
+      memSpy.mockReturnValue({
+        rss: 820 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+      } as NodeJS.MemoryUsage);
+      nowSpy.mockReturnValue(25_000);
+      runtime.refreshMemoryPressure();
+      expect(runtime.logger.warn).toHaveBeenCalledTimes(1);
     } finally {
       memSpy.mockRestore();
       nowSpy.mockRestore();
