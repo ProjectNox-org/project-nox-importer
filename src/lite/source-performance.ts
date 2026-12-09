@@ -217,12 +217,12 @@ export class SourcePerformanceTracker {
         state.ewmaChapterMs < 85_000 &&
         normalizedChapterMs <= 65_000 &&
         state.ewmaPageMs < 5_000 &&
-        state.ewmaSuccessRate >= 0.90;
+        state.ewmaSuccessRate >= 0.75;
       const stillSlow = !sustainedFastRecovery && (
         state.ewmaPageMs >= 6_000 ||
         (state.pageLatencySamples.length >= 8 && p95Ms >= 13_500 && state.ewmaPageMs >= 3_800) ||
         (state.sampleChapters >= 2 && (normalizedChapterMs >= 95_000 || state.ewmaChapterMs >= 110_000)) ||
-        state.ewmaSuccessRate < 0.84
+        state.ewmaSuccessRate < 0.74
       );
       if (stillSlow) return 'SLOW';
     } else {
@@ -273,6 +273,31 @@ export class SourcePerformanceTracker {
     if (tier === 'FAST') return 3.0;
     if (tier === 'NORMAL') return 1.0;
     return 0.35;
+  }
+
+  getTrackedSources(): string[] {
+    return [...this.states.keys()];
+  }
+
+  /**
+   * Returns true when a source has repeated recent failures and very low chapter success rate,
+   * so focus cohort selection and slow-pool budget avoid pinning dead/broken sources.
+   */
+  isSeverelyFailing(source: string, minSamples = 5, maxSuccessRate = 0.20): boolean {
+    if (!source) return false;
+    const state = this.states.get(source);
+    if (!state) return false;
+    return (state.sampleChapters + state.sampleFailures) >= minSamples && state.ewmaSuccessRate <= maxSuccessRate;
+  }
+
+  getFailingSources(minSamples = 5, maxSuccessRate = 0.20): string[] {
+    const out: string[] = [];
+    for (const [source, state] of this.states) {
+      if ((state.sampleChapters + state.sampleFailures) >= minSamples && state.ewmaSuccessRate <= maxSuccessRate) {
+        out.push(source);
+      }
+    }
+    return out;
   }
 
   getTierMap(sources?: Iterable<string>): Map<string, SourceSpeedTier> {

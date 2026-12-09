@@ -245,6 +245,32 @@ export async function runDeterministicAutoRecoveryCycle(db, refreshReadyWorks, o
             for (const r of closedObsoleteCatalog.rows)
                 touchedWorkKeys.push(r.work_key);
         }
+        // Strategy 1b: Block dead retried P0 chapter tasks (>=2 attempts on permanent/defect reasons)
+        // so stale 404/403/invalid-manifest P0 backlog does not bury readyP0FreshDue.
+        const deadP0Blocked = await client.query(`
+      WITH dead_p0 AS (
+        SELECT id, work_key
+        FROM importer_lite_tasks
+        WHERE priority = 0
+          AND state = 'READY'
+          AND task_type = 'IMPORT_CHAPTER'
+          AND attempts >= 2
+          AND reason ~ '^(?:PAGE_HTTP_404|PAGE_HTTP_403|INVALID_PAGE_MANIFEST|PAGE_NON_IMAGE_RESPONSE)'
+        ORDER BY updated_at ASC
+        LIMIT 200
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE importer_lite_tasks t
+         SET state = 'BLOCKED',
+             lease_owner = NULL,
+             lease_until = NULL,
+             updated_at = now()
+        FROM dead_p0
+       WHERE t.id = dead_p0.id
+      RETURNING dead_p0.work_key
+    `).catch(() => ({ rows: [] }));
+        for (const r of deadP0Blocked.rows)
+            touchedWorkKeys.push(r.work_key);
         // Strategy 2: Heal sources stuck on single-work -novel 403s OR whose cooldown already expired
         const healedNovel = await client.query(`
       UPDATE importer_lite_source_health

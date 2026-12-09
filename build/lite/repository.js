@@ -598,7 +598,7 @@ export class LiteRepository {
             })();
             const coverageVersion = replay.rows[0]?.value === 'complete' ? METADATA_ALIAS_COVERAGE_V5_VERSION : 3;
             const isCoverageV5 = coverageVersion === METADATA_ALIAS_COVERAGE_V5_VERSION;
-            const defaultProbeLimit = isCoverageV5 ? SOURCE_METADATA_SOURCE_PROBE_LIMIT : 8;
+            const defaultProbeLimit = isCoverageV5 ? Math.max(12, SOURCE_METADATA_SOURCE_PROBE_LIMIT) : 8;
             const probeLimit = Math.max(1, Math.min(defaultProbeLimit, sourceProbeLimit ?? defaultProbeLimit));
             const ceiling = Math.max(1, Math.min(isCoverageV5 ? (isTurbo ? 48 : 8) : 2, maxPending));
             const sourceTaskPrefix = `lite:metadata:source:v${coverageVersion}:`;
@@ -1842,6 +1842,201 @@ export class LiteRepository {
         return task;
     }
     /**
+     * Claims one fresh (attempts=0) due P0 chapter/publish task so dead retried
+     * P0 backlog can never bury newly released chapters.
+     */
+    async claimFreshP0Chapter(workerId, leaseSeconds, excludedSources) {
+        const lease = `${Math.max(30, leaseSeconds)} seconds`;
+        const excluded = excludedSources?.length ? excludedSources : null;
+        const result = await this.db.query(`WITH candidate AS (
+         SELECT t.id,
+                (
+                  SELECT cs.source
+                  FROM public.importer_lite_chapter_sources cs
+                  JOIN public.importer_sources s ON s.id = cs.source
+                  LEFT JOIN public.importer_lite_source_health sh ON sh.source = cs.source
+                  WHERE cs.work_id = t.work_id
+                    AND cs.canonical_chapter_key = t.chapter_key
+                    AND cs.confirmed = true
+                    AND COALESCE(cs.has_chapter, true) = true
+                    AND s.enabled = true
+                    AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                    AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                    AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                    AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                    AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+                    AND COALESCE(sh.consecutive_failures, 0) < 4
+                    AND ($3::text[] IS NULL OR NOT (cs.source = ANY($3::text[])))
+                  ORDER BY cs.source_rank ASC, cs.source ASC
+                  LIMIT 1
+                ) AS resolved_source
+         FROM public.importer_lite_tasks t
+         JOIN public.works w ON w.id = t.work_id
+         JOIN public.media cov ON cov.id = w.cover_id
+         WHERE t.priority = 0
+           AND t.state = 'READY'
+           AND t.monitoring = false
+           AND t.attempts = 0
+           AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+           AND t.next_run_at <= now()
+           AND NULLIF(btrim(w.title), '') IS NOT NULL
+           AND NULLIF(btrim(w.slug), '') IS NOT NULL
+           AND cov.storage_ready = true
+           AND cov.bytes >= 1500
+           AND NOT EXISTS (
+             SELECT 1 FROM public.importer_lite_tasks r
+             WHERE r.work_key = t.work_key
+               AND r.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+               AND r.state = 'RUNNING'
+               AND (r.lease_until IS NULL OR r.lease_until > now())
+           )
+           AND (
+             t.task_type <> 'IMPORT_CHAPTER'
+             OR EXISTS (
+               SELECT 1
+               FROM public.importer_lite_chapter_sources cs
+               JOIN public.importer_sources s ON s.id = cs.source
+               LEFT JOIN public.importer_lite_source_health sh ON sh.source = cs.source
+               WHERE cs.work_id = t.work_id
+                 AND cs.canonical_chapter_key = t.chapter_key
+                 AND cs.confirmed = true
+                 AND COALESCE(cs.has_chapter, true) = true
+                 AND s.enabled = true
+                 AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                 AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                 AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                 AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                 AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+                 AND COALESCE(sh.consecutive_failures, 0) < 4
+                 AND ($3::text[] IS NULL OR NOT (cs.source = ANY($3::text[])))
+             )
+           )
+         ORDER BY t.next_run_at ASC, t.created_at ASC, t.id ASC
+         LIMIT 1
+         FOR UPDATE OF t SKIP LOCKED
+       ), claimed AS (
+         UPDATE public.importer_lite_tasks t
+         SET state = 'RUNNING',
+             lease_owner = $1,
+             lease_until = now() + $2::interval,
+             attempts = t.attempts + 1,
+             checkpoint = CASE
+               WHEN c.resolved_source IS NOT NULL
+                 THEN COALESCE(t.checkpoint, '{}'::jsonb) || jsonb_build_object('selectedSource', c.resolved_source)
+               ELSE t.checkpoint
+             END,
+             updated_at = now()
+         FROM candidate c
+         WHERE t.id = c.id
+         RETURNING t.*
+       )
+       SELECT * FROM claimed`, [workerId, lease, excluded]).catch(() => ({ rows: [] }));
+        return result.rows[0] ? asTask(result.rows[0]) : null;
+    }
+    /**
+     * Claims one bounded P2 (priority=3) chapter/publish task so P2 backlog
+     * maintains continuous non-starving progress without preempting P0/STAFF/P1.
+     */
+    async claimP2PacedChapter(workerId, leaseSeconds, excludedSources) {
+        const lease = `${Math.max(30, leaseSeconds)} seconds`;
+        const excluded = excludedSources?.length ? excludedSources : null;
+        const result = await this.db.query(`WITH candidate AS (
+         SELECT t.id,
+                (
+                  SELECT cs.source
+                  FROM public.importer_lite_chapter_sources cs
+                  JOIN public.importer_sources s ON s.id = cs.source
+                  LEFT JOIN public.importer_lite_source_health sh ON sh.source = cs.source
+                  WHERE cs.work_id = t.work_id
+                    AND cs.canonical_chapter_key = t.chapter_key
+                    AND cs.confirmed = true
+                    AND COALESCE(cs.has_chapter, true) = true
+                    AND s.enabled = true
+                    AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                    AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                    AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                    AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED', 'RATE_LIMITED')
+                    AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+                    AND COALESCE(sh.consecutive_failures, 0) < 3
+                    AND ($3::text[] IS NULL OR NOT (cs.source = ANY($3::text[])))
+                  ORDER BY cs.source_rank ASC, cs.source ASC
+                  LIMIT 1
+                ) AS resolved_source
+         FROM public.importer_lite_ready_works rw
+         JOIN public.importer_lite_tasks t
+           ON t.work_key = rw.work_key
+          AND t.priority = 3
+          AND t.state = 'READY'
+          AND t.monitoring = false
+          AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+          AND t.next_run_at <= now()
+         JOIN public.works w ON w.id = t.work_id
+         JOIN public.media cov ON cov.id = w.cover_id
+         WHERE rw.priority = 3
+           AND rw.operation_rank <= 1
+           AND rw.next_run_at <= now()
+           AND NULLIF(btrim(w.title), '') IS NOT NULL
+           AND NULLIF(btrim(w.slug), '') IS NOT NULL
+           AND cov.storage_ready = true
+           AND cov.bytes >= 1500
+           AND NOT EXISTS (
+             SELECT 1 FROM public.importer_lite_tasks r
+             WHERE r.work_key = t.work_key
+               AND r.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+               AND r.state = 'RUNNING'
+               AND (r.lease_until IS NULL OR r.lease_until > now())
+           )
+           AND (
+             t.task_type <> 'IMPORT_CHAPTER'
+             OR EXISTS (
+               SELECT 1
+               FROM public.importer_lite_chapter_sources cs
+               JOIN public.importer_sources s ON s.id = cs.source
+               LEFT JOIN public.importer_lite_source_health sh ON sh.source = cs.source
+               WHERE cs.work_id = t.work_id
+                 AND cs.canonical_chapter_key = t.chapter_key
+                 AND cs.confirmed = true
+                 AND COALESCE(cs.has_chapter, true) = true
+                 AND s.enabled = true
+                 AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
+                 AND COALESCE(s.chapter_ingestion_enabled, true) = true
+                 AND (s.cooldown_until IS NULL OR s.cooldown_until <= now())
+                 AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED', 'RATE_LIMITED')
+                 AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now())
+                 AND COALESCE(sh.consecutive_failures, 0) < 3
+                 AND ($3::text[] IS NULL OR NOT (cs.source = ANY($3::text[])))
+             )
+           )
+         ORDER BY rw.operation_rank ASC, rw.last_claimed_at ASC NULLS FIRST, t.created_at ASC, t.id ASC
+         LIMIT 1
+         FOR UPDATE OF t SKIP LOCKED
+       ), claimed AS (
+         UPDATE public.importer_lite_tasks t
+         SET state = 'RUNNING',
+             lease_owner = $1,
+             lease_until = now() + $2::interval,
+             attempts = t.attempts + 1,
+             checkpoint = CASE
+               WHEN c.resolved_source IS NOT NULL
+                 THEN COALESCE(t.checkpoint, '{}'::jsonb) || jsonb_build_object('selectedSource', c.resolved_source)
+               ELSE t.checkpoint
+             END,
+             updated_at = now()
+         FROM candidate c
+         WHERE t.id = c.id
+         RETURNING t.*
+       ), touch_rw AS (
+         UPDATE public.importer_lite_ready_works rw
+         SET last_claimed_at = now(),
+             next_run_at = now() + interval '5 seconds',
+             updated_at = now()
+         FROM claimed cl
+         WHERE rw.work_key = cl.work_key
+       )
+       SELECT * FROM claimed`, [workerId, lease, excluded]).catch(() => ({ rows: [] }));
+        return result.rows[0] ? asTask(result.rows[0]) : null;
+    }
+    /**
      * Transitions QUEUED/ACTIVE/RETRYING staff requests to IMPORTING when a STAFF
      * task is claimed by any worker, without throwing on non-critical DB noise.
      */
@@ -1991,11 +2186,15 @@ export class LiteRepository {
         const maxPerSource = Math.max(2, Math.min(16, Math.floor(options.maxPerSource || 6)));
         const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 36)));
         const sourceTiers = options.sourceTiers;
+        const failingSources = options.failingSources;
         const maxFastPerSource = (options.maxPerSource !== undefined && options.maxPerSource <= 3)
             ? Math.min(3, Math.max(maxPerSource, 3))
             : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
         const maxSlowPerSource = Math.min(maxPerSource, 1);
-        const maxTotalSlowInFocus = Math.max(4, Math.floor(desiredSize * 0.4));
+        const adultFocusWeighted = Boolean(options.categoryCaps && options.categoryCaps.adult > options.categoryCaps.normal);
+        const maxTotalSlowInFocus = adultFocusWeighted
+            ? Math.max(6, Math.floor(desiredSize * 0.55))
+            : Math.max(4, Math.floor(desiredSize * 0.4));
         const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['manhastro', 'mrtenzus']);
         const degradedSources = new Set();
         const maxForSource = (source) => {
@@ -2459,8 +2658,19 @@ export class LiteRepository {
             const healthyList = Array.isArray(row.healthy_runnable_sources)
                 ? row.healthy_runnable_sources.map((item) => String(item || '')).filter(Boolean)
                 : [];
-            const isDegraded = hasHealthyColumn && runnableList.length > 0 && healthyList.length === 0;
-            const effectivePool = healthyList.length > 0 ? healthyList : runnableList;
+            const nonFailingHealthy = failingSources?.size
+                ? healthyList.filter((s) => !failingSources.has(s))
+                : healthyList;
+            const nonFailingRunnable = failingSources?.size
+                ? runnableList.filter((s) => !failingSources.has(s))
+                : runnableList;
+            const isDegraded = (hasHealthyColumn && runnableList.length > 0 && healthyList.length === 0)
+                || (Boolean(failingSources?.size) && runnableList.length > 0 && nonFailingRunnable.length === 0);
+            const effectivePool = nonFailingHealthy.length > 0
+                ? nonFailingHealthy
+                : nonFailingRunnable.length > 0
+                    ? nonFailingRunnable
+                    : (healthyList.length > 0 ? healthyList : runnableList);
             const runnableSource = effectivePool.length > 0
                 ? [...effectivePool].sort((a, b) => speedRankFor(a) - speedRankFor(b))[0]
                 : null;
@@ -2595,7 +2805,18 @@ export class LiteRepository {
         //    preventing one category (e.g. 10 GENERAL works) from locking the other out at 0/10.
         const rawRetentionOrder = [...new Set([...dbPinnedWorkKeys, ...this.p1FocusWorkKeys])];
         const prioritizeAdultMixed = adultCohortCap > normalCohortCap;
-        const retentionOrder = rawRetentionOrder;
+        const prioritizeNormalMixed = normalCohortCap > adultCohortCap;
+        const retentionOrder = prioritizeAdultMixed
+            ? [
+                ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
+                ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
+            ]
+            : prioritizeNormalMixed
+                ? [
+                    ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category !== 'ADULT_18'),
+                    ...rawRetentionOrder.filter((k) => candidateByKey.get(k)?.category === 'ADULT_18'),
+                ]
+                : rawRetentionOrder;
         const adultMixedPrioritySources = new Set(['mangaflix', 'manhastro', 'mangotoons', 'imperiodabritannia', 'cerisescans']);
         const retentionSourceSet = new Set(retentionOrder.map((k) => candidateByKey.get(k)?.source).filter((s) => Boolean(s)));
         const hasUnrepresentedHealthyCandidate = [...candidateByKey.values()].some((c) => !retentionSourceSet.has(c.source) && !c.isDegraded && !isSingleLaneOrSlowSource(c.source));
@@ -2640,6 +2861,9 @@ export class LiteRepository {
                 && [...candidateByKey.values()].some((c) => !selectedSet.has(c.workKey) && c.category === 'ADULT_18' && c.source === cand.source && !c.isDegraded)) {
                 continue;
             }
+            if (desiredSize >= 20 && cand.source === 'fleurblanche' && prevSrcCount >= (cand.category === 'NORMAL' ? 2 : 3)) {
+                continue;
+            }
             const prevIsSlow = isSingleLaneOrSlowSource(cand.source) || cand.isDegraded;
             if (prevIsSlow && prevSrcCount >= maxSlowPerSource && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
                 continue;
@@ -2673,6 +2897,10 @@ export class LiteRepository {
         const maxCohortSourceCeiling = (source, category) => {
             if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix'))
                 return Math.max(6, maxEmergencySourceCeiling);
+            if (desiredSize >= 20 && source === 'fleurblanche')
+                return category === 'NORMAL' ? 2 : 3;
+            if (desiredSize >= 20 && source === 'hipercool')
+                return 4;
             if (desiredSize >= 20 && source === 'manhastro')
                 return 4;
             if (desiredSize >= 20 && source === 'mrtenzus')
@@ -2948,7 +3176,9 @@ export class LiteRepository {
                         if (isEmergencyPass && sourceConcurrencyCap !== undefined && sourceConcurrencyCap <= 1 && chosenSourceCount >= 2) {
                             return false;
                         }
-                        const isCappedSlowishFocus = (chosen.source === 'manhastro' && chosenSourceCount >= 3)
+                        const isCappedSlowishFocus = (desiredSize >= 20 && chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'NORMAL' ? 2 : 3))
+                            || (desiredSize >= 20 && chosen.source === 'hipercool' && chosenSourceCount >= 3)
+                            || (chosen.source === 'manhastro' && chosenSourceCount >= 3)
                             || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
                             || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
                             || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
@@ -2958,7 +3188,9 @@ export class LiteRepository {
                         const adultDeficitEmergency = isEmergencyPass
                             && chosen.category === 'ADULT_18'
                             && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap;
-                        if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
+                        if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'fleurblanche' && chosenSourceCount >= 3)
+                            || (chosen.source === 'hipercool' && chosenSourceCount >= 4)
+                            || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
                             || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
                             || (chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST' && chosenSourceCount >= 2)
                             || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
@@ -3070,13 +3302,17 @@ export class LiteRepository {
                                 const configuredMax = SOURCE_CONCURRENCY_LIMITS[effSrc]?.maxChapters;
                                 const srcCap = effSrc === 'unattributed'
                                     ? 2
-                                    : effSrc === 'manhastro'
-                                        ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 6) : 3)
-                                        : effSrc === 'mrtenzus'
-                                            ? 1
-                                            : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
-                                                ? 2
-                                                : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
+                                    : effSrc === 'fleurblanche' && desiredSize >= 20
+                                        ? 3
+                                        : effSrc === 'hipercool' && desiredSize >= 20
+                                            ? 4
+                                            : effSrc === 'manhastro'
+                                                ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 6) : 3)
+                                                : effSrc === 'mrtenzus'
+                                                    ? 1
+                                                    : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
+                                                        ? 2
+                                                        : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
                                 if ((sourceCounts.get(effSrc) || 0) >= srcCap)
                                     continue;
                                 chosen.source = effSrc;

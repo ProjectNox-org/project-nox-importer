@@ -105,6 +105,7 @@ export declare class LiteExecutor {
     private effectiveChapterAdmissionCap;
     private performanceTracker;
     private readonly slowBackgroundGate;
+    private readonly recentlyYieldedSources;
     constructor(db: Pool, queue: LiteRepository, registry: SourceRegistry, storage: StorageProvider, importerUserId: string, downloads: AsyncSemaphore, perChapterPageConcurrency?: number, bufferedPages?: AsyncSemaphore, sourceRateLimiter?: HostRateLimiter, chapterWorkerCapacity?: number, onRouteSelected?: ((taskId: string, source: string) => void) | undefined, pageBytes?: PageByteBudget, chapterManifestTimeoutMs?: number, refreshFairDemandOnSourceBurst?: (() => Promise<void>) | undefined, pageAdmissionTimeoutMs?: number, pageTransferTimeoutMs?: number);
     private onTierChanged?;
     private onChapterPublished?;
@@ -150,6 +151,7 @@ export declare class LiteExecutor {
         receipts: UploadBatchSnapshot;
     };
     private hasPrimaryAlternative;
+    private hasUnsaturatedPrimaryAlternative;
     private computeSlowPoolBudget;
     private sourceCapacity;
     private baseSourceCapacity;
