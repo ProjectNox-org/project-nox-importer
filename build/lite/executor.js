@@ -121,6 +121,16 @@ function sourceFailure(error) {
 function isSourceFailure(error) {
     return Boolean(error?.sourceFailure);
 }
+/**
+ * Local Sharp lane saturation and RSS pressure guards are worker-side capacity
+ * protections, never upstream source defects. Keeping them distinct prevents
+ * healthy sources (e.g. manhastro, covenscan) from entering cooldown when a
+ * container throttles native libvips work.
+ */
+function isLocalMediaBackpressureError(error) {
+    const message = String(error?.message || error || '');
+    return /^(?:WEBP_|IMAGE_NORMALIZE_TIMEOUT|RSS_PRESSURE_)/.test(message);
+}
 function hostFor(url) {
     try {
         return new URL(url).host;
@@ -1945,6 +1955,9 @@ export class LiteExecutor {
                                     const reason = admissionController.signal.reason;
                                     throw reason instanceof PageAdmissionTimeoutError ? reason : new PageAdmissionTimeoutError();
                                 }
+                                if (isLocalMediaBackpressureError(error)) {
+                                    throw error;
+                                }
                                 throw sourceFailure(error);
                             }
                             finally {
@@ -2124,6 +2137,9 @@ export class LiteExecutor {
                 }
                 catch (error) {
                     lastError = error;
+                    if (isLocalMediaBackpressureError(error)) {
+                        break;
+                    }
                     if (!failedSourcesList.includes(route.source)) {
                         failedSourcesList.push(route.source);
                     }
@@ -2193,21 +2209,31 @@ export class LiteExecutor {
                 clearInterval(leaseHeartbeat);
         }
         const message = String(lastError?.message || 'IMPORT_FAILED');
-        const permanent = /CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|UPLOAD_OUTCOME_UNKNOWN|access denied \(LICENSED\)/.test(message)
-            || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE)/.test(message) && task.attempts >= 2);
+        const localMediaBackpressure = isLocalMediaBackpressureError(lastError);
+        const permanent = !localMediaBackpressure
+            && (/CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|UPLOAD_OUTCOME_UNKNOWN|access denied \(LICENSED\)/.test(message)
+                || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE)/.test(message) && task.attempts >= 2));
         const retryAfter = Number(lastError?.retryAfter || lastError?.parameters?.retry_after || 0);
         const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
-        const finalState = permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT';
-        const nextRunAtDate = permanent ? undefined : new Date(Date.now() + (retryAfter > 0
-            ? (retryAfter + 2) * 1_000
-            : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts))));
+        const finalState = permanent
+            || (!localMediaBackpressure && task.attempts >= task.maxAttempts)
+            || (localMediaBackpressure && task.attempts >= task.maxAttempts + 3)
+            ? 'BLOCKED'
+            : 'RETRY_WAIT';
+        const nextRunAtDate = finalState === 'BLOCKED'
+            ? undefined
+            : new Date(Date.now() + (localMediaBackpressure
+                ? 10_000
+                : retryAfter > 0
+                    ? (retryAfter + 2) * 1_000
+                    : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts))));
         await this.queue.finish(task, workerId, {
             state: finalState, reason: message.slice(0, 500),
             nextRunAt: nextRunAtDate,
-            ...(lastAttemptedSource || failedSourcesList.length > 0
+            ...((!localMediaBackpressure && lastAttemptedSource) || failedSourcesList.length > 0
                 ? {
                     checkpoint: {
-                        ...(lastAttemptedSource ? { lastFailedSource: lastAttemptedSource } : {}),
+                        ...(!localMediaBackpressure && lastAttemptedSource ? { lastFailedSource: lastAttemptedSource } : {}),
                         ...(failedSourcesList.length > 0 ? { failedSources: failedSourcesList.slice(-12) } : {}),
                         ...(is429Like && lastAttemptedSource
                             ? {

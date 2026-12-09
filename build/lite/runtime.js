@@ -4272,15 +4272,33 @@ export class ImporterLiteRuntime {
                 task = await this.queue.claimFreshP0Chapter(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, excludedSources);
             }
             const p2ChapterIntervalMs = this.getP2ChapterPacedIntervalMs();
+            const gate = this.chapterAdmissionGate;
+            const canAdmitP2Chapter = !gate
+                ? false
+                : claimGateHeld
+                    ? (typeof gate.active === 'number' && typeof gate.capacity === 'number'
+                        ? gate.active <= gate.capacity
+                        : true)
+                    : Number(gate.available ?? 0) >= 1;
             if (!task
                 && p2ChapterIntervalMs > 0
                 && !this.p2ChapterPacedInFlight
                 && (this.lastP2ChapterPacedAt === 0 || Date.now() - this.lastP2ChapterPacedAt >= p2ChapterIntervalMs)
-                && this.chapterAdmissionGate.available >= 1
+                && canAdmitP2Chapter
                 && !this.shouldPauseLowPriorityMetadata()
                 && typeof this.queue.claimP2PacedChapter === 'function') {
-                this.lastP2ChapterPacedAt = Date.now();
                 task = await this.queue.claimP2PacedChapter(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, excludedSources);
+                if (!task && excludedSources.length > 0 && typeof this.executor.getHardSaturatedSources === 'function') {
+                    const hardExcluded = this.executor.getHardSaturatedSources(liveCounts);
+                    if (hardExcluded.length < excludedSources.length) {
+                        task = await this.queue.claimP2PacedChapter(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, hardExcluded);
+                    }
+                }
+                // Only consume the full paced interval when a P2 chapter was actually claimed;
+                // otherwise back off briefly (3s) so transient exclusion/contention does not freeze P2.
+                this.lastP2ChapterPacedAt = task
+                    ? Date.now()
+                    : Date.now() - Math.max(0, p2ChapterIntervalMs - 3_000);
             }
             if (task) {
                 // Fresh P0 or paced P2 turn succeeded cleanly.
@@ -4783,6 +4801,105 @@ export class ImporterLiteRuntime {
             },
         };
     }
+    /**
+     * Discloud truncates single stdout lines above ~30 KiB, turning operational
+     * heartbeat JSON into BAD_JSON. Keep the DB-persisted payload intact while
+     * bounding the logged copy strictly below ~14 KiB.
+     */
+    compactHeartbeatLogPayload(payload, maxJsonBytes = 14_000) {
+        if (Buffer.byteLength(JSON.stringify(payload), 'utf8') <= maxJsonBytes) {
+            return payload;
+        }
+        const summarizeMapTop = (obj, limit = 8) => {
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj))
+                return null;
+            const entries = Object.entries(obj);
+            return {
+                totalKeys: entries.length,
+                sample: Object.fromEntries(entries.slice(0, limit)),
+            };
+        };
+        const p1Focus = payload.p1FocusGroup && typeof payload.p1FocusGroup === 'object'
+            ? payload.p1FocusGroup
+            : null;
+        const sf = payload.sourceFairness && typeof payload.sourceFairness === 'object'
+            ? payload.sourceFairness
+            : null;
+        const liv = payload.liveness && typeof payload.liveness === 'object'
+            ? payload.liveness
+            : null;
+        const pl = payload.pipeline && typeof payload.pipeline === 'object'
+            ? payload.pipeline
+            : null;
+        const compact = {
+            ...payload,
+            compactedForLog: true,
+            ...(p1Focus ? {
+                p1FocusGroup: {
+                    targetSize: p1Focus.targetSize,
+                    focusWorkCount: p1Focus.focusWorkCount,
+                    normalFocusPoolSize: p1Focus.normalFocusPoolSize,
+                    adultFocusPoolSize: p1Focus.adultFocusPoolSize,
+                    p1AGapPoolSizeNormal: p1Focus.p1AGapPoolSizeNormal,
+                    p1AGapPoolSizeAdult: p1Focus.p1AGapPoolSizeAdult,
+                    p1BEmptyPoolSizeNormal: p1Focus.p1BEmptyPoolSizeNormal,
+                    p1BEmptyPoolSizeAdult: p1Focus.p1BEmptyPoolSizeAdult,
+                    focusSourcesCount: p1Focus.focusSources && typeof p1Focus.focusSources === 'object'
+                        ? Object.keys(p1Focus.focusSources).length
+                        : 0,
+                    lifecycle: p1Focus.lifecycle,
+                },
+            } : {}),
+            ...(sf ? {
+                sourceFairness: {
+                    effectiveChapterAdmissionCap: sf.effectiveChapterAdmissionCap,
+                    readySourcesCount: Array.isArray(sf.readySources) ? sf.readySources.length : sf.count,
+                    burst: summarizeMapTop(sf.burst, 6),
+                    sourcePerformance: summarizeMapTop(sf.sourcePerformance, 8),
+                },
+            } : {}),
+            ...(payload.sourceRate && typeof payload.sourceRate === 'object' ? {
+                sourceRate: summarizeMapTop(payload.sourceRate, 8),
+            } : {}),
+            ...(liv ? {
+                liveness: {
+                    rssMb: liv.rssMb,
+                    heapUsedMb: liv.heapUsedMb,
+                    memoryPressure: liv.memoryPressure,
+                    workersCount: Array.isArray(liv.workers) ? liv.workers.length : undefined,
+                },
+            } : {}),
+            ...(pl ? {
+                pipeline: {
+                    limits: pl.limits,
+                    downloads: pl.downloads,
+                    telegram: pl.telegram,
+                    pageByteBudget: pl.pageByteBudget,
+                    uploadBatches: pl.uploadBatches,
+                },
+            } : {}),
+        };
+        if (Buffer.byteLength(JSON.stringify(compact), 'utf8') <= maxJsonBytes) {
+            return compact;
+        }
+        const minimal = {
+            runtime: payload.runtime,
+            runtimeInstanceId: payload.runtimeInstanceId,
+            runtimeFingerprint: payload.runtimeFingerprint,
+            leader: payload.leader,
+            snapshotDeferred: payload.snapshotDeferred,
+            adaptiveAdmission: payload.adaptiveAdmission,
+            memoryPressure: payload.memoryPressure,
+            memoryMiB: payload.memoryMiB,
+            categoryThroughput: payload.categoryThroughput,
+            p2NewWorkPolicy: payload.p2NewWorkPolicy,
+            ysql: payload.ysql,
+            site: payload.site,
+            observedAt: payload.observedAt,
+            compactedForLog: true,
+        };
+        return minimal;
+    }
     async emitOperationalSnapshotOnce() {
         this.heartbeatStartedAt = new Date().toISOString();
         const liveness = this.livenessSnapshot();
@@ -4903,7 +5020,7 @@ export class ImporterLiteRuntime {
                 site: this.lastSiteProbe,
                 observedAt: new Date().toISOString(),
             };
-            this.logger.info('Lite operational heartbeat deferred', deferred);
+            this.logger.info('Lite operational heartbeat deferred', this.compactHeartbeatLogPayload(deferred));
             await this.pool.query(`INSERT INTO settings(key,value) VALUES('importer_heartbeat',$1)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [JSON.stringify(deferred)]);
             this.heartbeatCompletedAt = new Date().toISOString();
@@ -5036,7 +5153,7 @@ export class ImporterLiteRuntime {
             liveness,
             site: this.lastSiteProbe,
         };
-        this.logger.info('Lite operational progress', snapshot);
+        this.logger.info('Lite operational progress', this.compactHeartbeatLogPayload(snapshot));
         // A compact durable marker makes a native deploy auditable even when its
         // dashboard only exposes a rolling log window. It is diagnostic state,
         // never an authority for leadership or task eligibility.

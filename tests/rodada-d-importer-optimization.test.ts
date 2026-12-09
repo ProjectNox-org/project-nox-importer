@@ -13,8 +13,9 @@ import {
   isTinyNonComicPageDimension,
 } from '../src/lite/executor.js';
 import { HentaiHomeAdapter } from '../src/sources/hentaihome/hentaihome-adapter.js';
+import { UniversoHentaiAdapter } from '../src/sources/universohentai/universohentai-adapter.js';
 import { FenixProjectAdapter } from '../src/sources/fenixproject/fenixproject-adapter.js';
-import { LiteMemoryPressureGuard } from '../src/lite/memory-pressure.js';
+import { detectContainerRamMiB, LiteMemoryPressureGuard } from '../src/lite/memory-pressure.js';
 import { PageByteBudget } from '../src/lite/page-byte-budget.js';
 import { normalizePageImageBeforeInspect, optimizePageToWebp } from '../src/storage/webp-optimizer.js';
 import sharp from 'sharp';
@@ -28,6 +29,8 @@ import { SourcePerformanceTracker } from '../src/lite/source-performance.js';
 import { computeAdaptiveFailurePatch, computeSuccessTransition } from '../src/lite/adaptive-health.js';
 import { LiteRepository } from '../src/lite/repository.js';
 import { ImporterLiteRuntime } from '../src/lite/runtime.js';
+import { NON_RECOVERABLE_REASONS, runDeterministicAutoRecoveryCycle } from '../src/lite/error-recovery.js';
+import { DeduplicationEngine } from '../src/core/deduplication.js';
 import type { Pool } from 'pg';
 import type { LiteTask } from '../src/lite/repository.js';
 import type { SourceRegistry } from '../src/sources/registry.js';
@@ -1268,5 +1271,506 @@ describe('Rodada D Importer Optimization Regressions', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('compactHeartbeatLogPayload keeps oversized deferred heartbeats under 14 KiB while preserving runtimeFingerprint', () => {
+    const mockPool = { query: vi.fn().mockResolvedValue({ rows: [] }), connect: vi.fn() } as unknown as Pool;
+    const rt = new ImporterLiteRuntime(
+      mockPool,
+      {} as any,
+      {} as SourceRegistry,
+      {} as StorageProvider,
+      {
+        IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009',
+        WORKER_ID: 'test-worker',
+        DOWNLOAD_INFLIGHT_CONCURRENCY: 16,
+        BUFFERED_PAGE_CONCURRENCY: 32,
+        LITE_CHAPTER_WORKERS: 24,
+        MAX_CONCURRENT_CHAPTERS: 24,
+        TESTED_CONCURRENCY_CEILING: 24,
+        BATCH_PAGE_DOWNLOAD_CONCURRENCY: 10,
+        SOURCE_OPERATION_TIMEOUT_MS: 30_000,
+        TELEGRAM_MEDIA_CONCURRENCY: 10,
+        UPLOAD_RATE_LIMIT_BYTES_PER_SEC: 10_000_000,
+        QUEUE_LEASE_DURATION_SECONDS: 180,
+      } as any,
+    );
+    const hugeSources = Object.fromEntries(
+      Array.from({ length: 70 }, (_, i) => [`source_${i}`, { state: 'HEALTHY', rps: 4, samples: Array(20).fill(123) }]),
+    );
+    const oversized = {
+      runtime: 'lite',
+      runtimeInstanceId: 'w@1',
+      runtimeFingerprint: { gitSha: 'fcdf8c1c', buildId: 'b1' },
+      leader: true,
+      snapshotDeferred: 'CHAPTER_BUSY',
+      p1FocusGroup: {
+        targetSize: 20,
+        focusWorkCount: 20,
+        focusWorkKeys: Array.from({ length: 50 }, (_, i) => `work:${i}`),
+        focusGenres: hugeSources,
+        focusSources: hugeSources,
+      },
+      sourceFairness: {
+        effectiveChapterAdmissionCap: 24,
+        readySources: Array.from({ length: 70 }, (_, i) => `src_${i}`),
+        burst: hugeSources,
+        sourcePerformance: hugeSources,
+      },
+      sourceRate: hugeSources,
+      liveness: {
+        rssMb: 619,
+        heapUsedMb: 90,
+        workers: Array.from({ length: 24 }, (_, i) => ({ workerId: `w-${i}`, stage: 'DOWNLOAD', detail: 'x'.repeat(200) })),
+      },
+      observedAt: new Date().toISOString(),
+    };
+    expect(Buffer.byteLength(JSON.stringify(oversized), 'utf8')).toBeGreaterThan(30_000);
+    const compacted = rt.compactHeartbeatLogPayload(oversized);
+    expect(Buffer.byteLength(JSON.stringify(compacted), 'utf8')).toBeLessThanOrEqual(14_000);
+    expect(compacted.compactedForLog).toBe(true);
+    expect(compacted.runtimeFingerprint).toEqual({ gitSha: 'fcdf8c1c', buildId: 'b1' });
+  });
+
+  it('claimNext allows paced P2 chapter admission when claimGateHeld uses the last chapter permit and retries softly on null', async () => {
+    const claimP2PacedChapter = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'p2-task-1', taskType: 'IMPORT_CHAPTER', priority: 'P2', payload: {} });
+    const mockPool = { query: vi.fn().mockResolvedValue({ rows: [] }), connect: vi.fn() } as unknown as Pool;
+    const rt = new ImporterLiteRuntime(
+      mockPool,
+      {} as any,
+      {} as SourceRegistry,
+      {} as StorageProvider,
+      {
+        IMPORTER_USER_ID: '00000000-0000-4000-8000-000000000009',
+        WORKER_ID: 'test-worker',
+        DOWNLOAD_INFLIGHT_CONCURRENCY: 8,
+        BUFFERED_PAGE_CONCURRENCY: 16,
+        LITE_CHAPTER_WORKERS: 2,
+        MAX_CONCURRENT_CHAPTERS: 2,
+        TESTED_CONCURRENCY_CEILING: 2,
+        BATCH_PAGE_DOWNLOAD_CONCURRENCY: 4,
+        SOURCE_OPERATION_TIMEOUT_MS: 30_000,
+        TELEGRAM_MEDIA_CONCURRENCY: 4,
+        UPLOAD_RATE_LIMIT_BYTES_PER_SEC: 10_000_000,
+        QUEUE_LEASE_DURATION_SECONDS: 180,
+      } as any,
+    );
+    vi.stubEnv('V3_P2_CHAPTER_PACED_INTERVAL_MS', '25000');
+    try {
+      (rt as any).isRuntimeLeader = true;
+      (rt as any).manualProtectiveStop = { active: false, reason: null, checkedAt: new Date().toISOString() };
+      (rt as any).queue = {
+        claimFreshP0Chapter: vi.fn().mockResolvedValue(null),
+        claimP2PacedChapter,
+        claim: vi.fn().mockResolvedValue(null),
+        getP1FocusWorkKeys: () => [],
+      };
+      // Simulate all 2 permits held by active workers (available === 0, active === capacity)
+      await (rt as any).chapterAdmissionGate.acquire();
+      await (rt as any).chapterAdmissionGate.acquire();
+      expect((rt as any).chapterAdmissionGate.available).toBe(0);
+
+      const first = await (rt as any).claimNext('w-1', true);
+      expect(first).toBeNull();
+      expect(claimP2PacedChapter).toHaveBeenCalledTimes(1);
+      // Should schedule a short 3s retry backoff rather than consuming the full 25s interval
+      const elapsedAfterNull = Date.now() - (rt as any).lastP2ChapterPacedAt;
+      expect(elapsedAfterNull).toBeGreaterThanOrEqual(21_000);
+
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_500);
+      const second = await (rt as any).claimNext('w-1', true);
+      expect(second?.id).toBe('p2-task-1');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('WpGalleryAdapter logs transient timeouts as WARN, extracts fallback synopsis/aliases, and UniversoHentaiAdapter blocks offsite anchors', async () => {
+    const uh = new UniversoHentaiAdapter();
+    expect((uh as any).preferLargestSrcset).toBe(true);
+    expect((uh as any).filterOffsiteAnchorImages).toBe(true);
+
+    const warnSpy = vi.spyOn((uh as any).logger, 'warn');
+    const errorSpy = vi.spyOn((uh as any).logger, 'error');
+    const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    (uh as any).transport = vi.fn().mockRejectedValue(timeoutErr);
+    await expect(uh.fetchWorkSnapshot('999')).rejects.toThrow(/timeout/i);
+    expect(warnSpy).toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    const hh = new HentaiHomeAdapter(undefined, (async () => new Response(JSON.stringify({
+      id: 42,
+      slug: 'visita-inesperada-da-prima',
+      link: 'https://www.hentaihome.net/visita-inesperada-da-prima/',
+      title: { rendered: 'Visita Inesperada da Prima [PT-BR]' },
+      excerpt: { rendered: '' },
+      content: { rendered: '<img src="https://cdn.hentaihome.net/p1.jpg" />' },
+      _embedded: {
+        'wp:term': [[{ name: 'Incesto' }, { name: 'Colorido' }]],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as any);
+    const snap = await hh.fetchWorkSnapshot('42');
+    expect(snap.details.synopsis).toContain('Visita Inesperada da Prima');
+    expect(snap.details.synopsis).toContain('Incesto');
+    expect((snap.details.alternativeTitles || []).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('LiteMemoryPressureGuard respects explicit 1448 MiB budget and keeps 619 MiB in NORMAL state', () => {
+    vi.stubEnv('DISCLOUD_RAM_MB', '1448');
+    try {
+      const containerRam = detectContainerRamMiB();
+      expect(containerRam).toBe(1448);
+      const guard = new LiteMemoryPressureGuard(
+        new AsyncSemaphore(24, 'mem_1448_pages'),
+        new PageByteBudget(128 * 1024 * 1024),
+        24,
+        128 * 1024 * 1024,
+        containerRam,
+      );
+      const snap = guard.sample({
+        rss: 619 * 1024 * 1024,
+        heapUsed: 90 * 1024 * 1024,
+        heapTotal: 140 * 1024 * 1024,
+        external: 12 * 1024 * 1024,
+        arrayBuffers: 8 * 1024 * 1024,
+      });
+      expect(snap.state).toBe('NORMAL');
+      expect(snap.pauseLowPriorityMetadata).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('isolates local Sharp/RSS backpressure from source health cooldowns and schedules clean RETRY_WAIT', async () => {
+    const query = vi.fn(async () => ({ rows: [] }));
+    const repo = new LiteRepository({ query } as unknown as Pool, { query } as unknown as Pool);
+    await repo.recordSourceFailure('manhastro', new Error('WEBP_HEAVY_SLOT_QUEUE_SATURATED'));
+    await repo.recordSourceFailure('manhastro', new Error('RSS_PRESSURE_NORMALIZE_SKIPPED'));
+    await repo.recordSourceFailure('covenscan', new Error('IMAGE_NORMALIZE_TIMEOUT'));
+    expect(query).not.toHaveBeenCalled();
+
+    const finish = vi.fn(async () => {});
+    const recordSourceFailure = vi.fn(async () => {});
+    const fakeQueue = {
+      loadChapterRoutesAndState: vi.fn(async () => ({
+        routes: [
+          {
+            source: 'manhastro',
+            sourceChapterId: 'ch-1',
+            sourceRank: 1,
+            confirmed: true,
+            hasChapter: true,
+            sourceEnabled: true,
+            sourceChapterIngestionEnabled: true,
+            language: 'und',
+            edition: 'default',
+          },
+          {
+            source: 'animy',
+            sourceChapterId: 'ch-2',
+            sourceRank: 2,
+            confirmed: true,
+            hasChapter: true,
+            sourceEnabled: true,
+            sourceChapterIngestionEnabled: true,
+            language: 'und',
+            edition: 'default',
+          },
+        ],
+        legacy: null,
+        hasUploadReceipts: false,
+      })),
+      uploadReceipts: vi.fn(async () => new Map()),
+      renewLease: vi.fn(async () => true),
+      checkpoint: vi.fn(async () => true),
+      recordSourceFailure,
+      finish,
+    } as unknown as LiteRepository;
+    const fakeRegistry = {
+      get: vi.fn(() => ({
+        fetchChapterPages: vi.fn(async () => ['https://cdn.example.com/1.png']),
+      })),
+    } as unknown as SourceRegistry;
+    const executor = new LiteExecutor(
+      {
+        query: vi.fn(async (sql: string) => {
+          if (sql.includes('FROM importer_lite_chapter_sources')) {
+            return {
+              rows: [
+                {
+                  source: 'manhastro',
+                  source_work_id: 'w-1',
+                  source_chapter_id: 'ch-1',
+                  canonical_chapter_key: 'pt-br|default|chapter|1|-',
+                  work_id: 'work-bp-1',
+                  language: 'und',
+                  edition: 'default',
+                  source_rank: 1,
+                  confirmed: true,
+                  has_chapter: true,
+                  created_at: new Date(),
+                  health: 'HEALTHY',
+                  cooldown_until: null,
+                  enabled: true,
+                  status: 'ACTIVE',
+                  source_cooldown: null,
+                  chapter_ingestion_enabled: true,
+                  legacy_chapter_id: null,
+                  legacy_published_at: null,
+                  has_upload_receipts: false,
+                },
+                {
+                  source: 'animy',
+                  source_work_id: 'w-2',
+                  source_chapter_id: 'ch-2',
+                  canonical_chapter_key: 'pt-br|default|chapter|1|-',
+                  work_id: 'work-bp-1',
+                  language: 'und',
+                  edition: 'default',
+                  source_rank: 2,
+                  confirmed: true,
+                  has_chapter: true,
+                  created_at: new Date(),
+                  health: 'HEALTHY',
+                  cooldown_until: null,
+                  enabled: true,
+                  status: 'ACTIVE',
+                  source_cooldown: null,
+                  chapter_ingestion_enabled: true,
+                  legacy_chapter_id: null,
+                  legacy_published_at: null,
+                  has_upload_receipts: false,
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        }),
+      } as unknown as Pool,
+      fakeQueue,
+      fakeRegistry,
+      {} as StorageProvider,
+      '00000000-0000-4000-8000-000000000099',
+      new AsyncSemaphore(8, 'test-dl-bp'),
+      4,
+      new AsyncSemaphore(16, 'test-buf-bp'),
+      new HostRateLimiter(5),
+      8,
+    );
+
+    const origMem = process.memoryUsage;
+    const basePng = await sharp({
+      create: { width: 100, height: 100, channels: 3, background: { r: 200, g: 200, b: 200 } },
+    })
+      .png()
+      .toBuffer();
+    const oversizedUninspectable = Buffer.concat([basePng, Buffer.alloc(19_500_000, 0)]);
+
+    vi.spyOn(process, 'memoryUsage').mockImplementation((() => ({
+      rss: 950 * 1024 * 1024,
+      heapUsed: 150 * 1024 * 1024,
+      heapTotal: 220 * 1024 * 1024,
+      external: 12 * 1024 * 1024,
+      arrayBuffers: 8 * 1024 * 1024,
+    })) as typeof origMem);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(oversizedUninspectable, { status: 200 })));
+
+    try {
+      const task: LiteTask = {
+        id: 'task-bp-1',
+        taskType: 'IMPORT_CHAPTER',
+        workId: 'work-bp-1',
+        workKey: 'work:work-bp-1',
+        chapterKey: 'pt-br|default|chapter|1|-',
+        priority: 'P1',
+        state: 'RUNNING',
+        attempts: 3,
+        maxAttempts: 3,
+        payload: { displayNumber: '1' },
+        checkpoint: {},
+      };
+      await executor.importChapter(task, 'worker-bp-1');
+      expect(recordSourceFailure).not.toHaveBeenCalled();
+      expect(finish).toHaveBeenCalledTimes(1);
+      const finishArgs = (finish.mock.calls[0] as unknown as [unknown, unknown, { state: string; reason: string; checkpoint?: Record<string, unknown> }])[2];
+      expect(finishArgs.reason).toContain('RSS_PRESSURE_NORMALIZE_SKIPPED');
+      expect(finishArgs.state).toBe('RETRY_WAIT');
+      expect(finishArgs.checkpoint?.lastFailedSource).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('DeduplicationEngine avoids cross-connection pg_advisory_lock/unlock on pooled clients', async () => {
+    const sqlCalls: string[] = [];
+    const mockClient = {
+      sql: vi.fn(async (q: string) => {
+        sqlCalls.push(q);
+        return { rows: [] };
+      }),
+      from: (table: string) => {
+        const chain: any = {
+          select: () => chain,
+          insert: () => Promise.resolve({ error: null }),
+          upsert: () => chain,
+          eq: () => chain,
+          not: () => chain,
+          or: () => chain,
+          limit: () => chain,
+          overlaps: () => chain,
+          in: () => chain,
+          then: (resolve: (val: unknown) => unknown) => Promise.resolve({ data: [], error: null }).then(resolve),
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          single: () => Promise.resolve({ data: table === 'importer_work_mappings' ? { id: 'map-1' } : null, error: null }),
+        };
+        return chain;
+      },
+    };
+    const engine = new DeduplicationEngine(mockClient as any);
+    const res = await engine.resolveWork(
+      {
+        sourceWorkId: 'src-w-1',
+        title: 'Unique Advisory Lock Test Work',
+        slug: 'unique-advisory-lock-test-work',
+      },
+      'manhastro',
+    );
+    expect(res.status).toBe('NEW_WORK');
+    expect(sqlCalls.some((q) => q.includes('pg_advisory_lock') || q.includes('pg_advisory_unlock'))).toBe(false);
+  });
+
+  it('excludes placeholder, anti-scrape, and animated media blocks from orphan_drafts reopening loop', async () => {
+    expect(NON_RECOVERABLE_REASONS).toEqual(expect.arrayContaining([
+      'CHAPTER_OWNED_BY_OTHER_ORIGIN%',
+      'WORK_PROSE_NOVEL%',
+      'CHAPTER_CONTENT_INVALID_PLACEHOLDER%',
+      'CLIENT_SIDE_ANTI_SCRAPE_BLOCKED%',
+      'UNSUPPORTED_ANIMATED_MEDIA%',
+      '%LICENSED%',
+    ]));
+
+    const queries: Array<{ sql: string; params?: any[] }> = [];
+    const clientMock = {
+      query: vi.fn().mockImplementation(async (sql: string, params?: any[]) => {
+        queries.push({ sql, params });
+        if (sql.includes('importer_lite_tasks') && sql.includes("state = 'READY'") && sql.includes('count(*)::int AS cnt')) {
+          return { rows: [{ cnt: 0 }], rowCount: 1 };
+        }
+        if (sql.includes('remaining_eligible')) {
+          return { rows: [{ remaining_eligible: 0, external_waiting: 0, review_waiting: 0, next_eval: null }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+      release: vi.fn(),
+    };
+    const poolMock = {
+      connect: vi.fn().mockResolvedValue(clientMock),
+      query: clientMock.query,
+    };
+
+    const res = await runDeterministicAutoRecoveryCycle(poolMock as any, async () => {}, {
+      batchLimit: 50,
+      crossSourceLimit: 10,
+      runDeepMaintenance: true,
+    });
+
+    expect(res.requeuedOrphanDrafts).toBe(0);
+    const orphanQuery = queries.find((q) => q.sql.includes('WITH orphan_drafts AS'));
+    expect(orphanQuery).toBeDefined();
+    expect(orphanQuery!.sql).toContain('NOT LIKE ALL($3::text[])');
+    expect(orphanQuery!.sql).toContain("bt.state = 'BLOCKED'");
+    expect(orphanQuery!.sql).toContain('LIKE ANY($3::text[])');
+    expect(orphanQuery!.params?.[2]).toEqual([...NON_RECOVERABLE_REASONS]);
+  });
+
+  it('filters runnable frontier tasks before LIMIT in raw_adult_works and scales healthy nhentaibr during adult deficit', async () => {
+    const capturedSql: string[] = [];
+    const rows: any[] = [];
+    const normalSources = ['nexus', 'cerisescans', 'covenscan', 'taimumangas', 'animy', 'montetai'];
+    for (let i = 0; i < 18; i++) {
+      const id = `00000000-0000-4000-9100-${String(i).padStart(12, '0')}`;
+      const src = normalSources[i % normalSources.length];
+      rows.push({
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: 20,
+        oldest_task_at: '2026-12-09T10:00:00Z',
+        pub_chapter_count: 3,
+        runnable_sources: [src],
+        healthy_runnable_sources: [src],
+        has_recorded_routes: true,
+        work_kind: 'MANHWA',
+        content_rating: 'GENERAL',
+        age_rating: 0,
+        genres: ['action'],
+        views_total: 100,
+      });
+    }
+    for (let i = 0; i < 4; i++) {
+      const id = `00000000-0000-4000-9200-${String(i).padStart(12, '0')}`;
+      rows.push({
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: 10,
+        oldest_task_at: '2026-12-09T10:00:00Z',
+        pub_chapter_count: 2,
+        runnable_sources: ['manhastro'],
+        healthy_runnable_sources: [],
+        has_recorded_routes: true,
+        work_kind: 'MANHWA',
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        genres: ['hentai'],
+        views_total: 40,
+      });
+    }
+    for (let i = 0; i < 10; i++) {
+      const id = `00000000-0000-4000-9300-${String(i).padStart(12, '0')}`;
+      rows.push({
+        work_key: `work:${id}`,
+        work_id: id,
+        remaining_chapters: 1,
+        oldest_task_at: '2026-12-09T10:00:00Z',
+        pub_chapter_count: 0,
+        runnable_sources: ['nhentaibr'],
+        healthy_runnable_sources: ['nhentaibr'],
+        has_recorded_routes: true,
+        work_kind: 'DOUJINSHI',
+        content_rating: 'ADULT_18',
+        age_rating: 18,
+        genres: ['hentai'],
+        views_total: 80,
+      });
+    }
+
+    const dbMock = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        capturedSql.push(sql);
+        if (sql.includes('WITH current_focus_works AS')) return { rows };
+        return { rows: [] };
+      }),
+    };
+    const repo = new LiteRepository(dbMock as any, dbMock as any);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 36,
+      maxPerSource: 4,
+      categoryCaps: { normal: 18, adult: 18 },
+      sourceTiers: new Map([['nhentaibr', 'FAST']]),
+    });
+
+    const focusSql = capturedSql.find((s) => s.includes('raw_adult_works AS'));
+    expect(focusSql).toBeDefined();
+    const rawAdultSlice = focusSql!.slice(
+      focusSql!.indexOf('raw_adult_works AS'),
+      focusSql!.indexOf('candidate_adult_works AS'),
+    );
+    expect(rawAdultSlice).toContain('CROSS JOIN runnable_source_arr rsa');
+    expect(rawAdultSlice).toContain('rcs.source = ANY(rsa.arr)');
+
+    expect(snap.focusSources.nhentaibr || 0).toBeGreaterThanOrEqual(6);
+    expect(snap.focusSources.manhastro || 0).toBe(0);
   });
 });
