@@ -19,7 +19,26 @@ export const KNOWN_PLACEHOLDER_HASHES = new Set([
     '1c52c84ed88f6b813b2c6b3e34bca86ba9733c3756b3e3c0fec5f1595fb0b046', // Galax Scanlator Blog.png
     '630fe574d7755d943742a737532b4e03b1cf9e66ea9aa34bab8281f39d450818', // InstaHentai protetor.webp redirect guard
     '54a145674e74176d3e48cbb42669bbbcd0927ae9e2f1c48a030580957e494448', // Galax Scans redirect guard banner
+    '5e72f17844358eef908414ba258cf01cb81a51eed414d62beac7054b8543f1a9', // HentaiHome hentaihome.webp 300x58 header logo
 ]);
+/**
+ * Returns true if an individual page is a tiny icon/button/banner rather than a real comic page or webtoon strip slice.
+ * Webtoon horizontal strip slices (e.g. 800x34) and full strips (e.g. 760x15003) have max axis >= 500px and are preserved.
+ */
+export function isTinyNonComicPageDimension(width, height) {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0)
+        return true;
+    return Math.min(width, height) < 250 && Math.max(width, height) < 500;
+}
+/**
+ * Validates chapter-level page dimensions prior to storage/publication to reject 1-2 page thumbnail/banner/CTA chapters
+ * whose largest axis across every page is < 500px while preserving webtoon strips (>= 600px) and real short chapters (>= 500px).
+ */
+export function isLowPageCountTinyChapter(dimensions) {
+    if (dimensions.length === 0 || dimensions.length > 2)
+        return false;
+    return dimensions.every((d) => Math.max(d.width, d.height) < 500);
+}
 const withTimeout = async (operation, timeoutMs, code) => {
     let timer;
     try {
@@ -1746,256 +1765,264 @@ export class LiteExecutor {
                     dbPreparationMs = performance.now() - dbPreparationStartedAt;
                     let mediaIds;
                     const preHashes = new Array(urls.length);
+                    const preDimensions = new Array(urls.length);
+                    const heldReservations = new Array(urls.length).fill(null);
                     const mediaPipelineStartedAt = performance.now();
-                    try {
-                        mediaIds = await mapBounded(urls, this.getPageConcurrencyForSource(route.source, urls.length), async (url, index) => {
-                            const position = index + 1;
-                            const receipt = uploadReceipts.get(position);
-                            if (receipt?.state === 'PERSISTED' && receipt.storageReady === true && Number(receipt.bytes) > 0 &&
-                                String(receipt.mime || '').startsWith('image/') && receipt.mediaSha256 === receipt.sha256)
-                                return receipt.mediaId;
-                            if (receipt?.state === 'UNKNOWN')
-                                throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                            const host = hostFor(url);
-                            // A count permit owns only the active HTTP body/validation phase.
-                            // Reserve bounded room before taking the global request slot. A
-                            // provider can omit Content-Length (MangaFlix does in production),
-                            // and waiting for bytes after its headers had arrived previously
-                            // stranded global request permits on non-reading responses. The
-                            // one-MiB initial reservation is upgraded by readImageBody before
-                            // an oversized chunk is accepted, with the same 20-MiB terminal
-                            // headroom as the former header-first admission.
-                            // Do not spend the origin transfer timeout while this page is
-                            // waiting for our own rate, byte, body, or global-download gates.
-                            // Under a full media wave that made a healthy source look slow and
-                            // incorrectly degraded it after the shared queue delay.
-                            const admissionController = new AbortController();
-                            const admissionTimer = setTimeout(() => {
-                                admissionController.abort(new PageAdmissionTimeoutError());
-                            }, this.pageAdmissionTimeoutMs);
-                            let transferStarted = false;
-                            let pageBufferHeld = false;
-                            const releasePageBuffer = () => {
-                                if (!pageBufferHeld)
-                                    return;
-                                pageBufferHeld = false;
-                                this.bufferedPages.release();
-                            };
-                            // A holder keeps the pre-admitted reservation visible to the outer
-                            // cleanup through download, upload, and receipt persistence.
-                            const byteReservation = { value: null };
+                    const uploadAndPersistPage = async (position, bytes, image, sha256, releaseBytes) => {
+                        const reserved = await this.reservationBatcher.reserve({ taskId: task.id, pagePosition: position, sha256 });
+                        if (reserved.state === 'PERSISTED') {
+                            persistedDuringAttempt = true;
+                            releaseBytes();
+                            return reserved.mediaId;
+                        }
+                        if (reserved.state === 'UNKNOWN') {
+                            releaseBytes();
+                            throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                        }
+                        try {
+                            const uploadStartedAt = performance.now();
+                            telemetryCollector.trackActiveTelegramUpload(1);
+                            let providerKey;
                             try {
-                                let downloaded;
-                                try {
-                                    if (host) {
-                                        const rateLimitStartedAt = performance.now();
-                                        await this.sourceRateLimiter.acquire(host, admissionController.signal);
-                                        rateLimitWaitMs += performance.now() - rateLimitStartedAt;
-                                    }
-                                    const initialReservationBytes = unknownPageInitialReservationBytes(this.pageBytes.capacityBytes);
-                                    // In production, 99.5% of pages are <= 3.68 MiB (p50: 0.29 MiB, avg: 0.49 MiB).
-                                    // Reserving a 1 MiB virtual headroom ensures that unknown-length responses
-                                    // can stream safely while preventing virtual over-reservation from blocking
-                                    // concurrent page admissions.
-                                    const completionHeadroomBytes = Math.min(1 * 1024 * 1024, MAX_IMAGE_BODY_BYTES - initialReservationBytes);
-                                    const reservation = await this.pageBytes.reserve(initialReservationBytes, admissionController.signal, { completionHeadroomBytes });
-                                    byteReservation.value = reservation;
-                                    // A task awaiting page bytes owns neither a global HTTP slot
-                                    // nor a page-body count permit. Once admitted, the count gate
-                                    // still bounds active response bodies independently of uploads.
-                                    await this.bufferedPages.acquire(admissionController.signal);
-                                    pageBufferHeld = true;
-                                    downloaded = await this.downloads.runExclusive(async () => {
-                                        // The shared download permit is the boundary between local
-                                        // admission and the real origin operation.  Clear the local
-                                        // queue deadline before starting the source transfer timer.
-                                        admissionController.signal.throwIfAborted();
-                                        transferStarted = true;
-                                        clearTimeout(admissionTimer);
-                                        const transferSignal = AbortSignal.timeout(this.pageTransferTimeoutMs);
-                                        const startedAt = performance.now();
-                                        telemetryCollector.trackActiveDownload(1);
-                                        try {
-                                            const adapterHeaders = adapter.getImageHeaders
-                                                ? await withTimeout(Promise.resolve(adapter.getImageHeaders(url)), 8_000, 'IMAGE_HEADERS_TIMEOUT').catch(() => undefined)
-                                                : undefined;
-                                            const imageHeaders = {
-                                                Referer: adapter.baseUrl ? `${adapter.baseUrl}/` : (host ? `https://${host}/` : ''),
-                                                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-                                                Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-                                                'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
-                                                ...(adapterHeaders || {}),
-                                            };
-                                            const response = await fetch(url, { headers: imageHeaders, signal: transferSignal });
-                                            if (!response.ok) {
-                                                void response.body?.cancel().catch(() => { });
-                                                if (response.status === 429 && host)
-                                                    this.sourceRateLimiter.handle429(host, response.headers.get('retry-after'));
-                                                const error = sourceFailure(new Error(`PAGE_HTTP_${response.status}`));
-                                                error.retryAfter = Number(response.headers.get('retry-after') || 0);
-                                                throw error;
-                                            }
-                                            let pageBytes = await readImageBody(response, { signal: transferSignal, reservation, maxBytes: 40 * 1024 * 1024 });
-                                            reservation.completeBody(pageBytes.byteLength);
-                                            let image;
-                                            try {
-                                                image = inspectImage(pageBytes);
-                                            }
-                                            catch (inspectErr) {
-                                                const normalized = await withTimeout(normalizePageImageBeforeInspect(pageBytes), 20_000, 'IMAGE_NORMALIZE_TIMEOUT');
-                                                pageBytes = Buffer.from(normalized.bytes.buffer, normalized.bytes.byteOffset, normalized.bytes.byteLength);
-                                                image = normalized.info;
-                                            }
-                                            const bytes = pageBytes;
-                                            if (host)
-                                                this.sourceRateLimiter.recordSuccess(host);
-                                            const pageElapsedMs = performance.now() - startedAt;
-                                            telemetryCollector.recordImageDownload(route.source, pageElapsedMs, bytes.length);
-                                            if (this.performanceTracker?.recordPageDownload(route.source, pageElapsedMs, bytes.length)) {
-                                                this.recomputeSourceCapacities();
-                                                this.onTierChanged?.(route.source);
-                                            }
-                                            return { bytes, image };
-                                        }
-                                        finally {
-                                            pageDownloadDemandMs += performance.now() - startedAt;
-                                            telemetryCollector.trackActiveDownload(-1);
-                                        }
-                                    }, admissionController.signal);
-                                }
-                                catch (error) {
-                                    if (!transferStarted && admissionController.signal.aborted) {
-                                        const reason = admissionController.signal.reason;
-                                        throw reason instanceof PageAdmissionTimeoutError ? reason : new PageAdmissionTimeoutError();
-                                    }
-                                    throw sourceFailure(error);
-                                }
-                                finally {
-                                    clearTimeout(admissionTimer);
-                                }
-                                let { bytes, image } = downloaded;
-                                const preSha = calculateSha256(bytes);
-                                preHashes[index] = preSha;
-                                if (/protetor\.webp/i.test(url) || (urls.length <= 3 && KNOWN_PLACEHOLDER_HASHES.has(preSha))) {
-                                    throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
-                                }
-                                const filledHashes = preHashes.filter((h) => Boolean(h));
-                                if (filledHashes.length === urls.length) {
-                                    if (filledHashes.every((h) => KNOWN_PLACEHOLDER_HASHES.has(h))) {
-                                        throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
-                                    }
-                                    if (urls.length >= 4 && new Set(filledHashes).size === 1) {
-                                        throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:uniform_${preSha}`);
-                                    }
-                                }
-                                try {
-                                    const opt = await withTimeout(optimizePageToWebp(bytes, { pageCount: urls.length }), 15_000, 'WEBP_OPTIMIZE_TIMEOUT');
-                                    encodeDemandMs += opt.encodeMs;
-                                    bytes = opt.bytes;
-                                    image = opt.info;
-                                }
-                                catch {
-                                    // Preserve pre-validated bytes on timeout or minimal synthetic fixtures so pageBufferLimiter never deadlocks
-                                }
-                                totalBytes += bytes.byteLength;
-                                const sha256 = calculateSha256(bytes);
-                                // The page body has finished its only count-bound phase: HTTP
-                                // read and image validation.  It remains fully byte-reserved
-                                // until its receipt is durable, so a slow pre-upload intent
-                                // cannot raise retained media beyond PageByteBudget.  Releasing
-                                // the count permit here prevents a contended YSQL reservation
-                                // batch from idling unrelated page downloads behind a body that
-                                // is no longer being read.
-                                releasePageBuffer();
-                                const reserved = await this.reservationBatcher.reserve({ taskId: task.id, pagePosition: position, sha256 });
-                                if (reserved.state === 'PERSISTED') {
-                                    persistedDuringAttempt = true;
-                                    return reserved.mediaId;
-                                }
-                                if (reserved.state === 'UNKNOWN')
-                                    throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                                try {
-                                    const uploadStartedAt = performance.now();
-                                    telemetryCollector.trackActiveTelegramUpload(1);
-                                    let providerKey;
-                                    try {
-                                        const uploadSignal = AbortSignal.timeout(65_000);
-                                        providerKey = await this.storage.upload(bytes, image.mime, reserved.mediaId, chapterId, uploadSignal);
-                                        telemetryCollector.recordTelegramUpload(performance.now() - uploadStartedAt, bytes.length);
-                                    }
-                                    finally {
-                                        telegramUploadDemandMs += performance.now() - uploadStartedAt;
-                                        telemetryCollector.trackActiveTelegramUpload(-1);
-                                    }
-                                    // Once the image payload has been durably accepted by Telegram,
-                                    // the raw bytes in memory are no longer needed. Release the byte
-                                    // reservation immediately so other awaiting pages can begin downloading
-                                    // without waiting for the database receipt batch to flush.
-                                    byteReservation.value?.release();
-                                    byteReservation.value = null;
-                                    const pageByteLength = bytes.length;
-                                    const pageMime = image.mime;
-                                    const pageWidth = image.width;
-                                    const pageHeight = image.height;
-                                    // Eagerly release memory references so V8 GC can collect the raw image buffer immediately
-                                    bytes = null;
-                                    downloaded.bytes = null;
-                                    image.data = null;
-                                    const receipt = this.receiptBatcher.persist({
-                                        taskId: task.id, pagePosition: position, mediaId: reserved.mediaId, sha256,
-                                        bytes: pageByteLength, mime: pageMime, width: pageWidth, height: pageHeight, providerKey,
-                                        botReference: this.storage.getLastBotReference?.(reserved.mediaId) || null,
-                                        shardId: this.storage.getLastShardId?.(reserved.mediaId) || null,
-                                        channelId: this.storage.getLastChannelId?.(reserved.mediaId) || null, createdBy: this.importerUserId,
-                                        messageId: this.storage.getLastMessageId?.(reserved.mediaId) || null,
-                                    }).catch(async (error) => {
-                                        await this.queue.checkpoint(task, workerId, {
-                                            lastUploadFailure: {
-                                                position, phase: 'RECEIPT_PERSISTENCE', class: uploadFailureClass(error), at: new Date().toISOString(),
-                                            },
-                                        });
-                                        await this.queue.markUploadUnknown(task.id, position);
-                                        throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                                    });
-                                    // A rejected promise can happen while sibling page work is
-                                    // still running. Attach a no-op handler now; the durable
-                                    // drain below remains the authority that propagates it.
-                                    void receipt.catch(() => { });
-                                    persistedDuringAttempt = true;
-                                    deferredReceipts.push(receipt);
-                                    return reserved.mediaId;
-                                }
-                                catch (error) {
-                                    // A confirmed Telegram success followed by a DB failure is
-                                    // ambiguous. Network failures without an explicit Telegram HTTP
-                                    // rejection are ambiguous too: a response can be lost after the
-                                    // server accepted the upload. Only known HTTP rejections (notably
-                                    // 429) may retry with the reserved media ID.
-                                    if (!error?.statusCode) {
-                                        // UNKNOWN is intentionally terminal for this page: retain a
-                                        // redacted, durable stage/class so production can distinguish
-                                        // Telegram transport from post-upload receipt persistence
-                                        // without logging provider responses or credentials.
-                                        await this.queue.checkpoint(task, workerId, {
-                                            lastUploadFailure: {
-                                                position,
-                                                phase: 'TELEGRAM_TRANSPORT',
-                                                class: uploadFailureClass(error),
-                                                at: new Date().toISOString(),
-                                            },
-                                        });
-                                        await this.queue.markUploadUnknown(task.id, position);
-                                        throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
-                                    }
-                                    await this.queue.markUploadRetryable(task.id, position);
-                                    throw error;
-                                }
+                                const uploadSignal = AbortSignal.timeout(65_000);
+                                providerKey = await this.storage.upload(bytes, image.mime, reserved.mediaId, chapterId, uploadSignal);
+                                telemetryCollector.recordTelegramUpload(performance.now() - uploadStartedAt, bytes.length);
                             }
                             finally {
-                                byteReservation.value?.release();
-                                releasePageBuffer();
+                                telegramUploadDemandMs += performance.now() - uploadStartedAt;
+                                telemetryCollector.trackActiveTelegramUpload(-1);
                             }
-                        });
+                            // Once the image payload has been durably accepted by Telegram,
+                            // the raw bytes in memory are no longer needed. Release the byte
+                            // reservation immediately so other awaiting pages can begin downloading
+                            // without waiting for the database receipt batch to flush.
+                            releaseBytes();
+                            const pageByteLength = bytes.length;
+                            const pageMime = image.mime;
+                            const pageWidth = image.width;
+                            const pageHeight = image.height;
+                            bytes = null;
+                            image.data = null;
+                            const receipt = this.receiptBatcher.persist({
+                                taskId: task.id, pagePosition: position, mediaId: reserved.mediaId, sha256,
+                                bytes: pageByteLength, mime: pageMime, width: pageWidth, height: pageHeight, providerKey,
+                                botReference: this.storage.getLastBotReference?.(reserved.mediaId) || null,
+                                shardId: this.storage.getLastShardId?.(reserved.mediaId) || null,
+                                channelId: this.storage.getLastChannelId?.(reserved.mediaId) || null, createdBy: this.importerUserId,
+                                messageId: this.storage.getLastMessageId?.(reserved.mediaId) || null,
+                            }).catch(async (error) => {
+                                await this.queue.checkpoint(task, workerId, {
+                                    lastUploadFailure: {
+                                        position, phase: 'RECEIPT_PERSISTENCE', class: uploadFailureClass(error), at: new Date().toISOString(),
+                                    },
+                                });
+                                await this.queue.markUploadUnknown(task.id, position);
+                                throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                            });
+                            void receipt.catch(() => { });
+                            persistedDuringAttempt = true;
+                            deferredReceipts.push(receipt);
+                            return reserved.mediaId;
+                        }
+                        catch (error) {
+                            releaseBytes();
+                            if (!error?.statusCode) {
+                                await this.queue.checkpoint(task, workerId, {
+                                    lastUploadFailure: {
+                                        position,
+                                        phase: 'TELEGRAM_TRANSPORT',
+                                        class: uploadFailureClass(error),
+                                        at: new Date().toISOString(),
+                                    },
+                                });
+                                await this.queue.markUploadUnknown(task.id, position);
+                                throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                            }
+                            await this.queue.markUploadRetryable(task.id, position);
+                            throw error;
+                        }
+                    };
+                    const preparePage = async (url, index, deferUpload) => {
+                        const position = index + 1;
+                        const receipt = uploadReceipts.get(position);
+                        if (receipt?.state === 'PERSISTED' && receipt.storageReady === true && Number(receipt.bytes) > 0 &&
+                            String(receipt.mime || '').startsWith('image/') && receipt.mediaSha256 === receipt.sha256) {
+                            return { mediaId: receipt.mediaId };
+                        }
+                        if (receipt?.state === 'UNKNOWN')
+                            throw new Error(`UPLOAD_OUTCOME_UNKNOWN:${position}`);
+                        const host = hostFor(url);
+                        const admissionController = new AbortController();
+                        const admissionTimer = setTimeout(() => {
+                            admissionController.abort(new PageAdmissionTimeoutError());
+                        }, this.pageAdmissionTimeoutMs);
+                        let transferStarted = false;
+                        let pageBufferHeld = false;
+                        const releasePageBuffer = () => {
+                            if (!pageBufferHeld)
+                                return;
+                            pageBufferHeld = false;
+                            this.bufferedPages.release();
+                        };
+                        const releaseByteReservation = () => {
+                            const res = heldReservations[index];
+                            if (!res)
+                                return;
+                            heldReservations[index] = null;
+                            res.release();
+                        };
+                        try {
+                            let downloaded;
+                            try {
+                                if (host) {
+                                    const rateLimitStartedAt = performance.now();
+                                    await this.sourceRateLimiter.acquire(host, admissionController.signal);
+                                    rateLimitWaitMs += performance.now() - rateLimitStartedAt;
+                                }
+                                const initialReservationBytes = unknownPageInitialReservationBytes(this.pageBytes.capacityBytes);
+                                const completionHeadroomBytes = Math.min(1 * 1024 * 1024, MAX_IMAGE_BODY_BYTES - initialReservationBytes);
+                                const reservation = await this.pageBytes.reserve(initialReservationBytes, admissionController.signal, { completionHeadroomBytes });
+                                heldReservations[index] = reservation;
+                                await this.bufferedPages.acquire(admissionController.signal);
+                                pageBufferHeld = true;
+                                downloaded = await this.downloads.runExclusive(async () => {
+                                    admissionController.signal.throwIfAborted();
+                                    transferStarted = true;
+                                    clearTimeout(admissionTimer);
+                                    const transferSignal = AbortSignal.timeout(this.pageTransferTimeoutMs);
+                                    const startedAt = performance.now();
+                                    telemetryCollector.trackActiveDownload(1);
+                                    try {
+                                        const adapterHeaders = adapter.getImageHeaders
+                                            ? await withTimeout(Promise.resolve(adapter.getImageHeaders(url)), 8_000, 'IMAGE_HEADERS_TIMEOUT').catch(() => undefined)
+                                            : undefined;
+                                        const imageHeaders = {
+                                            Referer: adapter.baseUrl ? `${adapter.baseUrl}/` : (host ? `https://${host}/` : ''),
+                                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+                                            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                                            'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+                                            ...(adapterHeaders || {}),
+                                        };
+                                        const response = await fetch(url, { headers: imageHeaders, signal: transferSignal });
+                                        if (!response.ok) {
+                                            void response.body?.cancel().catch(() => { });
+                                            if (response.status === 429 && host)
+                                                this.sourceRateLimiter.handle429(host, response.headers.get('retry-after'));
+                                            const error = sourceFailure(new Error(`PAGE_HTTP_${response.status}`));
+                                            error.retryAfter = Number(response.headers.get('retry-after') || 0);
+                                            throw error;
+                                        }
+                                        let pageBytes = await readImageBody(response, { signal: transferSignal, reservation, maxBytes: 40 * 1024 * 1024 });
+                                        reservation.completeBody(pageBytes.byteLength);
+                                        let image;
+                                        try {
+                                            image = inspectImage(pageBytes);
+                                        }
+                                        catch {
+                                            const normalized = await withTimeout(normalizePageImageBeforeInspect(pageBytes), 20_000, 'IMAGE_NORMALIZE_TIMEOUT');
+                                            pageBytes = Buffer.from(normalized.bytes.buffer, normalized.bytes.byteOffset, normalized.bytes.byteLength);
+                                            image = normalized.info;
+                                        }
+                                        const bytes = pageBytes;
+                                        if (host)
+                                            this.sourceRateLimiter.recordSuccess(host);
+                                        const pageElapsedMs = performance.now() - startedAt;
+                                        telemetryCollector.recordImageDownload(route.source, pageElapsedMs, bytes.length);
+                                        if (this.performanceTracker?.recordPageDownload(route.source, pageElapsedMs, bytes.length)) {
+                                            this.recomputeSourceCapacities();
+                                            this.onTierChanged?.(route.source);
+                                        }
+                                        return { bytes, image };
+                                    }
+                                    finally {
+                                        pageDownloadDemandMs += performance.now() - startedAt;
+                                        telemetryCollector.trackActiveDownload(-1);
+                                    }
+                                }, admissionController.signal);
+                            }
+                            catch (error) {
+                                if (!transferStarted && admissionController.signal.aborted) {
+                                    const reason = admissionController.signal.reason;
+                                    throw reason instanceof PageAdmissionTimeoutError ? reason : new PageAdmissionTimeoutError();
+                                }
+                                throw sourceFailure(error);
+                            }
+                            finally {
+                                clearTimeout(admissionTimer);
+                            }
+                            let { bytes, image } = downloaded;
+                            downloaded.bytes = null;
+                            const preSha = calculateSha256(bytes);
+                            preHashes[index] = preSha;
+                            preDimensions[index] = { width: image.width, height: image.height };
+                            if (/protetor\.webp/i.test(url) || (urls.length <= 3 && KNOWN_PLACEHOLDER_HASHES.has(preSha))) {
+                                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
+                            }
+                            if (isTinyNonComicPageDimension(image.width, image.height)) {
+                                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:TINY_PAGE_${image.width}x${image.height}`);
+                            }
+                            const filledHashes = preHashes.filter((h) => Boolean(h));
+                            if (filledHashes.length === urls.length) {
+                                if (filledHashes.every((h) => KNOWN_PLACEHOLDER_HASHES.has(h))) {
+                                    throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
+                                }
+                                if (urls.length >= 4 && new Set(filledHashes).size === 1) {
+                                    throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:uniform_${preSha}`);
+                                }
+                            }
+                            try {
+                                const opt = await withTimeout(optimizePageToWebp(bytes, { pageCount: urls.length }), 15_000, 'WEBP_OPTIMIZE_TIMEOUT');
+                                encodeDemandMs += opt.encodeMs;
+                                bytes = opt.bytes;
+                                image = opt.info;
+                            }
+                            catch {
+                                // Preserve pre-validated bytes on timeout or minimal synthetic fixtures so pageBufferLimiter never deadlocks
+                            }
+                            totalBytes += bytes.byteLength;
+                            const sha256 = calculateSha256(bytes);
+                            releasePageBuffer();
+                            if (deferUpload && Math.max(image.width, image.height) < 500) {
+                                return { position, bytes, image, sha256, index };
+                            }
+                            const mediaId = await uploadAndPersistPage(position, bytes, image, sha256, releaseByteReservation);
+                            return { mediaId };
+                        }
+                        catch (error) {
+                            releaseByteReservation();
+                            throw error;
+                        }
+                        finally {
+                            releasePageBuffer();
+                            if (!deferUpload) {
+                                releaseByteReservation();
+                            }
+                        }
+                    };
+                    try {
+                        const concurrency = this.getPageConcurrencyForSource(route.source, urls.length);
+                        if (urls.length <= 2) {
+                            const prepared = await mapBounded(urls, concurrency, (url, index) => preparePage(url, index, true));
+                            const finalDims = preDimensions.filter((d) => Boolean(d));
+                            if (finalDims.length === urls.length && isLowPageCountTinyChapter(finalDims)) {
+                                throw new Error('CHAPTER_CONTENT_INVALID_PLACEHOLDER:LOW_PAGE_TINY_CHAPTER');
+                            }
+                            mediaIds = await mapBounded(prepared, concurrency, async (item) => {
+                                if ('mediaId' in item)
+                                    return item.mediaId;
+                                return uploadAndPersistPage(item.position, item.bytes, item.image, item.sha256, () => {
+                                    const res = heldReservations[item.index];
+                                    if (!res)
+                                        return;
+                                    heldReservations[item.index] = null;
+                                    res.release();
+                                });
+                            });
+                        }
+                        else {
+                            const results = await mapBounded(urls, concurrency, (url, index) => preparePage(url, index, false));
+                            mediaIds = results.map((r) => r.mediaId);
+                        }
                     }
                     catch (error) {
                         // Do not let source fallback inspect an incomplete durable receipt
@@ -2008,6 +2035,15 @@ export class LiteExecutor {
                             throw receiptError;
                         }
                         throw error;
+                    }
+                    finally {
+                        for (let i = 0; i < heldReservations.length; i++) {
+                            const res = heldReservations[i];
+                            if (res) {
+                                heldReservations[i] = null;
+                                res.release();
+                            }
+                        }
                     }
                     await drainDeferredReceipts();
                     // Materialize or reuse `chapters` + `importer_lite_chapters` ONLY after all

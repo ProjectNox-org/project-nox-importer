@@ -12,6 +12,26 @@ const metadataValues = (value) => {
     const raw = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[\n;|]+/) : [];
     return raw.map(cleanMetadataValue).filter((item) => Boolean(item));
 };
+const stripOffsiteAnchorImages = (html, baseHost) => html.replace(/<a\b[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*>[\s\S]*?<\/a>/gi, (whole, href) => {
+    try {
+        return new URL(href).host.replace(/^www\./, '') !== baseHost ? '' : whole;
+    }
+    catch {
+        return whole;
+    }
+});
+const hasVideoEmbedIframe = (html) => {
+    for (const match of html.matchAll(/<iframe\b[^>]*>/gi)) {
+        const tag = match[0];
+        if (/(?:webstats1|delivery\/afr\.php|zoneid=)/i.test(tag))
+            continue;
+        if (/\ballowfullscreen\b/i.test(tag) ||
+            /\bsrc=["'][^"']*(?:videoputaria|incorporar|embed|player|youtube|youtu\.be|vimeo|dailymotion|streamtape|dood|mixdrop|ok\.ru|xvideos|pornhub|xnxx)[^"']*["']/i.test(tag)) {
+            return true;
+        }
+    }
+    return false;
+};
 const extractFirstWpContentImage = (contentHtml) => {
     if (typeof contentHtml !== 'string' || !contentHtml)
         return null;
@@ -277,17 +297,10 @@ export class WpGalleryAdapter {
             const contentHtml = p.content?.rendered || '';
             const pages = [];
             const baseHost = new URL(this.baseUrl).host.replace(/^www\./, '');
-            let filteredHtml = contentHtml;
-            if (this.filterOffsiteAnchorImages) {
-                filteredHtml = contentHtml.replace(/<a\b[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*>[\s\S]*?<\/a>/gi, (whole, href) => {
-                    try {
-                        return new URL(href).host.replace(/^www\./, '') !== baseHost ? '' : whole;
-                    }
-                    catch {
-                        return whole;
-                    }
-                });
-            }
+            const filteredHtml = this.filterOffsiteAnchorImages
+                ? stripOffsiteAnchorImages(contentHtml, baseHost)
+                : contentHtml;
+            const contentHasVideoEmbed = hasVideoEmbedIframe(filteredHtml);
             // Extract images from rendered content
             const imgTagRegex = /<img\b[^>]*>/gi;
             for (const m of filteredHtml.matchAll(imgTagRegex)) {
@@ -315,6 +328,9 @@ export class WpGalleryAdapter {
                         pages.push(src);
                     }
                 }
+            }
+            if (contentHasVideoEmbed && pages.length <= 2) {
+                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: Video/embed post without comic pages for ${sourceChapterId}`);
             }
             // If no images in content, try scraping the link (reject offsite ad/affiliate redirects immediately)
             if (pages.length === 0 && link) {
@@ -346,18 +362,28 @@ export class WpGalleryAdapter {
                 if (pages.length === 0) {
                     // Extract only from the gallery/content container, stopping before reaction widgets,
                     // related-posts carousels, or comments so theme icons (e.g. angry-512x512.png) and
-                    // unrelated thumbnails are never mistaken for chapter pages.
-                    const startMatch = html.match(/<div\b[^>]*class=["'][^"']*\b(?:galeria-foto|post-fotos|galeriaConteudo|listaImagens)\b[^"']*["'][^>]*>/i) ||
-                        html.match(/<div\b[^>]*class=["'][^"']*\bentry-content\b[^"']*["'][^>]*>/i);
-                    let scopedHtml = startMatch && startMatch.index !== undefined
-                        ? html.slice(startMatch.index)
-                        : html;
+                    // site header/nav logos are never mistaken for chapter pages.
+                    const startMatch = html.match(/<div\b[^>]*class=["'][^"']*\b(?:galeria-foto|post-fotos|galeriaConteudo|listaImagens|fotos)\b[^"']*["'][^>]*>/i) ||
+                        html.match(/<div\b[^>]*class=["'][^"']*\b(?:entry-content|post-conteudo|post-texto)\b[^"']*["'][^>]*>/i);
+                    let scopedHtml = '';
+                    if (startMatch && startMatch.index !== undefined) {
+                        scopedHtml = html.slice(startMatch.index);
+                    }
+                    else {
+                        const strippedChrome = html
+                            .replace(/<(header|nav|aside|footer)\b[\s\S]*?<\/\1>/gi, '');
+                        const semanticMatch = strippedChrome.match(/<(article|main)\b[^>]*>[\s\S]*?<\/\1>/i);
+                        scopedHtml = semanticMatch ? semanticMatch[0] : '';
+                    }
                     const stopIdx = scopedHtml.search(/<div\b[^>]*class=["'][^"']*\b(?:thumb-conteudo|post-reacoes|reacoes|related|relacionad|comments-area|wp-post-navigation)\b|<section\b[^>]*id=["']comments["']|Você também pode gostar|Veja também/i);
                     if (stopIdx > 0) {
                         scopedHtml = scopedHtml.slice(0, stopIdx);
                     }
                     // Strip reaction/footer icon blocks inside listaImagens when present
                     scopedHtml = scopedHtml.replace(/<ul\b[^>]*class=["'][^"']*(?:reacoes|reactions)[^"']*["'][\s\S]*?<\/ul>/gi, '');
+                    if (this.filterOffsiteAnchorImages && scopedHtml) {
+                        scopedHtml = stripOffsiteAnchorImages(scopedHtml, baseHost);
+                    }
                     const galleryImgs = scopedHtml.matchAll(/<img\b[^>]+>/gi);
                     const candidatePairs = [];
                     for (const gm of galleryImgs) {
@@ -421,6 +447,9 @@ export class WpGalleryAdapter {
                         const chosen = useRawUrls ? pair.raw : pair.stripped;
                         if (!pages.includes(chosen))
                             pages.push(chosen);
+                    }
+                    if (pages.length <= 2 && hasVideoEmbedIframe(scopedHtml)) {
+                        throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: Video/embed post without comic pages for ${sourceChapterId}`);
                     }
                 }
             }

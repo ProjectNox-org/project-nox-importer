@@ -8,6 +8,19 @@ import { HostRateLimiter } from '../core/rate-limiter.js';
 import { PageByteBudget } from './page-byte-budget.js';
 import type { SourcePerformanceSnapshot, SourcePerformanceTracker } from './source-performance.js';
 export declare const KNOWN_PLACEHOLDER_HASHES: Set<string>;
+/**
+ * Returns true if an individual page is a tiny icon/button/banner rather than a real comic page or webtoon strip slice.
+ * Webtoon horizontal strip slices (e.g. 800x34) and full strips (e.g. 760x15003) have max axis >= 500px and are preserved.
+ */
+export declare function isTinyNonComicPageDimension(width: number, height: number): boolean;
+/**
+ * Validates chapter-level page dimensions prior to storage/publication to reject 1-2 page thumbnail/banner/CTA chapters
+ * whose largest axis across every page is < 500px while preserving webtoon strips (>= 600px) and real short chapters (>= 500px).
+ */
+export declare function isLowPageCountTinyChapter(dimensions: ReadonlyArray<{
+    width: number;
+    height: number;
+}>): boolean;
 export declare const DURABLE_RESERVATION_BATCH_JOIN_MS = 350;
 export declare const DURABLE_RECEIPT_BATCH_JOIN_MS = 900;
 export declare const UPLOAD_BATCH_FLUSH_THRESHOLD = 24;

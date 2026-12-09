@@ -103,9 +103,25 @@ export class FenixProjectAdapter extends HtmlSourceBase {
         const html = await this.fetchText(this.absUrl(sourceChapterId));
         const pages = [];
         const main = html.match(/<main\b[\s\S]*?<\/main>/i)?.[0] || html;
-        for (const m of main.matchAll(/<img\b[^>]+(?:data-src|src)=["']([^"']+\.(?:webp|jpe?g|png|avif)[^"']*)["']/gi)) {
-            const abs = this.absUrl(decodeHtmlEntities(m[1]));
-            if (abs && !/logo|avatar|icon|cover/i.test(abs) && !pages.includes(abs))
+        // Prefer explicit reader container (#reader-pages / data-page) so cover/group
+        // thumbnails in the page header/sidebar (e.g. /storage/derivadas/.../142.webp)
+        // are never mistaken for chapter pages when a chapter has no reader images.
+        const readerStart = main.search(/<div\b[^>]*id=["']reader-pages["'][^>]*>/i);
+        const scope = readerStart >= 0 ? main.slice(readerStart) : main;
+        for (const m of scope.matchAll(/<img\b[^>]*>/gi)) {
+            const tag = m[0];
+            if (/\brounded-full\b/i.test(tag))
+                continue;
+            const srcMatch = tag.match(/\b(?:data-src|src)=["']([^"']+\.(?:webp|jpe?g|png|avif)[^"']*)["']/i);
+            if (!srcMatch?.[1])
+                continue;
+            const abs = this.absUrl(decodeHtmlEntities(srcMatch[1]));
+            if (!abs || /logo|avatar|icon|cover/i.test(abs))
+                continue;
+            if (/\/storage\/derivadas\/[^/]+\/(?:40|80|120|142|160|180|200|240|300)\.(?:webp|jpe?g|png|avif)(?:\?|$)/i.test(abs)) {
+                continue;
+            }
+            if (!pages.includes(abs))
                 pages.push(abs);
         }
         return pages;
