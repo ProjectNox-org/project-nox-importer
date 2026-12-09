@@ -52,7 +52,7 @@ describe('Metadata Precedence & Field-Level Provenance', () => {
     await db.query(`insert into public.access_roles (user_id, role) values ($1, 'ADMIN') on conflict (user_id) do update set role = 'ADMIN'`, [adminUserId]);
 
     await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'editor@projectnox.com', now(), '{"username":"importer_test_editor"}'::jsonb)`, [editorUserId]);
-    await db.query(`insert into public.access_roles (user_id, role) values ($1, 'EDITOR') on conflict (user_id) do update set role = 'EDITOR'`, [editorUserId]);
+    await db.query(`insert into public.access_roles (user_id, role) values ($1, 'STAFF_SITE') on conflict (user_id) do update set role = 'STAFF_SITE'`, [editorUserId]);
 
     await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values ($1, 'member@projectnox.com', now(), '{"username":"importer_test_member"}'::jsonb)`, [memberUserId]);
     await db.query(`insert into public.access_roles (user_id, role) values ($1, 'USER') on conflict (user_id) do update set role = 'USER'`, [memberUserId]);

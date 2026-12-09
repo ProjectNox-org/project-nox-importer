@@ -52,7 +52,8 @@ describe('V3 throughput optimization guarantees', () => {
     const discloudCfg = readFileSync(new URL('../discloud.config', import.meta.url), 'utf8');
     expect(discloudCfg).toContain('MALLOC_MMAP_THRESHOLD_=65536');
     expect(discloudCfg).toContain('MALLOC_TRIM_THRESHOLD_=65536');
-    expect(discloudCfg).toContain('WEBP_MAX_CONCURRENT=1');
+    expect(discloudCfg).toContain('WEBP_MAX_CONCURRENT=3');
+    expect(discloudCfg).toContain('WEBP_MAX_CONCURRENT_HEAVY=1');
 
     const MIB = 1024 * 1024;
     const buffers = new AsyncSemaphore(28, 'test-624-buffers');

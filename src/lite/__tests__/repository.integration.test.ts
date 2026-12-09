@@ -28,6 +28,7 @@ const postFixtureMigrations = [
   '20261206180000_importer_continuous_recovery_and_panel_perf.sql',
   '20261206190000_importer_p1_recovery_priority_lane.sql',
   '20261206200000_importer_p1_recovery_bypass_strict_focus.sql',
+  '20261209000000_v3_staff_status_sync_and_retry_wake.sql',
 ]
   .map((name) => readFileSync(resolve(process.cwd(), 'migrations', name), 'utf8'));
 
@@ -7407,5 +7408,125 @@ describe('LiteRepository against the additive Lite migration', () => {
       requireP1A: true,
     });
     expect(r3?.idempotencyKey).toBe('sf-focus-p1');
+  });
+
+  it('transitions STAFF request status QUEUED -> IMPORTING -> COMPLETED and wakes non-rate-limited RETRY_WAIT tasks immediately', async () => {
+    const staffWorkId = '00000000-0000-4000-9300-000000000001';
+    const chapterId = '00000000-0000-4000-9300-0000000000a1';
+    const mediaId = '00000000-0000-4000-9300-0000000000b1';
+    const staffCoverId = '00000000-0000-4000-9300-0000000000c1';
+    await db.query(
+      `INSERT INTO media(id, provider, provider_key, mime, width, height, bytes, sha256, created_by, storage_ready)
+       VALUES
+         ($1::uuid, 'telegram', 'staff-page-key', 'image/webp', 800, 1200, 12000, 'sha-staff-p1', $3::uuid, true),
+         ($2::uuid, 'telegram', 'staff-cover-key', 'image/webp', 600, 900, 5000, 'sha-staff-cov', $3::uuid, true)`,
+      [mediaId, staffCoverId, ids.staff],
+    );
+    await db.query(
+      `INSERT INTO works(id, title, slug, cover_id, content_rating, age_rating)
+       VALUES ($1::uuid, 'Staff Lifecycle Work', 'staff-lifecycle-work', $2::uuid, 'GENERAL', 0)`,
+      [staffWorkId, staffCoverId],
+    );
+    const chKey = 'pt-br|default|chapter|1|-';
+    await db.query(
+      `INSERT INTO chapters(id, work_id, number, display_number, canonical_chapter_key, chapter_order_key, origin)
+       VALUES ($1::uuid, $2::uuid, 1, '1', $3, 'n|000000000001|000000000000|||', 'IMPORTER')`,
+      [chapterId, staffWorkId, chKey],
+    );
+    await db.query(
+      `INSERT INTO importer_work_mappings(source, source_work_id, work_id) VALUES('source-a', 'staff-sw-1', $1::uuid)`,
+      [staffWorkId],
+    );
+    const enq = await repo.enqueue({
+      taskType: 'IMPORT_CHAPTER',
+      workId: staffWorkId,
+      workKey: `work:${staffWorkId}`,
+      chapterKey: chKey,
+      priority: 'P1',
+      idempotencyKey: 'staff-lifecycle-ch1',
+      payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-a' },
+    });
+    // Park chapter in RETRY_WAIT with future next_run_at before STAFF is requested
+    await db.query(
+      `UPDATE importer_lite_tasks SET state='RETRY_WAIT', reason='UPSTREAM_502', next_run_at=now()+interval '30 minutes' WHERE id=$1::uuid`,
+      [enq.task!.id],
+    );
+    await confirmChapterRoute(staffWorkId, chKey, 'source-a');
+
+    await db.query(
+      `INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`,
+      [staffWorkId, ids.staff],
+    );
+
+    const woken = (await db.query<{ state: string; priority: number; next_run_at: Date }>(
+      `SELECT state, priority, next_run_at FROM importer_lite_tasks WHERE id=$1::uuid`,
+      [enq.task!.id],
+    )).rows[0];
+    expect(woken.state).toBe('READY');
+    expect(woken.priority).toBe(1);
+    expect(woken.next_run_at.getTime()).toBeLessThanOrEqual(Date.now() + 2000);
+
+    const claimed = await repo.claim('staff-lifecycle-worker', 120, { chaptersOnly: true });
+    expect(claimed?.id).toBe(enq.task!.id);
+    const midReq = (await db.query<{ status: string }>(
+      `SELECT status FROM importer_staff_requests WHERE work_id=$1::uuid`,
+      [staffWorkId],
+    )).rows[0];
+    expect(midReq.status).toBe('IMPORTING');
+
+    const completed = await repo.completeImportAndPublish(
+      claimed!,
+      'staff-lifecycle-worker',
+      {
+        chapterId,
+        mediaIds: [mediaId],
+        pageCount: 1,
+        selectedSource: 'source-a',
+        mediaStoredAt: new Date().toISOString(),
+      },
+      false,
+    );
+    expect(completed).toBe(true);
+
+    const endReq = (await db.query<{ status: string }>(
+      `SELECT status FROM importer_staff_requests WHERE work_id=$1::uuid`,
+      [staffWorkId],
+    )).rows[0];
+    expect(endReq.status).toBe('COMPLETED');
+
+    // Also verify terminal BLOCKED transition when all non-monitoring tasks are BLOCKED and zero DONE chapters exist
+    const blockedWorkId = '00000000-0000-4000-9300-000000000002';
+    await db.query(
+      `INSERT INTO works(id, title, slug, cover_id, content_rating, age_rating)
+       VALUES ($1::uuid, 'Staff Blocked Work', 'staff-blocked-work', $2::uuid, 'GENERAL', 0)`,
+      [blockedWorkId, staffCoverId],
+    );
+    await db.query(
+      `INSERT INTO importer_work_mappings(source, source_work_id, work_id) VALUES('source-a', 'staff-blocked-sw', $1::uuid)`,
+      [blockedWorkId],
+    );
+    const bEnq = await repo.enqueue({
+      taskType: 'IMPORT_CHAPTER',
+      workId: blockedWorkId,
+      workKey: `work:${blockedWorkId}`,
+      chapterKey: chKey,
+      priority: 'P1',
+      idempotencyKey: 'staff-blocked-ch1',
+      payload: { orderKey: 'n|000000000001|000000000000|||', source: 'source-a' },
+    });
+    await confirmChapterRoute(blockedWorkId, chKey, 'source-a');
+    await db.query(
+      `INSERT INTO importer_staff_requests(work_id, requested_by, status) VALUES($1::uuid, $2::uuid, 'QUEUED')`,
+      [blockedWorkId, ids.staff],
+    );
+    const bClaimed = await repo.claim('staff-blocked-worker', 120, { chaptersOnly: true });
+    expect(bClaimed?.id).toBe(bEnq.task!.id);
+    await repo.finish(bClaimed!, 'staff-blocked-worker', { state: 'BLOCKED', reason: 'CHAPTER_CONTENT_INVALID_PLACEHOLDER' });
+    const blockedReq = (await db.query<{ status: string; last_error: string }>(
+      `SELECT status, last_error FROM importer_staff_requests WHERE work_id=$1::uuid`,
+      [blockedWorkId],
+    )).rows[0];
+    expect(blockedReq.status).toBe('BLOCKED');
+    expect(blockedReq.last_error).toBe('CHAPTER_CONTENT_INVALID_PLACEHOLDER');
   });
 });

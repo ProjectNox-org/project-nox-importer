@@ -15,6 +15,7 @@ export declare class HostRateLimiter {
     private getBucket;
     recordSuccess(host: string): void;
     getHostRate(host: string): number;
+    isHostPressured(host: string): boolean;
     /** Compact, host-anonymous diagnostic state for the Lite heartbeat. */
     getSummary(activeWithinMs?: number): {
         activeHosts: number;

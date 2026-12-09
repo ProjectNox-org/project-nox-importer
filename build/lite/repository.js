@@ -1836,7 +1836,46 @@ export class LiteRepository {
             else
                 this.p1SecondaryClaims++;
         }
+        if (task && task.workId && task.priority === 'STAFF') {
+            await this.markStaffRequestImporting(task.workId);
+        }
         return task;
+    }
+    /**
+     * Transitions QUEUED/ACTIVE/RETRYING staff requests to IMPORTING when a STAFF
+     * task is claimed by any worker, without throwing on non-critical DB noise.
+     */
+    async markStaffRequestImporting(workId) {
+        await this.db.query(`UPDATE public.importer_staff_requests
+          SET status = 'IMPORTING',
+              last_attempt_at = now(),
+              attempt_count = attempt_count + 1,
+              updated_at = now()
+        WHERE work_id = $1::uuid
+          AND status IN ('QUEUED', 'RETRYING')`, [workId]).catch(() => { });
+    }
+    /**
+     * Mirrors PG importer_lite_sync_staff_request_status for fallback/mocked paths.
+     */
+    async syncStaffRequestStatus(workId) {
+        await this.db.query('SELECT public.importer_lite_sync_staff_request_status($1::uuid)', [workId]).catch(async () => {
+            const openReq = await this.db.query(`SELECT id FROM public.importer_staff_requests WHERE work_id = $1::uuid AND status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE') LIMIT 1`, [workId]).catch(() => ({ rows: [] }));
+            if (!openReq.rows.length)
+                return;
+            const pending = await this.db.query(`SELECT
+           EXISTS(SELECT 1 FROM public.importer_lite_tasks WHERE work_id=$1::uuid AND monitoring=false AND state IN ('READY','RUNNING','RETRY_WAIT')) AS has_pending,
+           EXISTS(SELECT 1 FROM public.importer_lite_tasks WHERE work_id=$1::uuid AND monitoring=false AND state='BLOCKED' AND task_type IN ('CATALOG','IMPORT_CHAPTER','PUBLISH')) AS has_blocked,
+           EXISTS(SELECT 1 FROM public.importer_lite_tasks WHERE work_id=$1::uuid AND monitoring=false AND state='DONE' AND task_type IN ('IMPORT_CHAPTER','PUBLISH')) AS has_done`, [workId]).catch(() => ({ rows: [] }));
+            const row = pending.rows[0];
+            if (!row)
+                return;
+            if (row.has_pending) {
+                await this.markStaffRequestImporting(workId);
+                return;
+            }
+            const nextStatus = row.has_blocked && !row.has_done ? 'BLOCKED' : 'COMPLETED';
+            await this.db.query(`UPDATE public.importer_staff_requests SET status=$2, updated_at=now() WHERE work_id=$1::uuid AND status IN ('QUEUED','IMPORTING','RETRYING','ACTIVE')`, [workId, nextStatus]).catch(() => { });
+        });
     }
     /**
      * Dedicated source-rotated claim for READY historicalP1Backfill CATALOG tasks
@@ -1935,6 +1974,9 @@ export class LiteRepository {
                 this.lastHistoricalP1CatalogSource = task.payload.source;
             }
             await metaDb.query('SELECT public.importer_lite_refresh_ready_work($1)', [task.workKey]).catch(() => { });
+            if (task.workId && task.priority === 'STAFF') {
+                await this.markStaffRequestImporting(task.workId);
+            }
         }
         return task;
     }

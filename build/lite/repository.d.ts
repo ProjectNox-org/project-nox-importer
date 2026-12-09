@@ -333,6 +333,15 @@ export declare class LiteRepository {
     }>;
     claim(workerId: string, leaseSeconds: number, options?: LiteClaimOptions): Promise<LiteTask | null>;
     /**
+     * Transitions QUEUED/ACTIVE/RETRYING staff requests to IMPORTING when a STAFF
+     * task is claimed by any worker, without throwing on non-critical DB noise.
+     */
+    markStaffRequestImporting(workId: string): Promise<void>;
+    /**
+     * Mirrors PG importer_lite_sync_staff_request_status for fallback/mocked paths.
+     */
+    syncStaffRequestStatus(workId: string): Promise<void>;
+    /**
      * Dedicated source-rotated claim for READY historicalP1Backfill CATALOG tasks
      * across operational sources so multi-source P1 manifests materialize without
      * waiting behind hundreds of operation_rank=1 chapter imports on hot sources.

@@ -7,7 +7,7 @@ export class FleurBlancheAdapter extends MadaraAdapter {
       {
         id: 'fleurblanche',
         name: 'Fleur Blanche',
-        baseUrl: 'https://fbsquadx.com',
+        baseUrl: 'https://squadxfbs.com',
         mangaSubString: 'manga',
       },
       rateLimiter,

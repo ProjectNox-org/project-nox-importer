@@ -12,10 +12,10 @@ export class CeriseScansAdapter implements SourceAdapter {
   readonly baseUrl = 'https://loverstoon.net';
 
   constructor(
-    private readonly rateLimiter: HostRateLimiter = new HostRateLimiter(4.0),
+    private readonly rateLimiter: HostRateLimiter = new HostRateLimiter(8.0),
     private readonly transport: typeof fetch = fetch,
   ) {
-    this.rateLimiter.setHostRate('loverstoon.net', 4.0, 8, 8);
+    this.rateLimiter.setHostRate('loverstoon.net', 8.0, 16, 16);
   }
 
   get probeUrl(): string {
@@ -152,19 +152,63 @@ export class CeriseScansAdapter implements SourceAdapter {
     const chapterId = sourceChapterId.includes('|') ? sourceChapterId.split('|')[1] : sourceChapterId;
     if (!(await this.pageExists(chapterId, 0))) return [];
 
+    // Probe small chapters cleanly in one 4-way wave ([1,2,4,8]) so typical
+    // short chapters resolve in <=8 HEAD requests, expanding to [16..256] only
+    // when index 8 exists.
+    const smallWave = [1, 2, 4, 8];
+    const smallResults = await Promise.all(
+      smallWave.map(async (idx) => ({ idx, ok: await this.pageExists(chapterId, idx) })),
+    );
     let lastGood = 0;
-    let probe = 1;
-    while (probe < MAX_PAGES && (await this.pageExists(chapterId, probe))) {
-      lastGood = probe;
-      probe *= 2;
+    let firstMissing = MAX_PAGES;
+    let smallExhausted = false;
+    for (const r of smallResults) {
+      if (r.ok) {
+        lastGood = r.idx;
+      } else {
+        firstMissing = r.idx;
+        smallExhausted = true;
+        break;
+      }
+    }
+    if (!smallExhausted) {
+      const largeWave = [16, 32, 64, 128, 256];
+      const largeResults = await Promise.all(
+        largeWave.map(async (idx) => ({ idx, ok: await this.pageExists(chapterId, idx) })),
+      );
+      for (const r of largeResults) {
+        if (r.ok) {
+          lastGood = r.idx;
+        } else {
+          firstMissing = r.idx;
+          break;
+        }
+      }
     }
 
     let low = lastGood + 1;
-    let high = Math.min(probe, MAX_PAGES);
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      if (await this.pageExists(chapterId, mid)) low = mid + 1;
-      else high = mid;
+    let high = Math.min(firstMissing, MAX_PAGES);
+    while (high - low > 1) {
+      const step = Math.max(1, Math.floor((high - low) / 4));
+      const probes: number[] = [];
+      for (let p = low; p < high; p += step) {
+        probes.push(p);
+      }
+      const res = await Promise.all(probes.map(async (idx) => ({ idx, ok: await this.pageExists(chapterId, idx) })));
+      let nextLow = low;
+      let nextHigh = high;
+      for (const item of res) {
+        if (item.ok) nextLow = item.idx + 1;
+        else {
+          nextHigh = item.idx;
+          break;
+        }
+      }
+      low = nextLow;
+      high = nextHigh;
+    }
+    if (low < high && (await this.pageExists(chapterId, low))) {
+      low += 1;
     }
 
     return Array.from({ length: low }, (_, idx) => this.imageUrl(chapterId, idx));

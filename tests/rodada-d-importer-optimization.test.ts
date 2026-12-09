@@ -1,0 +1,198 @@
+import { describe, expect, it } from 'vitest';
+import { HostRateLimiter } from '../src/core/rate-limiter.js';
+import { AsyncSemaphore } from '../src/core/concurrency.js';
+import { InstaHentaiAdapter } from '../src/sources/instahentai/instahentai-adapter.js';
+import { FleurBlancheAdapter } from '../src/sources/fleurblanche/fleurblanche-adapter.js';
+import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapter.js';
+import { WpGalleryAdapter } from '../src/sources/common/wpgallery-adapter.js';
+import { KNOWN_PLACEHOLDER_HASHES, LiteExecutor } from '../src/lite/executor.js';
+import { SourcePerformanceTracker } from '../src/lite/source-performance.js';
+import type { Pool } from 'pg';
+import type { LiteRepository, LiteTask } from '../src/lite/repository.js';
+import type { SourceRegistry } from '../src/sources/registry.js';
+import type { StorageProvider } from '../src/storage/provider.js';
+
+describe('Rodada D Importer Optimization Regressions', () => {
+  it('InstaHentaiAdapter rotates reader ?token= and extracts strictly #Imagens CDN pages while rejecting protetor.webp', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (!url.includes('token=')) {
+        return new Response(
+          `<html><body>
+            <img id="thumbHis" src="https://cdn.instahentai.com/wp-content/uploads/2025/01/thumb.jpg" />
+            <a href="https://instahentai.com/go/?a=https%3A%2F%2Finstahentai.com%2Fler%2Fcap-01%2F%3Ftoken%3D987654321&u=1">
+              <img src="https://instahentai.com/protetor.webp" />
+            </a>
+          </body></html>`,
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response(
+        `<html><body>
+          <img id="thumbHis" src="https://cdn.instahentai.com/wp-content/uploads/2025/01/thumb.jpg" />
+          <div id="Imagens">
+            <img data-src="https://cdn.instahentai.com/static/abc/01.webp" />
+            <img data-src="https://cdn.instahentai.com/static/abc/02.webp" />
+            <img src="https://instahentai.com/protetor.webp" />
+          </div>
+        </body></html>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }) as typeof fetch;
+
+    const adapter = new InstaHentaiAdapter(new HostRateLimiter(100), mockFetch);
+    const pages1 = await adapter.fetchChapterPages('cap-01');
+    expect(pages1).toEqual([
+      'https://cdn.instahentai.com/static/abc/01.webp',
+      'https://cdn.instahentai.com/static/abc/02.webp',
+    ]);
+    expect(requestedUrls).toEqual([
+      'https://instahentai.com/ler/cap-01/',
+      'https://instahentai.com/ler/cap-01/?token=987654321',
+    ]);
+
+    // Subsequent call reuses cached token in a single HTTP roundtrip
+    const pages2 = await adapter.fetchChapterPages('cap-02');
+    expect(pages2).toHaveLength(2);
+    expect(requestedUrls[2]).toBe('https://instahentai.com/ler/cap-02/?token=987654321');
+  });
+
+  it('WpGalleryAdapter isolates gallery container and skips reaction/theme/related assets', async () => {
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/wp-json/wp/v2/posts/101')) {
+        return new Response(JSON.stringify({ id: 101, link: 'https://nhentaibr.com/post-101/', content: { rendered: '' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('.jpg') && !url.includes('-300x400')) {
+        return new Response(null, { status: 200 });
+      }
+      return new Response(
+        `<html><body>
+          <div class="galeria-foto">
+            <img data-src="https://cdn.example.com/galleries/101/01-300x400.jpg" />
+            <img data-src="https://cdn.example.com/galleries/101/02.webp" />
+          </div>
+          <div class="post-reacoes">
+            <img src="https://nhentaibr.com/wp-content/themes/mytheme/reactions/angry-512x512.png" />
+          </div>
+          <div class="related">
+            <img src="https://nhentaibr.com/wp-content/uploads/related-thumb.jpg" />
+          </div>
+        </body></html>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }) as typeof fetch;
+
+    const adapter = new WpGalleryAdapter(
+      { id: 'nhentaibr', name: 'NHentaiBR', baseUrl: 'https://nhentaibr.com', rateLimitRps: 10 },
+      new HostRateLimiter(100),
+      mockFetch,
+    );
+    const pages = await adapter.fetchChapterPages('101|https://nhentaibr.com/post-101/');
+    expect(pages).toEqual([
+      'https://cdn.example.com/galleries/101/01.jpg',
+      'https://cdn.example.com/galleries/101/02.webp',
+    ]);
+  });
+
+  it('CeriseScansAdapter resolves exact page count via parallel probe waves', async () => {
+    const probedIndexes: number[] = [];
+    const totalPages = 19; // indexes 0..18 exist
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      const m = url.match(/\/api\/read-image\/cap-1\/(\d+)$/);
+      const idx = m ? Number(m[1]) : -1;
+      probedIndexes.push(idx);
+      return new Response(null, { status: idx >= 0 && idx < totalPages ? 200 : 404 });
+    }) as typeof fetch;
+
+    const adapter = new CeriseScansAdapter(new HostRateLimiter(100), mockFetch);
+    const pages = await adapter.fetchChapterPages('my-work|cap-1');
+    expect(pages).toHaveLength(totalPages);
+    expect(pages[0]).toContain('/api/read-image/cap-1/0');
+    expect(pages[totalPages - 1]).toContain('/api/read-image/cap-1/18');
+    expect(probedIndexes).toContain(16);
+  });
+
+  it('FleurBlancheAdapter points to active squadxfbs.com domain', () => {
+    const adapter = new FleurBlancheAdapter(new HostRateLimiter(100));
+    expect(adapter.baseUrl).toBe('https://squadxfbs.com');
+  });
+
+  it('HostRateLimiter.isHostPressured tracks cooldowns without delaying idle callers', async () => {
+    const limiter = new HostRateLimiter(10);
+    expect(limiter.isHostPressured('cdn.test.local')).toBe(false);
+    limiter.handle429('cdn.test.local', '5', 1);
+    expect(limiter.isHostPressured('cdn.test.local')).toBe(true);
+  });
+
+  it('executor blocks InstaHentai/Galax redirect hashes, never returns [] on hard-saturated sources, and bypasses legacy reuse when forceReimportBrokenMedia=true', async () => {
+    expect(KNOWN_PLACEHOLDER_HASHES.has('630fe574d7755d943742a737532b4e03b1cf9e66ea9aa34bab8281f39d450818')).toBe(true);
+    expect(KNOWN_PLACEHOLDER_HASHES.has('54a145674e74176d3e48cbb42669bbbcd0927ae9e2f1c48a030580957e494448')).toBe(true);
+
+    const tracker = new SourcePerformanceTracker({ useWarmStartPriors: true });
+    const createOrLoadSpy: string[] = [];
+    const repo = {
+      routeWorkSnapshot: async () => ({
+        title: 'Test',
+        slug: 'test',
+        coverId: '00000000-0000-4000-8000-000000000099',
+        coverReady: true,
+        coverBytes: 5000,
+        legacy: { chapterId: 'ch-old', publishedAt: new Date('2026-01-01T00:00:00Z'), source: 'instahentai', sourceChapterId: 'cap-1' },
+        sources: [],
+      }),
+      finish: async () => true,
+      upsertChapterRecord: async () => {
+        createOrLoadSpy.push('called');
+        return 'ch-reimport';
+      },
+    } as unknown as LiteRepository;
+
+    const executor = new LiteExecutor(
+      { query: async () => ({ rows: [] }) } as unknown as Pool,
+      repo,
+      { get: () => undefined } as unknown as SourceRegistry,
+      {} as StorageProvider,
+      '00000000-0000-4000-8000-000000000009',
+      new AsyncSemaphore(24, 'test-dl'),
+      8,
+      new AsyncSemaphore(80, 'test-buf'),
+      new HostRateLimiter(10),
+      12,
+    );
+    executor.setPerformanceTracker(tracker);
+    executor.setFairSourceDemandCounts(new Map([['mundohentai', 10], ['hanamiheaven', 10]]));
+
+    // Both fair demand sources are hard saturated -> must NOT return [] (spin storm guard)
+    const saturated = executor.getSaturatedFairSources(new Map([['mundohentai', 10], ['hanamiheaven', 10]]));
+    expect(saturated).toContain('mundohentai');
+    expect(saturated).toContain('hanamiheaven');
+
+    // Forced reimport must bypass legacyPublishedReuse and reach source resolution instead of marking DONE early
+    const task: LiteTask = {
+      id: 't-reimport-1',
+      taskType: 'IMPORT_CHAPTER',
+      workId: '00000000-0000-4000-8000-000000000001',
+      workKey: 'work:00000000-0000-4000-8000-000000000001',
+      chapterKey: 'pt-br|default|chapter|1|-',
+      priority: 'P0',
+      basePriority: 'P0',
+      state: 'RUNNING',
+      idempotencyKey: 'reimport-1',
+      attempts: 1,
+      maxAttempts: 8,
+      monitoring: false,
+      payload: { source: 'instahentai', sourceChapterId: 'cap-1' },
+      checkpoint: { forceReimportBrokenMedia: true },
+      nextRunAt: new Date(),
+    };
+    await executor.importChapter(task, 'worker-test');
+    expect(createOrLoadSpy).toHaveLength(0);
+  });
+});
