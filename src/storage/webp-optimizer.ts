@@ -110,7 +110,7 @@ async function withSharpSlot<T>(fn: () => Promise<T>): Promise<T> {
     (v) => { activeSharpJobs = v; },
     sharpWaiters,
     MAX_CONCURRENT_SHARP_JOBS,
-    MAX_CONCURRENT_SHARP_JOBS * 3,
+    Math.max(6, MAX_CONCURRENT_SHARP_JOBS * 6),
     'WEBP_SHARP_SLOT',
   );
   try {
@@ -126,7 +126,7 @@ async function withHeavyStripSlot<T>(fn: () => Promise<T>): Promise<T> {
     (v) => { activeHeavyStrips = v; },
     heavyStripWaiters,
     MAX_CONCURRENT_HEAVY_STRIPS,
-    Math.max(3, MAX_CONCURRENT_HEAVY_STRIPS * 3),
+    Math.max(12, MAX_CONCURRENT_HEAVY_STRIPS * 12),
     'WEBP_HEAVY_SLOT',
   );
   try {
@@ -451,6 +451,25 @@ export async function optimizePageToWebp(
   const inputView = toZeroCopyBuffer(inputBytes);
   const sharpOpts = { limitInputPixels: OPTIMIZE_LIMIT_INPUT_PIXELS, sequentialRead: true } as const;
   const isHeavyStrip = pixels > HEAVY_STRIP_PIXELS || bytesIn > 4_000_000;
+  // Optional WebP compression must never fill or starve required image normalization lanes.
+  if (
+    (activeSharpJobs >= MAX_CONCURRENT_SHARP_JOBS && sharpWaiters.length >= 2)
+    || (isHeavyStrip && activeHeavyStrips >= MAX_CONCURRENT_HEAVY_STRIPS && heavyStripWaiters.length >= 1)
+  ) {
+    return {
+      bytes: inputBytes,
+      info: preInfo,
+      mime: preInfo.mime,
+      bytesIn,
+      bytesOut: bytesIn,
+      encodeMs: 0,
+      qualityUsed: null,
+      reencoded: false,
+      hasAlpha: false,
+      animated: false,
+      skippedReason: 'SHARP_LANE_BUSY',
+    };
+  }
   const encodeTask = (): Promise<WebpOptimizeResult> => {
     return (async () => {
     let hasAlpha = false;

@@ -62,6 +62,7 @@ export declare function validateEditorialTitle(rawTitle: string): EditorialValid
 export declare class DeduplicationEngine {
     private supabase;
     private logger;
+    private static readonly workCreateLocks;
     private tagCatalog;
     private tagCatalogExpiresAt;
     private tagCatalogFlight;

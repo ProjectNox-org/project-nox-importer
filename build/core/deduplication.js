@@ -67,6 +67,7 @@ export function validateEditorialTitle(rawTitle) {
 export class DeduplicationEngine {
     supabase;
     logger = new Logger('Deduplication');
+    static workCreateLocks = new Map();
     // Tags are a small, shared catalog. Reloading the entire catalog for every
     // work made metadata sync needlessly DB-heavy. The short TTL keeps manual
     // curation visible quickly while making the cache bounded by catalog size.
@@ -794,20 +795,14 @@ export class DeduplicationEngine {
                 break;
             uniqueSlug = `${cleanSlug}-${++suffix}`;
         }
-        const pool = typeof this.supabase.sql === 'function' ? this.supabase : null;
-        let lockHash = null;
-        if (pool) {
-            try {
-                const hashRes = await pool.sql(`SELECT hashtext('work_create:' || $1) as h`, [uniqueSlug]);
-                if (hashRes.rows?.[0]?.h !== undefined) {
-                    lockHash = parseInt(String(hashRes.rows[0].h), 10);
-                    await pool.sql(`SELECT pg_advisory_lock($1)`, [lockHash]);
-                }
-            }
-            catch (err) {
-                this.logger.warn('Advisory lock not acquired, falling back to slug check', { error: err?.message });
-            }
-        }
+        // Serialize per-slug creation in-process rather than issuing session-level
+        // pg_advisory_lock/unlock over pooled connections (which locks on one
+        // connection and warns "you don't own a lock of type ExclusiveLock" on another).
+        const previousLock = DeduplicationEngine.workCreateLocks.get(uniqueSlug) ?? Promise.resolve();
+        let releaseWorkCreateLock;
+        const currentLock = new Promise((resolve) => { releaseWorkCreateLock = resolve; });
+        DeduplicationEngine.workCreateLocks.set(uniqueSlug, currentLock);
+        await previousLock;
         try {
             // Re-check after acquiring lock in case concurrent worker created it
             const { data: recheck } = await this.supabase
@@ -978,11 +973,9 @@ export class DeduplicationEngine {
             };
         }
         finally {
-            if (lockHash !== null && pool) {
-                try {
-                    await pool.sql(`SELECT pg_advisory_unlock($1)`, [lockHash]);
-                }
-                catch { }
+            releaseWorkCreateLock();
+            if (DeduplicationEngine.workCreateLocks.get(uniqueSlug) === currentLock) {
+                DeduplicationEngine.workCreateLocks.delete(uniqueSlug);
             }
         }
     }
