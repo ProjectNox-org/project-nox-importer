@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { HostRateLimiter } from '../src/core/rate-limiter.js';
-import { AsyncSemaphore } from '../src/core/concurrency.js';
+import { SOURCE_CONCURRENCY_LIMITS, AsyncSemaphore } from '../src/core/concurrency.js';
 import { InstaHentaiAdapter } from '../src/sources/instahentai/instahentai-adapter.js';
 import { FleurBlancheAdapter } from '../src/sources/fleurblanche/fleurblanche-adapter.js';
 import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapter.js';
@@ -255,5 +255,51 @@ describe('Rodada D Importer Optimization Regressions', () => {
     expect(limiter.getHostRate('squadxfbs.com')).toBe(0.25);
     limiter.applyAdaptiveCeiling('squadxfbs.com', 6.0, 0);
     expect(limiter.getHostRate('squadxfbs.com')).toBe(6.0);
+  });
+
+  it('prevents MangaFlix HTTP 404 - defects from poisoning source health, accelerates STEADY ramp, and raises manhastro/fleurblanche wave efficiency', () => {
+    const patch = computeAdaptiveFailurePatch({
+      source: 'mangaflix',
+      baseRps: 6.0,
+      baseConcurrency: 6,
+      current: { health: 'HEALTHY', recoveryStage: 'STEADY', adaptiveRps: 6.0, adaptiveConcurrency: 6, minIntervalMs: 0 },
+      message: 'MangaFlix request failed: HTTP 404 - {"error":"Chapter not found"}',
+      retryAfterSeconds: 0,
+    });
+    expect(patch.isContentDefect).toBe(true);
+    expect(patch.health).toBe('HEALTHY');
+    expect(patch.adaptiveRps).toBe(6.0);
+    expect(patch.adaptiveConcurrency).toBe(6);
+
+    const t0 = Date.now() - 3 * 60_000;
+    const fastNudge = computeSuccessTransition({
+      baseRps: 6.0,
+      baseConcurrency: 6,
+      current: {
+        health: 'HEALTHY',
+        recoveryStage: 'STEADY',
+        recoverySuccessStreak: 3,
+        adaptiveRps: 0.25,
+        adaptiveConcurrency: 1,
+        learnedSafeRps: 0.25,
+        learnedSafeConcurrency: 1,
+        minIntervalMs: 0,
+        lastDegradedAt: new Date(t0),
+      },
+      nowMs: t0 + 3 * 60_000,
+    });
+    expect(fastNudge.adaptiveConcurrency).toBe(2);
+    expect(fastNudge.adaptiveRps).toBeGreaterThanOrEqual(0.65);
+
+    expect(SOURCE_CONCURRENCY_LIMITS.manhastro).toEqual({
+      maxChapters: 4,
+      fairMaxChapters: 4,
+      maxPagesPerChapter: 6,
+    });
+    expect(SOURCE_CONCURRENCY_LIMITS.fleurblanche).toEqual({
+      maxChapters: 5,
+      fairMaxChapters: 5,
+      maxPagesPerChapter: 6,
+    });
   });
 });
