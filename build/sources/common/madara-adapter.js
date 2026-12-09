@@ -8,6 +8,7 @@ export class MadaraAdapter {
     name;
     baseUrl;
     mangaSubString;
+    legacyHosts;
     /**
      * Madara homepages are frequently protected independently from their
      * catalog.  Probe the same catalog route fetchUpdatedWorks uses; subsequent
@@ -33,6 +34,7 @@ export class MadaraAdapter {
         this.name = options.name;
         this.baseUrl = options.baseUrl.replace(/\/$/, '');
         this.mangaSubString = options.mangaSubString || 'manga';
+        this.legacyHosts = new Set((options.legacyHosts || []).map((h) => h.trim().toLowerCase()).filter(Boolean));
         this.logger = new Logger(`MadaraAdapter:${this.id}`);
         const host = new URL(this.baseUrl).host;
         const rps = options.rateLimitRps || 4.5;
@@ -93,9 +95,30 @@ export class MadaraAdapter {
      * being parsed corrupts the canonical work.  This intentionally rejects
      * an unfamiliar URL shape rather than guessing its ownership.
      */
+    normalizeChapterUrl(sourceChapterId) {
+        const raw = sourceChapterId.startsWith('http')
+            ? sourceChapterId
+            : `${this.baseUrl}${sourceChapterId.startsWith('/') ? '' : '/'}${sourceChapterId}`;
+        if (!this.legacyHosts.size)
+            return raw;
+        try {
+            const parsed = new URL(raw);
+            if (this.legacyHosts.has(parsed.hostname.toLowerCase())) {
+                const canonical = new URL(this.baseUrl);
+                parsed.protocol = canonical.protocol;
+                parsed.hostname = canonical.hostname;
+                parsed.port = canonical.port;
+                return parsed.href;
+            }
+        }
+        catch {
+            // ignore invalid URLs
+        }
+        return raw;
+    }
     isChapterOwnedByWork(sourceWorkId, sourceChapterId) {
         try {
-            const chapterUrl = new URL(sourceChapterId, `${this.baseUrl}/`);
+            const chapterUrl = new URL(this.normalizeChapterUrl(sourceChapterId), `${this.baseUrl}/`);
             const sourceUrl = new URL(this.baseUrl);
             if (chapterUrl.origin !== sourceUrl.origin)
                 return false;
@@ -419,9 +442,7 @@ export class MadaraAdapter {
         return this.extractChaptersFromHtml(sourceWorkId, workUrl, await this.fetchHtml(workUrl));
     }
     async fetchChapterPages(sourceChapterId, _chapterNumber) {
-        const chapterUrl = sourceChapterId.startsWith('http')
-            ? sourceChapterId
-            : `${this.baseUrl}${sourceChapterId.startsWith('/') ? '' : '/'}${sourceChapterId}`;
+        const chapterUrl = this.normalizeChapterUrl(sourceChapterId);
         const html = await this.fetchHtml(chapterUrl);
         // 0. Detect text novel chapters disguised as manga
         // In WordPress Madara, web novel chapters render text in reading-content/text-left

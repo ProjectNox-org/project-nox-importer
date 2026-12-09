@@ -5,6 +5,7 @@ import { InstaHentaiAdapter } from '../src/sources/instahentai/instahentai-adapt
 import { FleurBlancheAdapter } from '../src/sources/fleurblanche/fleurblanche-adapter.js';
 import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapter.js';
 import { WpGalleryAdapter } from '../src/sources/common/wpgallery-adapter.js';
+import { FleurBlancheAdapter } from '../src/sources/fleurblanche/fleurblanche-adapter.js';
 import { KNOWN_PLACEHOLDER_HASHES, LiteExecutor } from '../src/lite/executor.js';
 import { SourcePerformanceTracker } from '../src/lite/source-performance.js';
 import { computeAdaptiveFailurePatch, computeSuccessTransition } from '../src/lite/adaptive-health.js';
@@ -255,5 +256,58 @@ describe('Rodada D Importer Optimization Regressions', () => {
     expect(limiter.getHostRate('squadxfbs.com')).toBe(0.25);
     limiter.applyAdaptiveCeiling('squadxfbs.com', 6.0, 0);
     expect(limiter.getHostRate('squadxfbs.com')).toBe(6.0);
+  });
+
+  it('fast-fails HostRateLimiter.acquire when host has >15s rate-limit block instead of hanging 60s', async () => {
+    const limiter = new HostRateLimiter(2.0);
+    limiter.handle429('cdn.mangotoons.com', '300');
+    await expect(limiter.acquire('cdn.mangotoons.com', undefined, 60_000)).rejects.toThrow(/SOURCE_RATE_LIMITED/);
+  });
+
+  it('excludes related-post thumbnails and wp-post-image from WpGalleryAdapter page extraction', async () => {
+    const html = `
+      <div class="post-box listaImagens">
+        <img src="https://nhentai.net.br/wp-content/uploads/2026/04/01.webp" />
+        <img src="https://nhentai.net.br/wp-content/uploads/2026/04/02.webp" />
+        <div class="thumb-conteudo">
+          <img width="241" height="334" src="https://nhentai.net.br/wp-content/uploads/2023/12/Rel-241x334.jpg" class="attachment-post-thumbnail size-post-thumbnail wp-post-image" />
+        </div>
+      </div>
+    `;
+    const fakeFetch = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/wp-json/wp/v2/posts/1')) {
+        return new Response(JSON.stringify({ id: 1, link: 'https://nhentai.net.br/ch1/', content: { rendered: '' } }), { status: 200 });
+      }
+      return new Response(html, { status: 200 });
+    };
+    const adapter = new WpGalleryAdapter(
+      { id: 'nhentaibr', name: 'NH', baseUrl: 'https://nhentai.net.br', rateLimitRps: 10 },
+      new HostRateLimiter(20),
+      fakeFetch as typeof fetch,
+    );
+    const pages = await adapter.fetchChapterPages('1|https://nhentai.net.br/ch1/');
+    expect(pages).toEqual([
+      'https://nhentai.net.br/wp-content/uploads/2026/04/01.webp',
+      'https://nhentai.net.br/wp-content/uploads/2026/04/02.webp',
+    ]);
+  });
+
+  it('normalizes legacy fbsquadx.com chapter URLs to squadxfbs.com for ownership checks and fetches', async () => {
+    const requested: string[] = [];
+    const fakeFetch = async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return new Response(
+        '<div class="reading-content"><img class="wp-manga-chapter-img" src="https://squadxfbs.com/wp-content/uploads/2026/01/01.webp" /></div>',
+        { status: 200 },
+      );
+    };
+    const adapter = new FleurBlancheAdapter(new HostRateLimiter(20), fakeFetch as typeof fetch);
+    expect(
+      adapter.isChapterOwnedByWork('under-the-moonlight', 'https://fbsquadx.com/manga/under-the-moonlight/capitulo-5/'),
+    ).toBe(true);
+    const pages = await adapter.fetchChapterPages('https://fbsquadx.com/manga/under-the-moonlight/capitulo-5/');
+    expect(requested[0]).toBe('https://squadxfbs.com/manga/under-the-moonlight/capitulo-5/');
+    expect(pages).toEqual(['https://squadxfbs.com/wp-content/uploads/2026/01/01.webp']);
   });
 });

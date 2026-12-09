@@ -9,6 +9,7 @@ export interface MadaraOptions {
   baseUrl: string;
   mangaSubString?: string; // default 'manga'
   rateLimitRps?: number;
+  legacyHosts?: string[];
 }
 
 export class MadaraAdapter implements SourceAdapter {
@@ -16,6 +17,7 @@ export class MadaraAdapter implements SourceAdapter {
   readonly name: string;
   readonly baseUrl: string;
   readonly mangaSubString: string;
+  private readonly legacyHosts: ReadonlySet<string>;
 
   /**
    * Madara homepages are frequently protected independently from their
@@ -47,6 +49,7 @@ export class MadaraAdapter implements SourceAdapter {
     this.name = options.name;
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
     this.mangaSubString = options.mangaSubString || 'manga';
+    this.legacyHosts = new Set((options.legacyHosts || []).map((h) => h.trim().toLowerCase()).filter(Boolean));
     this.logger = new Logger(`MadaraAdapter:${this.id}`);
 
     const host = new URL(this.baseUrl).host;
@@ -114,9 +117,29 @@ export class MadaraAdapter implements SourceAdapter {
    * being parsed corrupts the canonical work.  This intentionally rejects
    * an unfamiliar URL shape rather than guessing its ownership.
    */
+  protected normalizeChapterUrl(sourceChapterId: string): string {
+    const raw = sourceChapterId.startsWith('http')
+      ? sourceChapterId
+      : `${this.baseUrl}${sourceChapterId.startsWith('/') ? '' : '/'}${sourceChapterId}`;
+    if (!this.legacyHosts.size) return raw;
+    try {
+      const parsed = new URL(raw);
+      if (this.legacyHosts.has(parsed.hostname.toLowerCase())) {
+        const canonical = new URL(this.baseUrl);
+        parsed.protocol = canonical.protocol;
+        parsed.hostname = canonical.hostname;
+        parsed.port = canonical.port;
+        return parsed.href;
+      }
+    } catch {
+      // ignore invalid URLs
+    }
+    return raw;
+  }
+
   isChapterOwnedByWork(sourceWorkId: string, sourceChapterId: string): boolean {
     try {
-      const chapterUrl = new URL(sourceChapterId, `${this.baseUrl}/`);
+      const chapterUrl = new URL(this.normalizeChapterUrl(sourceChapterId), `${this.baseUrl}/`);
       const sourceUrl = new URL(this.baseUrl);
       if (chapterUrl.origin !== sourceUrl.origin) return false;
 
@@ -505,9 +528,7 @@ export class MadaraAdapter implements SourceAdapter {
   }
 
   async fetchChapterPages(sourceChapterId: string, _chapterNumber?: number): Promise<string[]> {
-    const chapterUrl = sourceChapterId.startsWith('http')
-      ? sourceChapterId
-      : `${this.baseUrl}${sourceChapterId.startsWith('/') ? '' : '/'}${sourceChapterId}`;
+    const chapterUrl = this.normalizeChapterUrl(sourceChapterId);
 
     const html = await this.fetchHtml(chapterUrl);
 
