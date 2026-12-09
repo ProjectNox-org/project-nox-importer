@@ -446,7 +446,8 @@ describe('V7 Metadata & Lockstep Auditor Definitive Suite', () => {
     const runtimeSrc = readFileSync(resolve(__dirname, '../src/lite/runtime.ts'), 'utf-8');
     expect(runtimeSrc).toContain('staggerOffset');
     expect(runtimeSrc).toContain('new HostRateLimiter(5.0)');
-    expect(runtimeSrc).toContain('this.metadataTurboMode.enabled ? 15_000 : 60_000');
+    expect(runtimeSrc).toContain('this.metadataTurboMode.enabled ? 15_000 : (knownMapping ? 10_000 : 2_000)');
+    expect(runtimeSrc).toContain('this.sourceRateLimiter.isHostPressured(host)');
   });
 
   it('21. finish() routes V7 metadata tasks to sourceMetadataDb and skips chapter ready-work refresh', () => {

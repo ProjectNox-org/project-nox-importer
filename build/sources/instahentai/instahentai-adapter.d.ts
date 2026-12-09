@@ -7,6 +7,8 @@ export declare class InstaHentaiAdapter implements SourceAdapter {
     readonly name = "InstaHentai";
     readonly baseUrl = "https://instahentai.com";
     private logger;
+    private readerToken;
+    private tokenRefreshPromise;
     constructor(rateLimiter?: HostRateLimiter, transport?: typeof fetch);
     private get headers();
     private fetchHtml;
@@ -20,6 +22,8 @@ export declare class InstaHentaiAdapter implements SourceAdapter {
     fetchWorkSnapshot(sourceWorkId: string, _signal?: AbortSignal): Promise<SourceWorkSnapshot>;
     fetchWorkDetails(sourceWorkId: string): Promise<SourceWorkDetails>;
     fetchChapters(sourceWorkId: string): Promise<SourceChapterSummary[]>;
+    private extractReaderImages;
+    private extractReaderToken;
     fetchChapterPages(sourceChapterId: string, _chapterNumber?: number): Promise<string[]>;
     searchWorks(query: string): Promise<SourceWorkSummary[]>;
 }

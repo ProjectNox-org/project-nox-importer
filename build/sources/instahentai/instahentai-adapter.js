@@ -8,6 +8,8 @@ export class InstaHentaiAdapter {
     name = 'InstaHentai';
     baseUrl = 'https://instahentai.com';
     logger = new Logger('InstaHentaiAdapter');
+    readerToken = null;
+    tokenRefreshPromise = null;
     constructor(rateLimiter = new HostRateLimiter(2.0), transport = fetch) {
         this.rateLimiter = rateLimiter;
         this.transport = transport;
@@ -174,19 +176,81 @@ export class InstaHentaiAdapter {
     async fetchChapters(sourceWorkId) {
         return (await this.fetchWorkSnapshot(sourceWorkId)).chapters;
     }
+    extractReaderImages(html) {
+        const urls = [];
+        // Restrict parsing to the reader container (#Imagens) so site logos, #thumbHis
+        // and protetor.webp ad-gate placeholders are never accepted as chapter pages.
+        const containerMatch = html.match(/<div[^>]+id=["']Imagens["'][^>]*>([\s\S]*?)<\/div>/i);
+        const scope = containerMatch ? containerMatch[1] : '';
+        const imgMatches = scope
+            ? [...scope.matchAll(/<img[^>]+(?:data-src|src)=["']([^"']+)["']/gi)]
+            : [...html.matchAll(/(?:data-src|src)=["'](https?:\/\/cdn\.instahentai\.com\/static\/[^"']+)["']/gi)];
+        for (const m of imgMatches) {
+            const u = decodeHtmlEntities(m[1]).replace(/[\r\n\t\s]+/g, '').trim();
+            if (!u || /protetor\.webp/i.test(u) || /\/wp-content\/uploads\//i.test(u))
+                continue;
+            if (u.startsWith('http') && !urls.includes(u)) {
+                urls.push(u);
+            }
+        }
+        return urls;
+    }
+    extractReaderToken(html) {
+        // When missing/expired token is sent, the chapter page renders an ad link
+        // wrapping protetor.webp: <a href="...?a=ler-.../?token=594366&u=...">
+        const linkMatches = html.matchAll(/<a[^>]+href=["']([^"']*[?&]a=[^"']*token[^"']*)["']/gi);
+        for (const match of linkMatches) {
+            const rawHref = decodeHtmlEntities(match[1]);
+            try {
+                const parsed = new URL(rawHref, this.baseUrl);
+                const aParam = parsed.searchParams.get('a');
+                if (!aParam)
+                    continue;
+                const inner = new URL(decodeURIComponent(aParam), this.baseUrl);
+                const token = inner.searchParams.get('token')?.trim();
+                if (token)
+                    return token;
+            }
+            catch {
+                const m = rawHref.match(/token(?:=|%3D)([a-zA-Z0-9_-]+)/i);
+                if (m?.[1])
+                    return m[1];
+            }
+        }
+        return null;
+    }
     async fetchChapterPages(sourceChapterId, _chapterNumber) {
         const chSlug = sourceChapterId.replace(/^\//, '').replace(/\/$/, '').replace(/^ler\//, '');
-        const url = `${this.baseUrl}/ler/${chSlug}/?echo=true`;
-        const html = await this.fetchHtml(url);
-        const urls = [];
-        const imgMatches = [
-            ...html.matchAll(/class="[^"]*cap[^"]*"[\s\S]*?<img[^>]+(?:data-src|src)="([^"]+)"/gi),
-            ...html.matchAll(/(?:data-src|src)="([^"]+cdn\.instahentai\.com\/static\/[^"]+)"/gi),
-        ];
-        for (const m of imgMatches) {
-            const u = m[1].replace(/[\r\n\t\s]+/g, '').trim();
-            if (u && !urls.includes(u)) {
-                urls.push(u);
+        const buildUrl = (token) => token ? `${this.baseUrl}/ler/${chSlug}/?token=${encodeURIComponent(token)}` : `${this.baseUrl}/ler/${chSlug}/`;
+        const currentToken = this.readerToken;
+        let html = await this.fetchHtml(buildUrl(currentToken));
+        let urls = this.extractReaderImages(html);
+        if (urls.length === 0) {
+            if (!this.tokenRefreshPromise) {
+                this.tokenRefreshPromise = (async () => {
+                    const freshToken = this.extractReaderToken(html);
+                    if (freshToken) {
+                        this.readerToken = freshToken;
+                        return freshToken;
+                    }
+                    // Retry once without stale token in case cached token expired mid-flight
+                    if (currentToken) {
+                        const unauthHtml = await this.fetchHtml(buildUrl(null));
+                        const fallbackToken = this.extractReaderToken(unauthHtml);
+                        if (fallbackToken) {
+                            this.readerToken = fallbackToken;
+                            return fallbackToken;
+                        }
+                    }
+                    return null;
+                })().finally(() => {
+                    this.tokenRefreshPromise = null;
+                });
+            }
+            const resolvedToken = await this.tokenRefreshPromise;
+            if (resolvedToken && resolvedToken !== currentToken) {
+                html = await this.fetchHtml(buildUrl(resolvedToken));
+                urls = this.extractReaderImages(html);
             }
         }
         return urls;

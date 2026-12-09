@@ -31,6 +31,7 @@ interface Bucket {
   lastUsedAt: number;
   minIntervalMs?: number;
   lastAcquireAt?: number;
+  activeWaiters?: number;
 }
 
 export class HostRateLimiter {
@@ -148,6 +149,17 @@ export class HostRateLimiter {
     return this.getBucket(host).ratePerSecond;
   }
 
+  public isHostPressured(host: string): boolean {
+    const bucket = this.buckets.get(host);
+    if (!bucket) return false;
+    const now = Date.now();
+    if (bucket.blockedUntil > now) return true;
+    if ((bucket.activeWaiters || 0) > 0) return true;
+    const elapsedSeconds = (now - bucket.lastRefill) / 1000;
+    const estTokens = Math.min(bucket.capacity, bucket.tokens + elapsedSeconds * bucket.ratePerSecond);
+    return estTokens < 1.25;
+  }
+
   /** Compact, host-anonymous diagnostic state for the Lite heartbeat. */
   public getSummary(activeWithinMs = 5 * 60_000): {
     activeHosts: number; blockedHosts: number; minRatePerSecond: number | null;
@@ -174,52 +186,56 @@ export class HostRateLimiter {
   async acquire(host: string, signal?: AbortSignal, maxWaitMs = 120_000): Promise<void> {
     const bucket = this.getBucket(host);
     const t0 = performance.now();
+    bucket.activeWaiters = (bucket.activeWaiters || 0) + 1;
+    try {
+      while (true) {
+        signal?.throwIfAborted();
+        if (performance.now() - t0 >= maxWaitMs) {
+          throw new Error(`Host rate-limit wait exceeded ${maxWaitMs}ms for ${host}`);
+        }
+        const now = Date.now();
 
-    while (true) {
-      signal?.throwIfAborted();
-      if (performance.now() - t0 >= maxWaitMs) {
-        throw new Error(`Host rate-limit wait exceeded ${maxWaitMs}ms for ${host}`);
-      }
-      const now = Date.now();
-
-      // Check if blocked due to 429 Retry-After
-      if (bucket.blockedUntil > now) {
-        const waitMs = Math.min(bucket.blockedUntil - now, Math.max(1, maxWaitMs - (performance.now() - t0)));
-        this.logger.debug(`Host ${host} is rate-blocked, waiting ${waitMs}ms`);
-        await abortableDelay(waitMs, signal);
-        continue;
-      }
-
-      // Check minIntervalMs pacing floor
-      if (bucket.minIntervalMs && bucket.minIntervalMs > 0 && bucket.lastAcquireAt) {
-        const sinceLast = now - bucket.lastAcquireAt;
-        if (sinceLast < bucket.minIntervalMs) {
-          const waitMs = Math.min(bucket.minIntervalMs - sinceLast, Math.max(1, maxWaitMs - (performance.now() - t0)));
+        // Check if blocked due to 429 Retry-After
+        if (bucket.blockedUntil > now) {
+          const waitMs = Math.min(bucket.blockedUntil - now, Math.max(1, maxWaitMs - (performance.now() - t0)));
+          this.logger.debug(`Host ${host} is rate-blocked, waiting ${waitMs}ms`);
           await abortableDelay(waitMs, signal);
           continue;
         }
+
+        // Check minIntervalMs pacing floor
+        if (bucket.minIntervalMs && bucket.minIntervalMs > 0 && bucket.lastAcquireAt) {
+          const sinceLast = now - bucket.lastAcquireAt;
+          if (sinceLast < bucket.minIntervalMs) {
+            const waitMs = Math.min(bucket.minIntervalMs - sinceLast, Math.max(1, maxWaitMs - (performance.now() - t0)));
+            await abortableDelay(waitMs, signal);
+            continue;
+          }
+        }
+
+        // Refill tokens
+        const elapsedSeconds = (now - bucket.lastRefill) / 1000;
+        bucket.tokens = Math.min(bucket.capacity, bucket.tokens + elapsedSeconds * bucket.ratePerSecond);
+        bucket.lastRefill = now;
+
+        if (bucket.tokens >= 1) {
+          bucket.tokens -= 1;
+          bucket.lastAcquireAt = now;
+          const actualWaitMs = performance.now() - t0;
+          telemetryCollector.recordRateLimitWait(host, actualWaitMs);
+          return;
+        }
+
+        // Wait until at least 1 token is available + random jitter
+        const timeForTokenMs = Math.ceil(((1 - bucket.tokens) / bucket.ratePerSecond) * 1000);
+        const jitter = Math.floor(Math.random() * 30) + 5;
+        await abortableDelay(
+          Math.min(timeForTokenMs + jitter, Math.max(1, maxWaitMs - (performance.now() - t0))),
+          signal
+        );
       }
-
-      // Refill tokens
-      const elapsedSeconds = (now - bucket.lastRefill) / 1000;
-      bucket.tokens = Math.min(bucket.capacity, bucket.tokens + elapsedSeconds * bucket.ratePerSecond);
-      bucket.lastRefill = now;
-
-      if (bucket.tokens >= 1) {
-        bucket.tokens -= 1;
-        bucket.lastAcquireAt = now;
-        const actualWaitMs = performance.now() - t0;
-        telemetryCollector.recordRateLimitWait(host, actualWaitMs);
-        return;
-      }
-
-      // Wait until at least 1 token is available + random jitter
-      const timeForTokenMs = Math.ceil(((1 - bucket.tokens) / bucket.ratePerSecond) * 1000);
-      const jitter = Math.floor(Math.random() * 30) + 5;
-      await abortableDelay(
-        Math.min(timeForTokenMs + jitter, Math.max(1, maxWaitMs - (performance.now() - t0))),
-        signal
-      );
+    } finally {
+      bucket.activeWaiters = Math.max(0, (bucket.activeWaiters || 1) - 1);
     }
   }
 

@@ -23,6 +23,8 @@ export const KNOWN_PLACEHOLDER_HASHES = new Set<string>([
   'd4037c32bc7444cd03b967e71bb411a7e4c88acbbd21e396a4beafdaf86189ff', // MrTenzus AddText banner 2
   'd47f06f2a4a7e37891b5096f4256ae01aee2c15140fbaca1343c11d3765f02a3', // Tiraninha cachorrinhocapa
   '1c52c84ed88f6b813b2c6b3e34bca86ba9733c3756b3e3c0fec5f1595fb0b046', // Galax Scanlator Blog.png
+  '630fe574d7755d943742a737532b4e03b1cf9e66ea9aa34bab8281f39d450818', // InstaHentai protetor.webp redirect guard
+  '54a145674e74176d3e48cbb42669bbbcd0927ae9e2f1c48a030580957e494448', // Galax Scans redirect guard banner
 ]);
 
 const withTimeout = async <T>(operation: Promise<T>, timeoutMs: number, code: string): Promise<T> => {
@@ -658,7 +660,7 @@ export class LiteExecutor {
   }
 
   public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
-    const saturated: string[] = [];
+    const saturatedSet = new Set<string>();
     const candidateSources = new Set<string>(this.sourceSlots.keys());
     if (extraActiveBySource) {
       for (const s of extraActiveBySource.keys()) candidateSources.add(s);
@@ -671,9 +673,20 @@ export class LiteExecutor {
       const hardCap = isSlow
         ? Math.min(2, SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2)
         : (SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2);
-      if (active >= hardCap) saturated.push(source);
+      if (active >= hardCap) saturatedSet.add(source);
     }
-    return saturated;
+    if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && this.hasPrimaryAlternative()) {
+      const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
+      const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
+      if (!hasAmpleIdleGlobalCapacity) {
+        for (const source of new Set([...candidateSources, ...Object.keys(SOURCE_CONCURRENCY_LIMITS)])) {
+          if (this.performanceTracker.getTier(source) === 'SLOW') {
+            saturatedSet.add(source);
+          }
+        }
+      }
+    }
+    return [...saturatedSet];
   }
 
   private demandAwareSourceCapacity(source: string, configured: number): number {
@@ -851,7 +864,18 @@ export class LiteExecutor {
     }
     const saturated = [...saturatedSet];
     const hasAvailableAlternative = [...this.fairDemandSources].some((s) => !saturatedSet.has(s));
-    return hasAvailableAlternative ? saturated : [];
+    if (hasAvailableAlternative) return saturated;
+    // Never return [] when hard-saturated or gate-starved SLOW sources exist, otherwise
+    // workers spin-claim saturated sources only to yield them back immediately.
+    const hardSaturated = new Set<string>(this.getHardSaturatedSources(extraActiveBySource));
+    if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && !hasAmpleIdleGlobalCapacity) {
+      for (const source of saturatedSet) {
+        if (this.performanceTracker.getTier(source) === 'SLOW') {
+          hardSaturated.add(source);
+        }
+      }
+    }
+    return [...hardSaturated];
   }
 
   private sourceSlot(source: string): AsyncSemaphore {
@@ -1362,7 +1386,11 @@ export class LiteExecutor {
     const routeSnapshot = await this.routes(task);
     const routeLookupMs = performance.now() - routeLookupStartedAt;
     const legacy = routeSnapshot.legacy;
-    if (legacy?.publishedAt) {
+    const forceReimportBrokenMedia = Boolean(
+      (task.checkpoint as Record<string, unknown> | undefined)?.forceReimportBrokenMedia
+      || (task.payload as Record<string, unknown> | undefined)?.forceReimportBrokenMedia,
+    );
+    if (legacy?.publishedAt && !forceReimportBrokenMedia) {
       const chapterId = await this.createOrLoadChapter(task, legacy);
       await this.queue.finish(task, workerId, {
         state: 'DONE', checkpoint: { chapterId, publishedAt: legacy.publishedAt.toISOString(), legacyPublishedReuse: true },
@@ -1613,6 +1641,7 @@ export class LiteExecutor {
         let chapterId = existingChapterId ?? canonicalChapterId(String(task.workId), String(task.chapterKey));
         dbPreparationMs = performance.now() - dbPreparationStartedAt;
         let mediaIds: string[];
+        const preHashes: (string | undefined)[] = new Array(urls.length);
         const mediaPipelineStartedAt = performance.now();
         try {
           mediaIds = await mapBounded(urls, this.getPageConcurrencyForSource(route.source, urls.length), async (url, index) => {
@@ -1745,8 +1774,18 @@ export class LiteExecutor {
             }
             let { bytes, image } = downloaded;
             const preSha = calculateSha256(bytes);
-            if (urls.length === 1 && KNOWN_PLACEHOLDER_HASHES.has(preSha)) {
+            preHashes[index] = preSha;
+            if (/protetor\.webp/i.test(url) || (urls.length <= 3 && KNOWN_PLACEHOLDER_HASHES.has(preSha))) {
               throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
+            }
+            const filledHashes = preHashes.filter((h): h is string => Boolean(h));
+            if (filledHashes.length === urls.length) {
+              if (filledHashes.every((h) => KNOWN_PLACEHOLDER_HASHES.has(h))) {
+                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:${preSha}`);
+              }
+              if (urls.length >= 4 && new Set(filledHashes).size === 1) {
+                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER:uniform_${preSha}`);
+              }
             }
             try {
               const opt = await withTimeout(

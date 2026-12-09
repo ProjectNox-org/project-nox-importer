@@ -240,6 +240,7 @@ type SourceProbeRecord = {
     | 'NOT_FOUND'
     | 'REJECTED_AMBIGUOUS'
     | 'DEFERRED_EXTERNAL_ERROR'
+    | 'DEFERRED_HOST_PRESSURE'
     | 'ADAPTER_MISSING';
   queries: string[];
   candidateCount: number;
@@ -3293,7 +3294,8 @@ export class ImporterLiteRuntime {
         await this.withCatalogLeaseHeartbeat(task, workerId, () => this.catalog(task, workerId));
         if (adultOnlyPrefer && !this.stopped && this.isRuntimeLeader && !this.shouldPauseLowPriorityMetadata()) {
           const timer = setTimeout(() => {
-            for (let i = 0; i < 6; i++) void this.runNewWorkCatalog();
+            const slots = Math.max(0, 2 - this.newWorkCatalogGate.queued);
+            for (let i = 0; i < slots; i++) void this.runNewWorkCatalog();
           }, 200);
           timer.unref();
         }
@@ -3414,7 +3416,10 @@ export class ImporterLiteRuntime {
               const seenSummaryIds = new Set<string>();
               for (const query of queryCandidates) {
                 queriesExecuted.push(query);
-                const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : 60_000;
+                if (!this.metadataTurboMode.enabled && !knownMapping && this.sourceRateLimiter.isHostPressured(host)) {
+                  break;
+                }
+                const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : (knownMapping ? 10_000 : 2_000);
                 await this.sourceRateLimiter.acquire(host, undefined, rateLimitTimeout);
                 const summaries = await this.sourceMetadataGate.runExclusive(async () => {
                   return withTimeout(adapter.searchWorks(query), CROSS_SOURCE_METADATA_TIMEOUT_MS, 'CROSS_SOURCE_SEARCH_TIMEOUT');
@@ -3465,7 +3470,16 @@ export class ImporterLiteRuntime {
               continue;
             }
 
-            const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : 60_000;
+            if (!this.metadataTurboMode.enabled && !knownMapping && this.sourceRateLimiter.isHostPressured(host)) {
+              result.sourceProbes![source] = {
+                outcome: 'DEFERRED_HOST_PRESSURE',
+                queries: queriesExecuted,
+                candidateCount,
+                topCandidateTitle,
+              };
+              continue;
+            }
+            const rateLimitTimeout = this.metadataTurboMode.enabled ? 15_000 : (knownMapping ? 10_000 : 2_000);
             await this.sourceRateLimiter.acquire(host, undefined, rateLimitTimeout);
             const details = await this.sourceMetadataGate.runExclusive(async () => {
               return withTimeout(adapter.fetchWorkDetails(selected!.sourceWorkId), CROSS_SOURCE_METADATA_TIMEOUT_MS,

@@ -381,23 +381,51 @@ export class WpGalleryAdapter implements SourceAdapter {
         }
 
         if (pages.length === 0) {
-          // Try div.listaImagens ul.post-fotos img or galeria img or all content imgs
-          const galleryImgs = html.matchAll(
-            /(?:class=["'][^"']*(?:post-fotos|listaImagens|galeria|galeria-foto|entry-content)[^"']*["'][\s\S]*?)?<img[^>]+(?:data-src|src)=["']([^"']+)["']/gi
+          // Extract only from the gallery/content container, stopping before reaction widgets,
+          // related-posts carousels, or comments so theme icons (e.g. angry-512x512.png) and
+          // unrelated thumbnails are never mistaken for chapter pages.
+          const startMatch =
+            html.match(/<div\b[^>]*class=["'][^"']*\b(?:galeria-foto|post-fotos|galeriaConteudo|listaImagens)\b[^"']*["'][^>]*>/i) ||
+            html.match(/<div\b[^>]*class=["'][^"']*\bentry-content\b[^"']*["'][^>]*>/i);
+          let scopedHtml = startMatch && startMatch.index !== undefined
+            ? html.slice(startMatch.index)
+            : html;
+          const stopIdx = scopedHtml.search(
+            /<div\b[^>]*class=["'][^"']*\b(?:post-reacoes|reacoes|related|relacionad|comments-area|wp-post-navigation)\b|<section\b[^>]*id=["']comments["']|Você também pode gostar|Veja também/i
           );
+          if (stopIdx > 0) {
+            scopedHtml = scopedHtml.slice(0, stopIdx);
+          }
+          // Strip reaction/footer icon blocks inside listaImagens when present
+          scopedHtml = scopedHtml.replace(/<ul\b[^>]*class=["'][^"']*(?:reacoes|reactions)[^"']*["'][\s\S]*?<\/ul>/gi, '');
+
+          const galleryImgs = scopedHtml.matchAll(/<img\b[^>]+>/gi);
           const candidatePairs: Array<{ raw: string; stripped: string }> = [];
           for (const gm of galleryImgs) {
-            const rawSrc = gm[1];
-            const strippedSrc = rawSrc.replace(/-\d+x\d+(?=\.\w+$)/, '');
-
+            const tag = gm[0];
+            const srcMatch = tag.match(/\b(?:data-lazy-src|data-src|src)=["']([^"']+)["']/i);
+            if (!srcMatch?.[1]) continue;
+            const rawSrc = decodeHtmlEntities(srcMatch[1]).trim();
+            if (!rawSrc || rawSrc.startsWith('data:')) continue;
+            if (this.ignoreImageUrlRegex && this.ignoreImageUrlRegex.test(rawSrc)) continue;
+            const lowRaw = rawSrc.toLowerCase();
             if (
-              !strippedSrc.toLowerCase().includes('avatar') &&
-              !strippedSrc.toLowerCase().includes('logo') &&
-              !strippedSrc.toLowerCase().includes('banner') &&
-              !strippedSrc.toLowerCase().includes('selo') &&
-              !strippedSrc.toLowerCase().endsWith('.gif') &&
-              !strippedSrc.toLowerCase().includes('live-action') &&
-              (strippedSrc.includes('wp-content/uploads') || strippedSrc.match(/\.(jpe?g|png|webp|avif)/i))
+              lowRaw.includes('/wp-content/themes/') ||
+              lowRaw.includes('/wp-content/plugins/') ||
+              lowRaw.includes('avatar') ||
+              lowRaw.includes('logo') ||
+              lowRaw.includes('banner') ||
+              lowRaw.includes('selo') ||
+              lowRaw.endsWith('.gif') ||
+              lowRaw.includes('live-action')
+            ) {
+              continue;
+            }
+            const strippedSrc = rawSrc.replace(/-\d+x\d+(?=\.\w+$)/, '');
+            if (
+              strippedSrc.includes('wp-content/uploads') ||
+              strippedSrc.includes('googleusercontent.com') ||
+              strippedSrc.match(/\.(jpe?g|png|webp|avif)/i)
             ) {
               candidatePairs.push({ raw: rawSrc, stripped: strippedSrc });
             }
