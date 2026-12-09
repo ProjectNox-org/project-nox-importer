@@ -372,8 +372,16 @@ export class WpGalleryAdapter {
                             continue;
                         }
                         const strippedSrc = rawSrc.replace(/-\d+x\d+(?=\.\w+$)/, '');
+                        let isGoogleUserContent = false;
+                        try {
+                            const host = new URL(strippedSrc, this.baseUrl).hostname.toLowerCase();
+                            isGoogleUserContent = host === 'googleusercontent.com' || host.endsWith('.googleusercontent.com');
+                        }
+                        catch {
+                            isGoogleUserContent = false;
+                        }
                         if (strippedSrc.includes('wp-content/uploads') ||
-                            strippedSrc.includes('googleusercontent.com') ||
+                            isGoogleUserContent ||
                             strippedSrc.match(/\.(jpe?g|png|webp|avif)/i)) {
                             candidatePairs.push({ raw: rawSrc, stripped: strippedSrc });
                         }
