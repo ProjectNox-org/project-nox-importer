@@ -689,11 +689,11 @@ export class LiteExecutor {
     const fairCap = Math.min(configured, sourceLimits?.fairMaxChapters ?? configured);
     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
     const idleWorkers = Math.max(0, this.effectiveChapterAdmissionCap - totalActive);
-    if (idleWorkers < (isSlow ? 4 : 2)) return baseCap;
+    if (idleWorkers < (isSlow ? 2 : 1)) return baseCap;
     const effectiveMax = isSlow ? Math.min(fairCap, 2) : fairCap;
     if (baseCap >= effectiveMax) return baseCap;
     // B-097: a expansão nunca passa do teto efetivo de admissão (uma fonte não tem mais assentos que o total).
-    return Math.min(effectiveMax, this.effectiveChapterAdmissionCap, baseCap + Math.min(isSlow ? 1 : 3, idleWorkers - 1));
+    return Math.min(effectiveMax, this.effectiveChapterAdmissionCap, baseCap + Math.min(isSlow ? 2 : 3, idleWorkers));
   }
 
   public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
@@ -719,7 +719,7 @@ export class LiteExecutor {
     }
     if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && this.hasPrimaryAlternative(saturatedSet)) {
       const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
-      const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
+      const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 1);
       if (!hasAmpleIdleGlobalCapacity) {
         for (const source of new Set([...candidateSources, ...Object.keys(SOURCE_CONCURRENCY_LIMITS)])) {
           if (this.performanceTracker.getTier(source) === 'SLOW') {
@@ -1022,7 +1022,7 @@ export class LiteExecutor {
           slowPermitHeld = true;
         } catch {
           const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
-          const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
+          const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 1);
           if (this.hasUnsaturatedPrimaryAlternative() && !hasAmpleIdleGlobalCapacity) {
             if (!allowFallbackOnSaturation) {
               this.recentlyYieldedSources.set(source, Date.now() + 1_500);
