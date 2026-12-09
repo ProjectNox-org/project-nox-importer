@@ -294,6 +294,28 @@ export function buildWorkIsAdultWithTagSetSql(alias = 'w', adultTaggedAlias = 'a
   )`;
 }
 
+export function buildWorkIsAdultWithTagIdsSql(alias = 'w', adultTagIdsCte = 'adult_tag_ids'): string {
+  if (!SAFE_SQL_ALIAS_RE.test(alias) || !SAFE_SQL_ALIAS_RE.test(adultTagIdsCte)) {
+    throw new Error(`Unsafe SQL alias: ${alias}/${adultTagIdsCte}`);
+  }
+  return `(
+    UPPER(BTRIM(COALESCE(${alias}.content_rating, ''))) IN (${ADULT_CONTENT_RATINGS_SQL})
+    OR COALESCE(${alias}.age_rating, 0) >= 18
+    OR EXISTS (
+      SELECT 1
+      FROM work_tags wt
+      JOIN ${adultTagIdsCte} ati ON ati.id = wt.tag_id
+      WHERE wt.work_id = ${alias}.id
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM importer_work_mappings iwm
+      WHERE iwm.work_id = ${alias}.id
+        AND lower(iwm.source) IN (${ADULT_ONLY_SOURCES_SQL})
+    )
+  )`;
+}
+
 export function buildWorkIsAdultSql(alias = 'w'): string {
   if (!SAFE_SQL_ALIAS_RE.test(alias)) throw new Error(`Unsafe SQL alias: ${alias}`);
   return `(

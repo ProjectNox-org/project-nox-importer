@@ -8,7 +8,7 @@ import { STORED_MAPPING_ALIAS_FIELDS, STORED_MAPPING_TAG_FIELDS } from './mappin
 import { ADULT_ONLY_SOURCES } from '../core/content-rating.js';
 import { classifySourceFailure, computeAdaptiveFailurePatch, computeProbeRecoveredPatch, computeSuccessTransition, } from './adaptive-health.js';
 import { runDeterministicAutoRecoveryCycle } from './error-recovery.js';
-import { ADULT_ONLY_SOURCES_SQL, buildAdultTagPredicateSql, buildWorkIsAdultWithTagSetSql, classifyPublicationCategory, } from './category-balancer.js';
+import { ADULT_ONLY_SOURCES_SQL, buildAdultTagPredicateSql, buildWorkIsAdultWithTagIdsSql, classifyPublicationCategory, } from './category-balancer.js';
 function normalizeEnqueuePayload(input) {
     const payload = { ...(input.payload || {}) };
     if (input.taskType === 'IMPORT_CHAPTER' && !payload.orderKey) {
@@ -2265,7 +2265,7 @@ export class LiteRepository {
         }
         const currentFocusKeys = [...new Set([...dbPinnedWorkKeys, ...(this.p1FocusWorkKeys || [])])];
         const adultTagSqlPred = buildAdultTagPredicateSql('tg');
-        const adultWorkSqlPred = buildWorkIsAdultWithTagSetSql('cw', 'atw');
+        const adultWorkSqlPred = buildWorkIsAdultWithTagIdsSql('cw', 'adult_tag_ids');
         const buildRunnableTaskFilterSql = (workKeyExpr, sourceFilterSql) => `
       EXISTS (
         SELECT 1 FROM (
@@ -2334,10 +2334,6 @@ export class LiteRepository {
         SELECT tg.id
         FROM tags tg
         WHERE ${adultTagSqlPred}
-      ), adult_tagged_works AS MATERIALIZED (
-        SELECT DISTINCT wt.work_id
-        FROM work_tags wt
-        WHERE wt.tag_id IN (SELECT id FROM adult_tag_ids)
       ), raw_normal_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -2345,7 +2341,6 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2363,7 +2358,7 @@ export class LiteRepository {
               AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 384
+        LIMIT 192
       ), candidate_normal_works AS (
         SELECT rnw.work_key, rnw.work_id, rnw.next_run_at, rnw.last_claimed_at
         FROM raw_normal_works rnw
@@ -2377,7 +2372,6 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2395,7 +2389,7 @@ export class LiteRepository {
               AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 96
+        LIMIT 48
       ), candidate_normal_empty_works AS (
         SELECT rnew.work_key, rnew.work_id, rnew.next_run_at, rnew.last_claimed_at
         FROM raw_normal_empty_works rnew
@@ -2409,7 +2403,6 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2427,7 +2420,7 @@ export class LiteRepository {
               AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 400
+        LIMIT 192
       ), candidate_adult_works AS (
         SELECT raw.work_key, raw.work_id, raw.next_run_at, raw.last_claimed_at
         FROM raw_adult_works raw
@@ -2441,7 +2434,6 @@ export class LiteRepository {
                rw.last_claimed_at
         FROM importer_lite_ready_works rw
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2459,7 +2451,7 @@ export class LiteRepository {
               AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 160
+        LIMIT 64
       ), candidate_adult_empty_works AS (
         SELECT raew.work_key, raew.work_id, raew.next_run_at, raew.last_claimed_at
         FROM raw_adult_empty_works raew
@@ -2484,7 +2476,6 @@ export class LiteRepository {
         JOIN works cw ON cw.id = NULLIF(substring(rw.work_key from 6), '')::uuid
         JOIN importer_work_mappings iwm ON iwm.work_id = cw.id
         JOIN runnable_diverse_sources rds ON rds.source = iwm.source
-        LEFT JOIN adult_tagged_works atw ON atw.work_id = cw.id
         WHERE rw.priority = 2
           AND rw.operation_rank <= 1
           AND rw.work_key LIKE 'work:%'
@@ -2501,7 +2492,7 @@ export class LiteRepository {
           pr.last_claimed_at,
           row_number() OVER (PARTITION BY pr.source, pr.is_adult ORDER BY pr.rn ASC) AS rn2
         FROM pre_ranked_source_diverse pr
-        WHERE pr.rn <= 60
+        WHERE pr.rn <= 20
           AND ${buildRunnableTaskFilterSql('pr.work_key', 'rcs.source = pr.source')}
       ), candidate_source_diverse_works AS (
         SELECT esd.work_key, esd.work_id, esd.next_run_at, esd.last_claimed_at
