@@ -165,7 +165,7 @@ export class HostRateLimiter {
     /**
      * Acquire a token for host with jitter and sleep if necessary
      */
-    async acquire(host, signal, maxWaitMs = 120_000) {
+    async acquire(host, signal, maxWaitMs = 25_000) {
         const bucket = this.getBucket(host);
         const t0 = performance.now();
         bucket.activeWaiters = (bucket.activeWaiters || 0) + 1;

@@ -747,4 +747,97 @@ describe('Rodada D Importer Optimization Regressions', () => {
       delete process.env.V3_P2_CHAPTER_PACED_INTERVAL_MS;
     }
   });
+
+  it('recovers productive SLOW sources (>=75% success, <=65s/ch), excludes failingSources from focus & slow-pool starvation, and caps hipercool at 4', async () => {
+    const tracker = new SourcePerformanceTracker({ useWarmStartPriors: false });
+    // Simulate a fast-turnaround source with occasional 404/retries (~80% success) recovering out of SLOW
+    for (let i = 0; i < 4; i++) tracker.recordChapterOutcome('fleurblanche', { succeeded: false, durationMs: 25_000 });
+    expect(tracker.getTier('fleurblanche')).toBe('SLOW');
+    for (let i = 0; i < 12; i++) tracker.recordPageDownload('fleurblanche', 1_400, 350_000);
+    for (let i = 0; i < 6; i++) tracker.recordChapterOutcome('fleurblanche', { succeeded: true, durationMs: 42_000, pageCount: 16 });
+    expect(tracker.getTier('fleurblanche')).not.toBe('SLOW');
+
+    // Simulate a 0%-success source like gomangas/littletyrant
+    for (let i = 0; i < 6; i++) tracker.recordChapterOutcome('gomangas', { succeeded: false, durationMs: 120_000 });
+    expect(tracker.isSeverelyFailing('gomangas')).toBe(true);
+    expect(tracker.getFailingSources()).toContain('gomangas');
+
+    // Executor must NOT blacklist SLOW sources in getHardSaturatedSources when the only primary source is saturated or failing
+    const executor = new LiteExecutor(
+      {} as Pool,
+      {} as LiteRepository,
+      {} as SourceRegistry,
+      {} as StorageProvider,
+      '00000000-0000-4000-8000-000000000099',
+      new AsyncSemaphore(24, 'test-downloads-seg05'),
+      8,
+      new AsyncSemaphore(64, 'test-buffers-seg05'),
+      new HostRateLimiter(5),
+      24,
+    );
+    executor.setPerformanceTracker(tracker);
+    for (let i = 0; i < 5; i++) tracker.recordChapterOutcome('nhentaibr', { succeeded: false, durationMs: 120_000 });
+    executor.setFairSourceDemandCounts(new Map([
+      ['animy', 4],
+      ['gomangas', 10],
+      ['nhentaibr', 20],
+    ]));
+    // Drain slowBackgroundGate to 0 available
+    const slowGate = (executor as any).slowBackgroundGate as AsyncSemaphore;
+    while (slowGate.tryAcquire()) { /* drain */ }
+    // Saturate the only healthy primary source ('animy')
+    const inFlight = new Map<string, number>([['animy', SOURCE_CONCURRENCY_LIMITS.animy.maxChapters]]);
+    const hardSaturated = executor.getHardSaturatedSources(inFlight);
+    expect(hardSaturated).toContain('animy');
+    expect(hardSaturated).not.toContain('nhentaibr');
+
+    // Focus cohort must evict failingSources behind healthy sources and cap hipercool <= 4 in 36-work cohorts
+    const rows: any[] = [];
+    for (let i = 0; i < 10; i++) {
+      const id = `00000000-0000-4000-9610-${String(i).padStart(12, '0')}`;
+      rows.push({
+        work_key: `work:${id}`, work_id: id, remaining_chapters: 30,
+        oldest_task_at: '2026-12-09T01:00:00Z', pub_chapter_count: 5,
+        runnable_sources: ['gomangas'], healthy_runnable_sources: ['gomangas'],
+        has_recorded_routes: true, work_kind: 'MANHWA', content_rating: 'GENERAL', age_rating: 0, genres: ['acao'],
+      });
+    }
+    for (let i = 0; i < 10; i++) {
+      const id = `00000000-0000-4000-9620-${String(i).padStart(12, '0')}`;
+      rows.push({
+        work_key: `work:${id}`, work_id: id, remaining_chapters: 30,
+        oldest_task_at: '2026-12-09T01:00:00Z', pub_chapter_count: 5,
+        runnable_sources: ['hipercool'], healthy_runnable_sources: ['hipercool'],
+        has_recorded_routes: true, work_kind: 'MANHWA', content_rating: 'ADULT_18', age_rating: 18, genres: ['hentai'],
+      });
+    }
+    const healthyPool = ['animy', 'pizzariascan', 'neotoons', 'fleurblanche', 'nhentaibr', 'hanamiheaven', 'manhastro', 'mangaflix'];
+    for (let i = 0; i < 40; i++) {
+      const id = `00000000-0000-4000-9630-${String(i).padStart(12, '0')}`;
+      const src = healthyPool[i % healthyPool.length];
+      const isAdult = i % 2 === 1;
+      rows.push({
+        work_key: `work:${id}`, work_id: id, remaining_chapters: 20,
+        oldest_task_at: '2026-12-09T01:00:00Z', pub_chapter_count: 4,
+        runnable_sources: [src], healthy_runnable_sources: [src],
+        has_recorded_routes: true, work_kind: 'MANHWA',
+        content_rating: isAdult ? 'ADULT_18' : 'GENERAL', age_rating: isAdult ? 18 : 0,
+        genres: isAdult ? ['hentai'] : ['acao'],
+      });
+    }
+    const fakePool = {
+      query: vi.fn(async (sql: string) => (sql.includes('FROM importer_lite_ready_works') ? { rows } : { rows: [] })),
+    } as any;
+    const repo = new LiteRepository(fakePool, fakePool);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 36,
+      maxPerSource: 2,
+      sourceTiers: tracker.getTierMap([...healthyPool, 'gomangas', 'hipercool']),
+      failingSources: new Set(tracker.getFailingSources()),
+      categoryCaps: { normal: 18, adult: 18 },
+    });
+    expect(snap.focusWorkCount).toBe(36);
+    expect(snap.focusSources.gomangas ?? 0).toBe(0);
+    expect(snap.focusSources.hipercool ?? 0).toBeLessThanOrEqual(4);
+  });
 });

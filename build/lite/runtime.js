@@ -1918,14 +1918,14 @@ export class ImporterLiteRuntime {
             const slightMajor = Math.max(4, targetSize - slightMinor);
             const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
             if (sampleCount >= 15) {
-                if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 12)
+                if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 13)
                     || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 8.0)) {
                     return { normal: minor, adult: major };
                 }
                 if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 10.0) {
                     return { normal: slightMinor, adult: slightMajor };
                 }
-                if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 12)
+                if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 13)
                     || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 8.0)) {
                     return { normal: major, adult: minor };
                 }
@@ -1935,15 +1935,23 @@ export class ImporterLiteRuntime {
             }
             return { normal: half, adult: targetSize - half };
         })();
+        const trackedSources = typeof this.sourcePerformance.getTrackedSources === 'function'
+            ? this.sourcePerformance.getTrackedSources()
+            : [];
         const sourceTiers = this.sourcePerformance.getTierMap([
             ...this.executor.getFairSourceDemand(),
+            ...trackedSources,
             'nexus', 'taimumangas', 'tankouhentai', 'pizzariascan', 'nocturnesummer',
             'mangaflix', 'mangotoons', 'hipercool', 'manhastro',
         ]);
+        const failingSources = typeof this.sourcePerformance.getFailingSources === 'function'
+            ? new Set(this.sourcePerformance.getFailingSources())
+            : undefined;
         this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({
             targetSize,
             maxPerSource: targetSize >= 24 ? 3 : 2,
             sourceTiers,
+            ...(failingSources?.size ? { failingSources } : {}),
             categoryCaps,
         })
             .then((snap) => {
@@ -3561,7 +3569,7 @@ export class ImporterLiteRuntime {
             const parsed = Number(raw);
             return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
         }
-        return process.env.NODE_ENV === 'test' ? 0 : 20_000;
+        return process.env.NODE_ENV === 'test' ? 0 : 25_000;
     }
     scheduleAsyncOnboardingComplementaryEnrichment(item) {
         const workIds = this.pendingOnboardingComplementaryWorkIds ??= new Set();
@@ -3996,7 +4004,7 @@ export class ImporterLiteRuntime {
                 }
                 if (!this.claimGate.tryAcquire()) {
                     telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB', 'claim-serialization');
-                    await sleep(25 + Math.floor(Math.random() * 25));
+                    await sleep(75 + Math.floor(Math.random() * 65));
                     continue;
                 }
                 let task = null;
@@ -4231,7 +4239,7 @@ export class ImporterLiteRuntime {
                 && p2ChapterIntervalMs > 0
                 && !this.p2ChapterPacedInFlight
                 && (this.lastP2ChapterPacedAt === 0 || Date.now() - this.lastP2ChapterPacedAt >= p2ChapterIntervalMs)
-                && this.chapterAdmissionGate.available >= 2
+                && this.chapterAdmissionGate.available >= 1
                 && !this.shouldPauseLowPriorityMetadata()
                 && typeof this.queue.claimP2PacedChapter === 'function') {
                 this.lastP2ChapterPacedAt = Date.now();
@@ -4302,7 +4310,7 @@ export class ImporterLiteRuntime {
                     const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${exclKey}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
-                    const memoTtlMs = requireP1A ? 1200 : 900;
+                    const memoTtlMs = requireP1A ? 1500 : 1200;
                     if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs) {
                         return null;
                     }

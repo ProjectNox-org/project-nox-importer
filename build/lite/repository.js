@@ -2186,6 +2186,7 @@ export class LiteRepository {
         const maxPerSource = Math.max(2, Math.min(16, Math.floor(options.maxPerSource || 6)));
         const categoryPoolSize = Math.max(8, Math.min(48, Math.floor(options.categoryPoolSize || 36)));
         const sourceTiers = options.sourceTiers;
+        const failingSources = options.failingSources;
         const maxFastPerSource = (options.maxPerSource !== undefined && options.maxPerSource <= 3)
             ? Math.min(3, Math.max(maxPerSource, 3))
             : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
@@ -2657,8 +2658,19 @@ export class LiteRepository {
             const healthyList = Array.isArray(row.healthy_runnable_sources)
                 ? row.healthy_runnable_sources.map((item) => String(item || '')).filter(Boolean)
                 : [];
-            const isDegraded = hasHealthyColumn && runnableList.length > 0 && healthyList.length === 0;
-            const effectivePool = healthyList.length > 0 ? healthyList : runnableList;
+            const nonFailingHealthy = failingSources?.size
+                ? healthyList.filter((s) => !failingSources.has(s))
+                : healthyList;
+            const nonFailingRunnable = failingSources?.size
+                ? runnableList.filter((s) => !failingSources.has(s))
+                : runnableList;
+            const isDegraded = (hasHealthyColumn && runnableList.length > 0 && healthyList.length === 0)
+                || (Boolean(failingSources?.size) && runnableList.length > 0 && nonFailingRunnable.length === 0);
+            const effectivePool = nonFailingHealthy.length > 0
+                ? nonFailingHealthy
+                : nonFailingRunnable.length > 0
+                    ? nonFailingRunnable
+                    : (healthyList.length > 0 ? healthyList : runnableList);
             const runnableSource = effectivePool.length > 0
                 ? [...effectivePool].sort((a, b) => speedRankFor(a) - speedRankFor(b))[0]
                 : null;
@@ -2887,6 +2899,8 @@ export class LiteRepository {
                 return Math.max(6, maxEmergencySourceCeiling);
             if (desiredSize >= 20 && source === 'fleurblanche')
                 return category === 'NORMAL' ? 2 : 3;
+            if (desiredSize >= 20 && source === 'hipercool')
+                return 4;
             if (desiredSize >= 20 && source === 'manhastro')
                 return 4;
             if (desiredSize >= 20 && source === 'mrtenzus')
@@ -3163,6 +3177,7 @@ export class LiteRepository {
                             return false;
                         }
                         const isCappedSlowishFocus = (desiredSize >= 20 && chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'NORMAL' ? 2 : 3))
+                            || (desiredSize >= 20 && chosen.source === 'hipercool' && chosenSourceCount >= 3)
                             || (chosen.source === 'manhastro' && chosenSourceCount >= 3)
                             || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
                             || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
@@ -3174,6 +3189,7 @@ export class LiteRepository {
                             && chosen.category === 'ADULT_18'
                             && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap;
                         if (isEmergencyPass && desiredSize >= 20 && ((chosen.source === 'fleurblanche' && chosenSourceCount >= 3)
+                            || (chosen.source === 'hipercool' && chosenSourceCount >= 4)
                             || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
                             || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
                             || (chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST' && chosenSourceCount >= 2)
@@ -3288,13 +3304,15 @@ export class LiteRepository {
                                     ? 2
                                     : effSrc === 'fleurblanche' && desiredSize >= 20
                                         ? 3
-                                        : effSrc === 'manhastro'
-                                            ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 6) : 3)
-                                            : effSrc === 'mrtenzus'
-                                                ? 1
-                                                : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
-                                                    ? 2
-                                                    : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
+                                        : effSrc === 'hipercool' && desiredSize >= 20
+                                            ? 4
+                                            : effSrc === 'manhastro'
+                                                ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 6) : 3)
+                                                : effSrc === 'mrtenzus'
+                                                    ? 1
+                                                    : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
+                                                        ? 2
+                                                        : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
                                 if ((sourceCounts.get(effSrc) || 0) >= srcCap)
                                     continue;
                                 chosen.source = effSrc;

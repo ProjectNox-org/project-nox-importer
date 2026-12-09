@@ -193,7 +193,7 @@ export class HostRateLimiter {
   /**
    * Acquire a token for host with jitter and sleep if necessary
    */
-  async acquire(host: string, signal?: AbortSignal, maxWaitMs = 120_000): Promise<void> {
+  async acquire(host: string, signal?: AbortSignal, maxWaitMs = 25_000): Promise<void> {
     const bucket = this.getBucket(host);
     const t0 = performance.now();
     bucket.activeWaiters = (bucket.activeWaiters || 0) + 1;

@@ -231,7 +231,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     // New PT-BR sources (discovery batch 2026-11-29)
     animy: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },
     neotoons: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 3 },
-    hipertoon: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 3 },
+    hipertoon: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 3 },
     egotoons: { maxChapters: 3, fairMaxChapters: 3, maxPagesPerChapter: 4 },
     zinnes: { maxChapters: 3, maxPagesPerChapter: 6 },
     cerisescans: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },

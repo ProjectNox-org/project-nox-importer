@@ -367,6 +367,7 @@ export declare class LiteRepository {
         maxPerSource?: number;
         categoryPoolSize?: number;
         sourceTiers?: ReadonlyMap<string, 'FAST' | 'NORMAL' | 'SLOW'>;
+        failingSources?: ReadonlySet<string>;
         categoryCaps?: {
             normal: number;
             adult: number;

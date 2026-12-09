@@ -151,6 +151,7 @@ export declare class LiteExecutor {
         receipts: UploadBatchSnapshot;
     };
     private hasPrimaryAlternative;
+    private hasUnsaturatedPrimaryAlternative;
     private computeSlowPoolBudget;
     private sourceCapacity;
     private baseSourceCapacity;
