@@ -1,0 +1,161 @@
+import { describe, expect, it, vi } from 'vitest';
+import { LiteExecutor } from '../executor.js';
+import { AsyncSemaphore } from '../../core/concurrency.js';
+import { SourcePerformanceTracker } from '../source-performance.js';
+import { LiteRepository } from '../repository.js';
+import { ImporterLiteRuntime } from '../runtime.js';
+
+describe('adult-deep-optimization', () => {
+  it('expands work-conserving capacity with >=1 idle worker for primary sources and >=2 for SLOW', () => {
+    const tracker = new SourcePerformanceTracker();
+    // Mark mangaflix as SLOW (15s/page) and taimumangas as FAST
+    for (let i = 0; i < 15; i++) {
+      tracker.recordPageDownload('mangaflix', 15_000, 100_000);
+      tracker.recordPageDownload('taimumangas', 250, 100_000);
+    }
+    const queue = {
+      uploadReceipts: vi.fn(async () => new Map()),
+      yieldForSourceFairness: vi.fn(async () => {}),
+    } as any;
+    const executor = new LiteExecutor(
+      {} as any,
+      queue,
+      {} as any,
+      {} as any,
+      'importer-user',
+      new AsyncSemaphore(24, 'downloads'),
+      8,
+      new AsyncSemaphore(48, 'buffered'),
+      undefined,
+      24,
+    );
+    executor.setPerformanceTracker(tracker);
+    executor.setFairSourceDemandCounts(new Map([
+      ['taimumangas', 10],
+      ['mangaflix', 5],
+      ['fleurblanche', 5],
+    ]));
+
+    // With 0 active workers, idleWorkers = 24 -> primary & slow expand within their fair caps.
+    const capNoActive = (executor as any).sourceCapacity('taimumangas');
+    expect(capNoActive).toBeGreaterThanOrEqual(4);
+
+    // Even when 22 of 24 slots are active (2 idle), SLOW is NOT excluded by slowBackgroundGate saturation.
+    const slotFleur = (executor as any).sourceSlot('fleurblanche');
+    slotFleur.setCapacity(24);
+    for (let i = 0; i < 22; i++) slotFleur.tryAcquire();
+    const hardSat = executor.getHardSaturatedSources();
+    expect(hardSat).not.toContain('mangaflix');
+  });
+
+  it('caps SLOW works in P1 focus cohort to <=35% and excludes already-published chapters from runnable filter', async () => {
+    const queries: string[] = [];
+    const db = {
+      query: vi.fn(async (sql: string) => {
+        queries.push(sql);
+        if (/FROM settings/i.test(sql)) return { rows: [] };
+        if (/FROM importer_work_lifecycle/i.test(sql)) return { rows: [] };
+        if (/WITH current_focus_works/i.test(sql)) {
+          // 12 SLOW adult works + 12 NORMAL/FAST adult works
+          const rows = [
+            ...Array.from({ length: 12 }, (_, i) => ({
+              work_key: `work:00000000-0000-0000-0000-0000000001${String(i).padStart(2, '0')}`,
+              category: 'ADULT_18',
+              tier: 'P1_A',
+              source: 'mangaflix',
+              remaining_chapters: 3,
+              is_internal_gap: false,
+              is_degraded: false,
+              is_new: false,
+              is_existing_focus: false,
+              popularity_tier: 'NORMAL',
+              genre: 'hentai',
+              kind: 'manga',
+            })),
+            ...Array.from({ length: 12 }, (_, i) => ({
+              work_key: `work:00000000-0000-0000-0000-0000000002${String(i).padStart(2, '0')}`,
+              category: 'ADULT_18',
+              tier: 'P1_A',
+              source: 'taimumangas',
+              remaining_chapters: 3,
+              is_internal_gap: false,
+              is_degraded: false,
+              is_new: false,
+              is_existing_focus: false,
+              popularity_tier: 'NORMAL',
+              genre: 'hentai',
+              kind: 'manga',
+            })),
+          ];
+          return { rows };
+        }
+        return { rows: [] };
+      }),
+    } as any;
+
+    const repo = new LiteRepository(db);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 20,
+      maxPerSource: 4,
+      sourceTiers: new Map([
+        ['mangaflix', 'SLOW'],
+        ['taimumangas', 'FAST'],
+      ]),
+      categoryCaps: { normal: 8, adult: 12 },
+    });
+
+    const slowCount = snap.focusSources?.mangaflix ?? 0;
+    expect(slowCount).toBeLessThanOrEqual(7); // 35% of 20 = 7
+    const focusSql = queries.find((q) => /WITH current_focus_works/i.test(q)) || '';
+    expect(focusSql).toContain('pub_done.published_at IS NOT NULL');
+  });
+
+  it('memoizes empty tier claims across empty exclusions and avoids redundant P1_A SQL calls when P1_A pool is empty', async () => {
+    const claimCalls: Array<Record<string, unknown>> = [];
+    const queue = {
+      getP1FocusWorkKeys: () => ['work:n1', 'work:a1'],
+      getP1CategoryFocusWorkKeys: (cat: string) => (cat === 'ADULT_18' ? ['work:a1'] : ['work:n1']),
+      getP1TieredCategoryFocusWorkKeys: (tier: string, cat: string) => {
+        if (tier === 'P1_A') return []; // No P1_A keys in either category
+        return cat === 'ADULT_18' ? ['work:a1'] : ['work:n1'];
+      },
+      claim: vi.fn(async (_w: string, _l: number, opts: Record<string, unknown>) => {
+        claimCalls.push(opts);
+        return null;
+      }),
+      refreshP1FocusGroup: vi.fn(async () => null),
+    } as any;
+
+    const runtime = Object.create(ImporterLiteRuntime.prototype);
+    runtime.isRuntimeLeader = true;
+    runtime.manualProtectiveStop = { active: false };
+    runtime.idleClaimUntil = 0;
+    runtime.lastFreshP0ProbeAt = Date.now();
+    runtime.lastP2ChapterPacedAt = Date.now();
+    runtime.getP2ChapterPacedIntervalMs = () => 0;
+    runtime.refreshP1FocusGroupNow = vi.fn(async () => {});
+    runtime.queue = queue;
+    runtime.config = { QUEUE_LEASE_DURATION_SECONDS: 60 };
+    runtime.isDualCategoryBalancingEnabled = () => true;
+    runtime.executor = {
+      getSaturatedFairSources: () => [],
+      getHardSaturatedSources: () => [],
+    };
+    runtime.getCategoryBalancer = () => ({
+      choosePreferredCategory: () => 'ADULT_18',
+      ratePerMin: () => 2,
+    });
+    runtime.workerLiveness = new Map();
+    runtime.inFlightClaimSourceByTaskId = new Map();
+
+    await runtime.claimNext('w-1', true);
+    // Should NOT call (otherCat, requireP1A=true) when otherCat has 0 P1_A keys:
+    // 1: (ADULT_18, true, S), 2: (ADULT_18, false, S), 3: (NORMAL, false, S), 4: (ANY:ANY:H) = 4 calls max
+    expect(claimCalls.length).toBe(4);
+
+    // Immediate second call with same empty state should hit emptyTierClaimMemo (0 new SQL calls)
+    claimCalls.length = 0;
+    await runtime.claimNext('w-2', true);
+    expect(claimCalls.length).toBe(0);
+  });
+});

@@ -1979,7 +1979,7 @@ export class ImporterLiteRuntime {
             : undefined;
         this.p1FocusRefreshInFlight = this.queue.refreshP1FocusGroup({
             targetSize,
-            maxPerSource: targetSize >= 24 ? 3 : 2,
+            maxPerSource: targetSize >= 24 ? 4 : 2,
             sourceTiers,
             ...(failingSources?.size ? { failingSources } : {}),
             categoryCaps,
@@ -4033,13 +4033,13 @@ export class ImporterLiteRuntime {
                     this.setWorkerLiveness(workerId, 'IDLE');
                     telemetryCollector.setSlotState(slotIndex, 'WAITING_BARRIER', 'empty-cooldown');
                     const remainingCooldownMs = Math.max(0, this.emptyClaimCooldownUntil - Date.now());
-                    await sleep(Math.max(25, Math.min(200, remainingCooldownMs + Math.floor(Math.random() * 40))));
+                    await sleep(Math.max(15, Math.min(80, remainingCooldownMs + Math.floor(Math.random() * 20))));
                     continue;
                 }
                 if (!this.claimGate.tryAcquire()) {
-                    this.setWorkerLiveness(workerId, 'IDLE');
+                    this.setWorkerLiveness(workerId, 'CLAIM');
                     telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB', 'claim-serialization');
-                    await sleep(15 + Math.floor(Math.random() * 25));
+                    await sleep(10 + Math.floor(Math.random() * 20));
                     continue;
                 }
                 let task = null;
@@ -4094,13 +4094,13 @@ export class ImporterLiteRuntime {
                         if (this.lastClaimFilteredByExclusions) {
                             this.setWorkerLiveness(workerId, 'IDLE');
                             telemetryCollector.setSlotState(slotIndex, 'IDLE');
-                            await sleep(120 + Math.floor(Math.random() * 80));
+                            await sleep(40 + Math.floor(Math.random() * 35));
                             continue;
                         }
-                        this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 120 + Math.floor(Math.random() * 80));
+                        this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 60 + Math.floor(Math.random() * 40));
                         this.setWorkerLiveness(workerId, 'IDLE');
                         telemetryCollector.setSlotState(slotIndex, 'IDLE');
-                        await sleep(120 + Math.floor(Math.random() * 80));
+                        await sleep(60 + Math.floor(Math.random() * 40));
                         continue;
                     }
                     if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
@@ -4132,8 +4132,18 @@ export class ImporterLiteRuntime {
                     if (trackedClaimTaskId) {
                         this.inFlightClaimSourceByTaskId.delete(trackedClaimTaskId);
                     }
-                    if (task) {
-                        this.emptyTierClaimMemo?.clear();
+                    if (task && this.emptyTierClaimMemo?.size) {
+                        const claimedCat = activeCategory || this.getTaskCategoryFast(task);
+                        if (claimedCat) {
+                            for (const key of this.emptyTierClaimMemo.keys()) {
+                                if (key.startsWith(`${claimedCat}:`) || key === 'ANY:ANY:H') {
+                                    this.emptyTierClaimMemo.delete(key);
+                                }
+                            }
+                        }
+                        else {
+                            this.emptyTierClaimMemo.clear();
+                        }
                     }
                     if (isP2ChapterClaimed)
                         this.p2ChapterPacedInFlight = false;
@@ -4343,7 +4353,7 @@ export class ImporterLiteRuntime {
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
                     const memoTtlMs = requireP1A ? 350 : 250;
-                    const isSupersetOfMemoExcl = memo && memo.exclSet.size > 0
+                    const isSupersetOfMemoExcl = memo
                         ? [...memo.exclSet].every((s) => exclSet.has(s))
                         : false;
                     if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs && isSupersetOfMemoExcl) {
@@ -4364,30 +4374,30 @@ export class ImporterLiteRuntime {
                             // soft-excluded cannot return anything either until a hard-excluded source frees up.
                             memoMap.set(`${cat}:${requireP1A ? 'A' : 'B'}:S`, { at: nowMs, focusSig, exclSet });
                         }
-                    }
-                    if (memoMap.size > 32) {
-                        const oldestKey = memoMap.keys().next().value;
-                        if (oldestKey)
-                            memoMap.delete(oldestKey);
+                        if (memoMap.size > 32) {
+                            const oldestKey = memoMap.keys().next().value;
+                            if (oldestKey)
+                                memoMap.delete(oldestKey);
+                        }
                     }
                     return null;
                 };
                 // Keep P1-A strictly ahead of P1-B within each category, always exhausting hard-cap P1-A
                 // capacity in preferredCat before admitting P1-B, and only spilling to otherCat afterward.
+                const prefHasP1A = (preferredCat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys).length > 0;
+                const otherHasP1A = (otherCat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys).length > 0;
                 task = await tryClaimCategoryTier(preferredCat, true, false);
-                if (!task && hardExcludedForMemo.length < excludedSources.length) {
+                if (!task && prefHasP1A && hardExcludedForMemo.length < excludedSources.length) {
                     task = await tryClaimCategoryTier(preferredCat, true, true);
                 }
                 if (!task)
                     task = await tryClaimCategoryTier(preferredCat, false, false);
-                if (!task)
+                if (!task && otherHasP1A)
                     task = await tryClaimCategoryTier(otherCat, true, false);
                 if (!task)
                     task = await tryClaimCategoryTier(otherCat, false, false);
                 if (!task && hardExcludedForMemo.length < excludedSources.length) {
                     task = await tryClaimCategoryTier(preferredCat, false, true);
-                    if (!task)
-                        task = await tryClaimCategoryTier(otherCat, true, true);
                     if (!task)
                         task = await tryClaimCategoryTier(otherCat, false, true);
                 }
@@ -4395,7 +4405,7 @@ export class ImporterLiteRuntime {
                     const anyExclSet = new Set(hardExcludedForMemo);
                     const anyMemo = memoMap.get('ANY:ANY:H');
                     const anyNowMs = Date.now();
-                    const anySuperset = anyMemo && anyMemo.exclSet.size > 0
+                    const anySuperset = anyMemo
                         ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
                         : false;
                     if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 250 && anySuperset)) {

@@ -2191,10 +2191,7 @@ export class LiteRepository {
             ? Math.min(3, Math.max(maxPerSource, 3))
             : Math.max(maxPerSource, Math.ceil(desiredSize * 0.55));
         const maxSlowPerSource = Math.min(maxPerSource, 1);
-        const adultFocusWeighted = Boolean(options.categoryCaps && options.categoryCaps.adult > options.categoryCaps.normal);
-        const maxTotalSlowInFocus = adultFocusWeighted
-            ? Math.max(6, Math.floor(desiredSize * 0.55))
-            : Math.max(4, Math.floor(desiredSize * 0.4));
+        const maxTotalSlowInFocus = Math.max(4, Math.floor(desiredSize * 0.35));
         const COLD_BOOT_CONSERVATIVE_SLOW = new Set(['manhastro', 'mrtenzus']);
         const degradedSources = new Set();
         const maxForSource = (source) => {
@@ -2276,6 +2273,12 @@ export class LiteRepository {
           FROM importer_lite_tasks rt
           WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
             AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+            AND NOT EXISTS (
+              SELECT 1 FROM chapters pub_done
+              WHERE pub_done.work_id = rt.work_id
+                AND pub_done.canonical_chapter_key = rt.chapter_key
+                AND pub_done.published_at IS NOT NULL
+            )
           ORDER BY COALESCE(NULLIF(rt.payload->>'orderKey', ''), rt.chapter_key) ASC, rt.next_run_at ASC, rt.created_at ASC
           LIMIT 1
         ) ft_chk
