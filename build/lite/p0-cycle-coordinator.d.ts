@@ -72,6 +72,7 @@ export interface P0CoverageSummary {
     totalEntries: number;
     truncated: boolean;
     sampleSize: number;
+    countsBySourceAndStatus?: Record<string, Record<string, number>>;
 }
 export interface P0CycleMetadata {
     sourceFailures: Record<string, P0SourceFailure>;
@@ -206,6 +207,7 @@ export declare class P0CycleCoordinator {
     private readonly coverage;
     private loaded;
     constructor(options: P0CycleCoordinatorOptions);
+    private ensureLoadedInternal;
     /**
      * Rehydrates the last cycle, including its catalogs and audit matrix. A
      * RUNNING cycle is intentionally resumed with the same id after a reboot.
