@@ -411,6 +411,7 @@ export class LiteExecutor {
   private effectiveChapterAdmissionCap: number;
   private performanceTracker: SourcePerformanceTracker | null = null;
   private readonly slowBackgroundGate: AsyncSemaphore;
+  private readonly recentlyYieldedSources = new Map<string, number>();
   // Held from byte download through Telegram acknowledgement. Receipt
   // persistence retains only scalar metadata, never image bytes, so it can
   // overlap the next bounded page wave without weakening the memory budget.
@@ -660,7 +661,12 @@ export class LiteExecutor {
   }
 
   public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
+    const now = Date.now();
     const saturatedSet = new Set<string>();
+    for (const [yieldedSrc, expiresAt] of this.recentlyYieldedSources) {
+      if (expiresAt > now) saturatedSet.add(yieldedSrc);
+      else this.recentlyYieldedSources.delete(yieldedSrc);
+    }
     const candidateSources = new Set<string>(this.sourceSlots.keys());
     if (extraActiveBySource) {
       for (const s of extraActiveBySource.keys()) candidateSources.add(s);
@@ -981,6 +987,7 @@ export class LiteExecutor {
           const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
           if (this.hasPrimaryAlternative() && !hasAmpleIdleGlobalCapacity) {
             if (!allowFallbackOnSaturation) {
+              this.recentlyYieldedSources.set(source, Date.now() + 1_500);
               await this.queue.yieldForSourceFairness(task, workerId, 4_000);
             }
             return null;
@@ -1024,6 +1031,7 @@ export class LiteExecutor {
       if (allowFallbackOnSaturation) {
         return null;
       }
+      this.recentlyYieldedSources.set(source, Date.now() + 1_500);
       await this.queue.yieldForSourceFairness(task, workerId, priorityReservation ? 1_000 : 3_000);
       return null;
     } finally {
@@ -1680,6 +1688,18 @@ export class LiteExecutor {
           );
           sourceFetchMs = performance.now() - sourceFetchStartedAt;
           if (!urls.length || urls.length > 1000) throw new Error('INVALID_PAGE_MANIFEST');
+          if (urls.length <= 2 && urls.some((u) => /(?:logo|banner|avatar|thumb|promo|donate|pix|discord|telegram|recrutamento|parceria)/i.test(u))) {
+            throw new Error('CHAPTER_CONTENT_INVALID_PLACEHOLDER:SUSPICIOUS_LOW_PAGE_ASSET');
+          }
+          const manifestHost = hostFor(urls[0]);
+          if (manifestHost && typeof (this.sourceRateLimiter as any).getBlockedRemainingMs === 'function') {
+            const blockedMs = (this.sourceRateLimiter as any).getBlockedRemainingMs(manifestHost);
+            if (blockedMs > 5_000) {
+              const rateErr: any = new Error(`SOURCE_RATE_LIMITED: ${manifestHost} blocked for ${Math.ceil(blockedMs / 1000)}s`);
+              rateErr.retryAfter = Math.ceil(blockedMs / 1000);
+              throw rateErr;
+            }
+          }
         } catch (error) { throw sourceFailure(error); }
         const pageManifestHash = calculateSha256(Buffer.from(JSON.stringify(urls)));
         const previousManifestHash = typeof task.checkpoint.pageManifestHash === 'string' ? task.checkpoint.pageManifestHash : null;
@@ -1798,7 +1818,7 @@ export class LiteExecutor {
             try {
               if (host) {
                 const rateLimitStartedAt = performance.now();
-                await this.sourceRateLimiter.acquire(host, admissionController.signal);
+                await this.sourceRateLimiter.acquire(host, admissionController.signal, Math.min(this.pageAdmissionTimeoutMs, 25_000));
                 rateLimitWaitMs += performance.now() - rateLimitStartedAt;
               }
               const initialReservationBytes = unknownPageInitialReservationBytes(this.pageBytes.capacityBytes);

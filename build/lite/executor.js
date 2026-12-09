@@ -404,6 +404,7 @@ export class LiteExecutor {
     effectiveChapterAdmissionCap;
     performanceTracker = null;
     slowBackgroundGate;
+    recentlyYieldedSources = new Map();
     // Held from byte download through Telegram acknowledgement. Receipt
     // persistence retains only scalar metadata, never image bytes, so it can
     // overlap the next bounded page wave without weakening the memory budget.
@@ -638,7 +639,14 @@ export class LiteExecutor {
         return Math.min(fairCap, this.effectiveChapterAdmissionCap, baseCap + Math.min(3, idleWorkers - 1));
     }
     getHardSaturatedSources(extraActiveBySource) {
+        const now = Date.now();
         const saturatedSet = new Set();
+        for (const [yieldedSrc, expiresAt] of this.recentlyYieldedSources) {
+            if (expiresAt > now)
+                saturatedSet.add(yieldedSrc);
+            else
+                this.recentlyYieldedSources.delete(yieldedSrc);
+        }
         const candidateSources = new Set(this.sourceSlots.keys());
         if (extraActiveBySource) {
             for (const s of extraActiveBySource.keys())
@@ -945,6 +953,7 @@ export class LiteExecutor {
                     const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
                     if (this.hasPrimaryAlternative() && !hasAmpleIdleGlobalCapacity) {
                         if (!allowFallbackOnSaturation) {
+                            this.recentlyYieldedSources.set(source, Date.now() + 1_500);
                             await this.queue.yieldForSourceFairness(task, workerId, 4_000);
                         }
                         return null;
@@ -986,6 +995,7 @@ export class LiteExecutor {
             if (allowFallbackOnSaturation) {
                 return null;
             }
+            this.recentlyYieldedSources.set(source, Date.now() + 1_500);
             await this.queue.yieldForSourceFairness(task, workerId, priorityReservation ? 1_000 : 3_000);
             return null;
         }
@@ -1628,6 +1638,18 @@ export class LiteExecutor {
                         sourceFetchMs = performance.now() - sourceFetchStartedAt;
                         if (!urls.length || urls.length > 1000)
                             throw new Error('INVALID_PAGE_MANIFEST');
+                        if (urls.length <= 2 && urls.some((u) => /(?:logo|banner|avatar|thumb|promo|donate|pix|discord|telegram|recrutamento|parceria)/i.test(u))) {
+                            throw new Error('CHAPTER_CONTENT_INVALID_PLACEHOLDER:SUSPICIOUS_LOW_PAGE_ASSET');
+                        }
+                        const manifestHost = hostFor(urls[0]);
+                        if (manifestHost && typeof this.sourceRateLimiter.getBlockedRemainingMs === 'function') {
+                            const blockedMs = this.sourceRateLimiter.getBlockedRemainingMs(manifestHost);
+                            if (blockedMs > 5_000) {
+                                const rateErr = new Error(`SOURCE_RATE_LIMITED: ${manifestHost} blocked for ${Math.ceil(blockedMs / 1000)}s`);
+                                rateErr.retryAfter = Math.ceil(blockedMs / 1000);
+                                throw rateErr;
+                            }
+                        }
                     }
                     catch (error) {
                         throw sourceFailure(error);
@@ -1750,7 +1772,7 @@ export class LiteExecutor {
                                 try {
                                     if (host) {
                                         const rateLimitStartedAt = performance.now();
-                                        await this.sourceRateLimiter.acquire(host, admissionController.signal);
+                                        await this.sourceRateLimiter.acquire(host, admissionController.signal, Math.min(this.pageAdmissionTimeoutMs, 25_000));
                                         rateLimitWaitMs += performance.now() - rateLimitStartedAt;
                                     }
                                     const initialReservationBytes = unknownPageInitialReservationBytes(this.pageBytes.capacityBytes);

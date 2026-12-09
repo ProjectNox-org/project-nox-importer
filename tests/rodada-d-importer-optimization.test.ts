@@ -5,6 +5,7 @@ import { InstaHentaiAdapter } from '../src/sources/instahentai/instahentai-adapt
 import { FleurBlancheAdapter } from '../src/sources/fleurblanche/fleurblanche-adapter.js';
 import { CeriseScansAdapter } from '../src/sources/cerisescans/cerisescans-adapter.js';
 import { WpGalleryAdapter } from '../src/sources/common/wpgallery-adapter.js';
+import { ZeistMangaAdapter } from '../src/sources/common/zeistmanga-adapter.js';
 import { KNOWN_PLACEHOLDER_HASHES, LiteExecutor } from '../src/lite/executor.js';
 import {
   P0CycleCoordinator,
@@ -17,7 +18,7 @@ import { computeAdaptiveFailurePatch, computeSuccessTransition } from '../src/li
 import { LiteRepository } from '../src/lite/repository.js';
 import { ImporterLiteRuntime } from '../src/lite/runtime.js';
 import type { Pool } from 'pg';
-import type { LiteRepository, LiteTask } from '../src/lite/repository.js';
+import type { LiteTask } from '../src/lite/repository.js';
 import type { SourceRegistry } from '../src/sources/registry.js';
 import type { StorageProvider } from '../src/storage/provider.js';
 
@@ -634,5 +635,116 @@ describe('Rodada D Importer Optimization Regressions', () => {
       workId: '00000000-0000-4000-8000-000000000999',
       busy: false,
     }));
+  });
+
+  it('fast-fails >5s host rate-limit blocks, steps down floor to 0.5 req/s, and suppresses duplicate AIMD logs', async () => {
+    const limiter = new HostRateLimiter(5.0);
+    limiter.handle429('i.imgur.com', '8');
+    expect(limiter.getBlockedRemainingMs('i.imgur.com')).toBeGreaterThan(5_000);
+    await expect(limiter.acquire('i.imgur.com', undefined, 30_000)).rejects.toThrow(/SOURCE_RATE_LIMITED/);
+    for (let i = 0; i < 8; i++) limiter.handle429('i.imgur.com', '2');
+    expect(limiter.getHostRate('i.imgur.com')).toBeLessThan(2.5);
+    expect(limiter.getHostRate('i.imgur.com')).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it('ZeistMangaAdapter rejects 404/410 as CHAPTER_CONTENT_INVALID_PLACEHOLDER and propagates 429', async () => {
+    const limiter = new HostRateLimiter(50);
+    const adapter404 = new ZeistMangaAdapter(
+      { id: 'galaxscanlator', name: 'Galax', baseUrl: 'https://galaxscanlator.blogspot.com', rateLimitRps: 50 },
+      limiter,
+      (async () => new Response('Not found', { status: 404 })) as typeof fetch,
+    );
+    await expect(adapter404.fetchChapterPages('https://galaxscanlator.blogspot.com/2025/01/missing.html'))
+      .rejects.toThrow(/CHAPTER_CONTENT_INVALID_PLACEHOLDER/);
+
+    const adapter429 = new ZeistMangaAdapter(
+      { id: 'galaxscanlator', name: 'Galax', baseUrl: 'https://galaxscanlator.blogspot.com', rateLimitRps: 50 },
+      limiter,
+      (async () => new Response('Too many', { status: 429, headers: { 'retry-after': '12' } })) as typeof fetch,
+    );
+    await expect(adapter429.fetchChapterPages('https://galaxscanlator.blogspot.com/2025/01/rate.html'))
+      .rejects.toThrow(/SOURCE_RATE_LIMITED|HTTP 429/);
+    expect(limiter.getBlockedRemainingMs('galaxscanlator.blogspot.com')).toBeGreaterThan(5_000);
+  });
+
+  it('caps fleurblanche anti-monopoly in 36-work focus cohorts and keeps P1-A before P1-B with paced P0/P2', async () => {
+    const rows: any[] = [];
+    const mixedSources = ['fleurblanche', 'manhastro', 'mangaflix', 'animy', 'nhentaibr', 'nexus', 'covenscan', 'egotoons', 'gomangas', 'hipercool'];
+    for (let i = 0; i < 12; i++) {
+      const id = `00000000-0000-4000-9510-${String(i).padStart(12, '0')}`;
+      rows.push({
+        work_key: `work:${id}`, work_id: id, remaining_chapters: 25,
+        oldest_task_at: '2026-12-09T01:00:00Z', pub_chapter_count: 5,
+        runnable_sources: ['fleurblanche'], healthy_runnable_sources: ['fleurblanche'],
+        has_recorded_routes: true, work_kind: 'MANHWA', content_rating: i < 6 ? 'GENERAL' : 'ADULT_18',
+        age_rating: i < 6 ? 0 : 18, genres: i < 6 ? ['action'] : ['hentai'], views_total: 400,
+      });
+    }
+    for (let i = 0; i < 60; i++) {
+      const id = `00000000-0000-4000-9520-${String(i).padStart(12, '0')}`;
+      const src = mixedSources[1 + (i % (mixedSources.length - 1))];
+      const isAdult = i % 2 === 1;
+      rows.push({
+        work_key: `work:${id}`, work_id: id, remaining_chapters: 20,
+        oldest_task_at: '2026-12-09T01:00:00Z', pub_chapter_count: 4,
+        runnable_sources: [src], healthy_runnable_sources: [src],
+        has_recorded_routes: true, work_kind: 'MANHWA', content_rating: isAdult ? 'ADULT_18' : 'GENERAL',
+        age_rating: isAdult ? 18 : 0, genres: isAdult ? ['hentai'] : ['action'], views_total: 200,
+      });
+    }
+    const fakePool = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM importer_lite_ready_works')) return { rows };
+        return { rows: [] };
+      }),
+    } as any;
+    const repo = new LiteRepository(fakePool, fakePool);
+    const snap = await repo.refreshP1FocusGroup({
+      targetSize: 36,
+      maxPerSource: 2,
+      categoryCaps: { normal: 18, adult: 18 },
+    });
+    expect(snap.focusWorkCount).toBe(36);
+    expect(snap.focusSources.fleurblanche ?? 0).toBeLessThanOrEqual(3);
+    expect(snap.normalFocusPoolSize).toBeGreaterThanOrEqual(15);
+    expect(snap.adultFocusPoolSize).toBeGreaterThanOrEqual(15);
+
+    const runtime = Object.create(ImporterLiteRuntime.prototype) as any;
+    runtime.isRuntimeLeader = true;
+    runtime.manualProtectiveStop = { active: false };
+    runtime.idleClaimUntil = 0;
+    runtime.lastFreshP0ProbeAt = Date.now();
+    runtime.lastP2ChapterPacedAt = 0;
+    runtime.p2ChapterPacedInFlight = false;
+    runtime.chapterAdmissionGate = { available: 10, capacity: 24 };
+    runtime.shouldPauseLowPriorityMetadata = () => false;
+    runtime.refreshP1FocusGroupNow = vi.fn(async () => {});
+    runtime.isDualCategoryBalancingEnabled = () => true;
+    runtime.getCategoryBalancer = () => ({ choosePreferredCategory: () => 'NORMAL', ratePerMin: () => 9 });
+    runtime.refreshSourceFairness = vi.fn(async () => false);
+    runtime.inFlightClaimSourceByTaskId = new Map();
+    runtime.workerLiveness = new Map();
+    runtime.executor = { getSaturatedFairSources: () => [], getHardSaturatedSources: () => [] };
+    runtime.config = { QUEUE_LEASE_DURATION_SECONDS: 300 };
+    const claimP2PacedChapter = vi.fn(async () => ({
+      id: 'p2-task-1', taskType: 'IMPORT_CHAPTER', workKey: 'work:p2', priority: 'P2', payload: {}, checkpoint: {},
+    }));
+    runtime.queue = {
+      getP1FocusWorkKeys: () => ['work:a1'],
+      getP1CategoryFocusWorkKeys: () => ['work:a1'],
+      getP1TieredCategoryFocusWorkKeys: (tier: string) => (tier === 'P1_A' ? ['work:a1'] : ['work:b1']),
+      claim: vi.fn(async () => null),
+      claimFreshP0Chapter: vi.fn(async () => null),
+      claimP2PacedChapter,
+      recordP1TierClaim: vi.fn(),
+    };
+    process.env.V3_P2_CHAPTER_PACED_INTERVAL_MS = '1000';
+    try {
+      const p2Task = await runtime.claimNext('w1', true);
+      expect(p2Task?.id).toBe('p2-task-1');
+      expect(claimP2PacedChapter).toHaveBeenCalledTimes(1);
+    } finally {
+      delete process.env.V3_P2_CHAPTER_PACED_INTERVAL_MS;
+    }
   });
 });

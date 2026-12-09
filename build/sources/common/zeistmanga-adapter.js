@@ -58,6 +58,9 @@ export class ZeistMangaAdapter {
                     signal: AbortSignal.timeout(10000),
                 });
                 if (res.status === 429 || res.status >= 500) {
+                    if (res.status === 429) {
+                        this.rateLimiter.handle429(host, res.headers.get('retry-after'), attempts);
+                    }
                     if (attempts < maxAttempts) {
                         await new Promise((resolve) => setTimeout(resolve, 1000 * attempts));
                         continue;
@@ -89,7 +92,12 @@ export class ZeistMangaAdapter {
             signal: AbortSignal.timeout(10000),
         });
         if (!res.ok) {
-            throw new Error(`HTTP ${res.status} from ${url}`);
+            if (res.status === 429) {
+                this.rateLimiter.handle429(host, res.headers.get('retry-after'));
+            }
+            const err = new Error(`HTTP ${res.status} from ${url}`);
+            err.status = res.status;
+            throw err;
         }
         return await res.text();
     }
@@ -348,7 +356,17 @@ export class ZeistMangaAdapter {
             return this._extractBloggerImages(html);
         }
         catch (err) {
-            this.logger.error(`fetchChapterPages failed for ${sourceChapterId}: ${err.message}`);
+            const status = Number(err?.status || 0);
+            const msg = String(err?.message || '');
+            if (status === 404 || status === 410 || /\bHTTP (?:404|410)\b/i.test(msg)) {
+                this.logger.warn(`fetchChapterPages terminal 404/410 for ${sourceChapterId}: ${msg}`);
+                throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: ${msg}`);
+            }
+            if (status === 429 || status >= 500 || /SOURCE_RATE_LIMITED|timeout|aborted|fetch failed/i.test(msg)) {
+                this.logger.warn(`fetchChapterPages transient failure for ${sourceChapterId}: ${msg}`);
+                throw err;
+            }
+            this.logger.error(`fetchChapterPages failed for ${sourceChapterId}: ${msg}`);
             return [];
         }
     }

@@ -472,6 +472,15 @@ export class WpGalleryAdapter implements SourceAdapter {
         }
       }
 
+      if (pages.length > 0 && pages.length <= 2) {
+        const filtered = pages.filter(
+          (p) => !/(?:promo|donate|pix|discord|telegram|recrutamento|parceria|button|selo|icon)/i.test(p),
+        );
+        if (filtered.length !== pages.length) {
+          return filtered;
+        }
+      }
+
       return pages;
     } catch (err: any) {
       const msg = String(err?.message || '');

@@ -164,6 +164,9 @@ export declare class ImporterLiteRuntime {
     private p2SubordinationState;
     private lastP2PacedSlotAt;
     private activeP2PacedTurn;
+    private lastP2ChapterPacedAt;
+    private p2ChapterPacedInFlight;
+    private lastFreshP0ProbeAt;
     private newWorkTurnCounter;
     private lastSiteProbe;
     private p0CycleCoordinator;
@@ -393,6 +396,7 @@ export declare class ImporterLiteRuntime {
      * metadata-backfill task is created here.
      */
     private enrichNewWorkFromComplementarySources;
+    private getP2ChapterPacedIntervalMs;
     private scheduleAsyncOnboardingComplementaryEnrichment;
     private drainAsyncOnboardingComplementaryEnrichment;
     private hasSustainedSourceMetadataPoolPressure;

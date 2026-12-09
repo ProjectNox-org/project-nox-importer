@@ -215,7 +215,7 @@ const SOURCE_COOLDOWN_RECOVERY_IDLE_INTERVAL_MS = 30_000;
 /** Max gap between SOURCE_RATE_LIMITED re-admission passes during a chapter wave. */
 const SOURCE_COOLDOWN_RECOVERY_MAX_GAP_MS = 90_000;
 /** Pause between V5 source-metadata producer chains that found no candidate. */
-const SOURCE_METADATA_NO_CANDIDATE_BACKOFF_MS = 5 * 60_000;
+const SOURCE_METADATA_NO_CANDIDATE_BACKOFF_MS = 45_000;
 // Confirmed manifest rows are the durable evidence for a historical chapter.
 // At boot, repair any rows that older releases left without their idempotent
 // import task quickly, but only in small database-only batches.  Once the
@@ -568,6 +568,9 @@ export class ImporterLiteRuntime {
   };
   private lastP2PacedSlotAt = 0;
   private activeP2PacedTurn = false;
+  private lastP2ChapterPacedAt = 0;
+  private p2ChapterPacedInFlight = false;
+  private lastFreshP0ProbeAt = 0;
   private newWorkTurnCounter = 0;
   private lastSiteProbe: { state: 'UNKNOWN' | 'HEALTHY' | 'DEGRADED' | 'PAUSED'; checkedAt: string; latencyMs: number | null } = {
     state: 'UNKNOWN', checkedAt: new Date(0).toISOString(), latencyMs: null,
@@ -2040,17 +2043,17 @@ export class ImporterLiteRuntime {
       const sampleCount = catSnap.normalPublished5m + catSnap.adultPublished5m;
       if (sampleCount >= 15) {
         if ((catSnap.adultPublished1m < 13 && catSnap.normalPublished1m >= 12)
-          || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 10.0)) {
+          || (catSnap.adultRate5mPerMin < 8.5 && catSnap.normalRate5mPerMin >= 8.0)) {
           return { normal: minor, adult: major };
         }
-        if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 10.5) {
+        if ((catSnap.adultRate5mPerMin < 11 || catSnap.adultPublished1m < 14) && catSnap.normalRate5mPerMin >= 10.0) {
           return { normal: slightMinor, adult: slightMajor };
         }
         if ((catSnap.normalPublished1m < 13 && catSnap.adultPublished1m >= 12)
-          || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 10.0)) {
+          || (catSnap.normalRate5mPerMin < 8.5 && catSnap.adultRate5mPerMin >= 8.0)) {
           return { normal: major, adult: minor };
         }
-        if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 10.5) {
+        if ((catSnap.normalRate5mPerMin < 11 || catSnap.normalPublished1m < 14) && catSnap.adultRate5mPerMin >= 10.0) {
           return { normal: slightMajor, adult: slightMinor };
         }
       }
@@ -3661,9 +3664,15 @@ export class ImporterLiteRuntime {
             if (/403|TIMEOUT|rate-limit|fetch failed|ECONN|ABORT/i.test(errMsg)) {
               this.complementarySourceCooldownUntil.set(source, Date.now() + 10 * 60_000);
             }
-            this.logger.warn('Complementary source metadata probe skipped', {
-              workId: input.workId, source, error: errMsg,
-            });
+            if (/CROSS_SOURCE_(?:SEARCH|DETAILS)_TIMEOUT/i.test(errMsg)) {
+              this.logger.debug('Complementary source metadata probe skipped', {
+                workId: input.workId, source, error: errMsg,
+              });
+            } else {
+              this.logger.warn('Complementary source metadata probe skipped', {
+                workId: input.workId, source, error: errMsg,
+              });
+            }
             result.deferredSources.push(source);
             result.sourceProbes![source] = {
               outcome: 'DEFERRED_EXTERNAL_ERROR',
@@ -3679,6 +3688,15 @@ export class ImporterLiteRuntime {
     } finally {
       this.crossSourceMetadataGate.release();
     }
+  }
+
+  private getP2ChapterPacedIntervalMs(): number {
+    const raw = process.env.V3_P2_CHAPTER_PACED_INTERVAL_MS;
+    if (raw !== undefined && raw !== '') {
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+    }
+    return process.env.NODE_ENV === 'test' ? 0 : 20_000;
   }
 
   private scheduleAsyncOnboardingComplementaryEnrichment(item: {
@@ -4170,6 +4188,8 @@ export class ImporterLiteRuntime {
           this.claimGate.release();
         }
         let activeCategory: PublicationCategory | null = null;
+        const isP2ChapterClaimed = task?.priority === 'P2' && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH');
+        if (isP2ChapterClaimed) this.p2ChapterPacedInFlight = true;
         try {
           if (!task) {
             if (admissionAcquired) {
@@ -4222,6 +4242,7 @@ export class ImporterLiteRuntime {
           if (task) {
             this.emptyTierClaimMemo?.clear();
           }
+          if (isP2ChapterClaimed) this.p2ChapterPacedInFlight = false;
           if (activeCategory) this.getCategoryBalancer().releaseActive(activeCategory);
           if (admissionAcquired) this.chapterAdmissionGate.release();
         }
@@ -4349,7 +4370,39 @@ export class ImporterLiteRuntime {
       let activeExcluded = excludedSources;
       let task: LiteTask | null = null;
 
-      if (hasP1APools || hasP1BPools) {
+      if (
+        Date.now() - (this.lastFreshP0ProbeAt || 0) >= 5_000
+        && typeof (this.queue as any).claimFreshP0Chapter === 'function'
+      ) {
+        this.lastFreshP0ProbeAt = Date.now();
+        task = await (this.queue as any).claimFreshP0Chapter(
+          workerId,
+          this.config.QUEUE_LEASE_DURATION_SECONDS,
+          excludedSources,
+        );
+      }
+
+      const p2ChapterIntervalMs = this.getP2ChapterPacedIntervalMs();
+      if (
+        !task
+        && p2ChapterIntervalMs > 0
+        && !this.p2ChapterPacedInFlight
+        && (this.lastP2ChapterPacedAt === 0 || Date.now() - this.lastP2ChapterPacedAt >= p2ChapterIntervalMs)
+        && this.chapterAdmissionGate.available >= 2
+        && !this.shouldPauseLowPriorityMetadata()
+        && typeof (this.queue as any).claimP2PacedChapter === 'function'
+      ) {
+        this.lastP2ChapterPacedAt = Date.now();
+        task = await (this.queue as any).claimP2PacedChapter(
+          workerId,
+          this.config.QUEUE_LEASE_DURATION_SECONDS,
+          excludedSources,
+        );
+      }
+
+      if (task) {
+        // Fresh P0 or paced P2 turn succeeded cleanly.
+      } else if (hasP1APools || hasP1BPools) {
         const balancer = this.getCategoryBalancer();
         const prefCategory = balancer.choosePreferredCategory({
           normal: p1ANormalKeys.length > 0 || p1BNormalKeys.length > 0,

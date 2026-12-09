@@ -333,6 +333,16 @@ export declare class LiteRepository {
     }>;
     claim(workerId: string, leaseSeconds: number, options?: LiteClaimOptions): Promise<LiteTask | null>;
     /**
+     * Claims one fresh (attempts=0) due P0 chapter/publish task so dead retried
+     * P0 backlog can never bury newly released chapters.
+     */
+    claimFreshP0Chapter(workerId: string, leaseSeconds: number, excludedSources?: string[]): Promise<LiteTask | null>;
+    /**
+     * Claims one bounded P2 (priority=3) chapter/publish task so P2 backlog
+     * maintains continuous non-starving progress without preempting P0/STAFF/P1.
+     */
+    claimP2PacedChapter(workerId: string, leaseSeconds: number, excludedSources?: string[]): Promise<LiteTask | null>;
+    /**
      * Transitions QUEUED/ACTIVE/RETRYING staff requests to IMPORTING when a STAFF
      * task is claimed by any worker, without throwing on non-critical DB noise.
      */
