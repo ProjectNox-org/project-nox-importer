@@ -222,7 +222,14 @@ export class WpGalleryAdapter {
             };
         }
         catch (err) {
-            this.logger.error(`fetchUpdatedWorks failed: ${err.message}`);
+            const status = Number(err?.status || 0);
+            const msg = String(err?.message || '');
+            if (status === 429 || status >= 500 || /SOURCE_RATE_LIMITED|timeout|aborted|fetch failed|ECONN|ENOTFOUND/i.test(msg)) {
+                this.logger.warn(`fetchUpdatedWorks transient failure: ${msg}`);
+            }
+            else {
+                this.logger.error(`fetchUpdatedWorks failed: ${msg}`);
+            }
             return { works: [], nextCursor: null };
         }
     }
@@ -272,7 +279,14 @@ export class WpGalleryAdapter {
             return { details, chapters };
         }
         catch (err) {
-            this.logger.error(`fetchWorkSnapshot failed for ${sourceWorkId}: ${err.message}`);
+            const status = Number(err?.status || 0);
+            const msg = String(err?.message || '');
+            if (status === 429 || status >= 500 || /SOURCE_RATE_LIMITED|timeout|aborted|fetch failed|ECONN|ENOTFOUND/i.test(msg)) {
+                this.logger.warn(`fetchWorkSnapshot transient failure for ${sourceWorkId}: ${msg}`);
+            }
+            else {
+                this.logger.error(`fetchWorkSnapshot failed for ${sourceWorkId}: ${msg}`);
+            }
             throw err;
         }
     }
@@ -462,6 +476,7 @@ export class WpGalleryAdapter {
             return pages;
         }
         catch (err) {
+            const status = Number(err?.status || 0);
             const msg = String(err?.message || '');
             if (msg.includes('CHAPTER_CONTENT_INVALID_PLACEHOLDER')) {
                 this.logger.warn(`fetchChapterPages placeholder/offsite blocked for ${sourceChapterId}: ${msg}`);
@@ -470,6 +485,10 @@ export class WpGalleryAdapter {
             if (/\bHTTP (?:404|410)\b/i.test(msg)) {
                 this.logger.warn(`fetchChapterPages terminal 404/410 for ${sourceChapterId}: ${msg}`);
                 throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: ${msg}`);
+            }
+            if (status === 429 || status >= 500 || /SOURCE_RATE_LIMITED|timeout|aborted|fetch failed|ECONN|ENOTFOUND/i.test(msg)) {
+                this.logger.warn(`fetchChapterPages transient failure for ${sourceChapterId}: ${msg}`);
+                throw err;
             }
             this.logger.error(`fetchChapterPages failed for ${sourceChapterId}: ${msg}`);
             return [];
@@ -495,7 +514,14 @@ export class WpGalleryAdapter {
                 /is not valid json/i.test(err?.message || '')) {
                 return [];
             }
-            this.logger.error(`searchWorks failed for query "${query}": ${err.message}`);
+            const status = Number(err?.status || 0);
+            const msg = String(err?.message || '');
+            if (status === 429 || status >= 500 || /SOURCE_RATE_LIMITED|timeout|aborted|fetch failed|ECONN|ENOTFOUND/i.test(msg)) {
+                this.logger.warn(`searchWorks transient failure for query "${query}": ${msg}`);
+            }
+            else {
+                this.logger.error(`searchWorks failed for query "${query}": ${msg}`);
+            }
             throw err;
         }
     }

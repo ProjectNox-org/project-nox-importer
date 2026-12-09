@@ -4252,7 +4252,7 @@ export class ImporterLiteRuntime {
             if (this.lastClaimFilteredByExclusions) {
               this.setWorkerLiveness(workerId, 'IDLE');
               telemetryCollector.setSlotState(slotIndex, 'IDLE');
-              await sleep(120 + Math.floor(Math.random() * 80));
+              await sleep(200 + Math.floor(Math.random() * 140));
               continue;
             }
             this.emptyClaimCooldownUntil = Math.max(
@@ -4292,8 +4292,15 @@ export class ImporterLiteRuntime {
           if (trackedClaimTaskId) {
             this.inFlightClaimSourceByTaskId.delete(trackedClaimTaskId);
           }
-          if (task) {
-            this.emptyTierClaimMemo?.clear();
+          if (task && this.emptyTierClaimMemo) {
+            if (activeCategory) {
+              const prefix = `${activeCategory}:`;
+              for (const k of this.emptyTierClaimMemo.keys()) {
+                if (k.startsWith(prefix)) this.emptyTierClaimMemo.delete(k);
+              }
+            } else {
+              this.emptyTierClaimMemo.clear();
+            }
           }
           if (isP2ChapterClaimed) this.p2ChapterPacedInFlight = false;
           if (activeCategory) this.getCategoryBalancer().releaseActive(activeCategory);
@@ -4518,19 +4525,19 @@ export class ImporterLiteRuntime {
             ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
             : baseExcl;
           const exclSet = new Set(excl);
+          const tierFocusKeys = requireP1A
+            ? (cat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys)
+            : (cat === 'ADULT_18' ? p1BAdultKeys : p1BNormalKeys);
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
           const memo = memoMap.get(memoKey);
           const nowMs = Date.now();
-          const memoTtlMs = requireP1A ? 1500 : 1200;
+          const memoTtlMs = requireP1A ? (tierFocusKeys.length === 0 ? 2_800 : 1_500) : 1_200;
           const isSupersetOfMemoExcl = memo
             ? [...memo.exclSet].every((s) => exclSet.has(s))
             : false;
           if (memo && memo.focusSig === focusSig && nowMs - memo.at < memoTtlMs && isSupersetOfMemoExcl) {
             return null;
           }
-          const tierFocusKeys = requireP1A
-            ? (cat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys)
-            : (cat === 'ADULT_18' ? p1BAdultKeys : p1BNormalKeys);
           activeExcluded = excl;
           // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
           const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);

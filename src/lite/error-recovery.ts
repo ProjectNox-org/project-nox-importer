@@ -73,6 +73,9 @@ const TRANSIENT_OR_RECOVERABLE_PREFIXES = [
   'Hentai da Tia HTTP %',
   'DropeScan HTTP %',
   'Rate limited%',
+  'WEBP_%',
+  'IMAGE_NORMALIZE_TIMEOUT%',
+  'RSS_PRESSURE_%',
 ];
 
 const EXTERNAL_NON_PUBLISHABLE_REASONS = [
@@ -325,20 +328,26 @@ export async function runDeterministicAutoRecoveryCycle(
          SET health = CASE
                WHEN last_error LIKE 'PAGE_HTTP_%' OR last_error LIKE 'INVALID_PAGE_MANIFEST%' OR last_error LIKE '%returned 0 pages%'
                  OR last_error LIKE '%Imagens animadas%' OR last_error LIKE '%prose novel%' OR consecutive_failures = 0
+                 OR last_error LIKE 'WEBP_%' OR last_error LIKE 'IMAGE_NORMALIZE_TIMEOUT%' OR last_error LIKE 'RSS_PRESSURE_%'
                  THEN 'HEALTHY'
                ELSE 'RECOVERING'
              END,
              cooldown_until = NULL,
              consecutive_failures = CASE
                WHEN last_error LIKE 'PAGE_HTTP_%' OR last_error LIKE 'INVALID_PAGE_MANIFEST%' OR last_error LIKE '%returned 0 pages%'
+                 OR last_error LIKE 'WEBP_%' OR last_error LIKE 'IMAGE_NORMALIZE_TIMEOUT%' OR last_error LIKE 'RSS_PRESSURE_%'
                  THEN 0
                ELSE LEAST(consecutive_failures, 2)
              END,
              recovery_stage = CASE
-               WHEN consecutive_failures = 0 OR last_error LIKE 'PAGE_HTTP_%' OR last_error LIKE 'INVALID_PAGE_MANIFEST%' THEN 'STEADY'
+               WHEN consecutive_failures = 0 OR last_error LIKE 'PAGE_HTTP_%' OR last_error LIKE 'INVALID_PAGE_MANIFEST%'
+                 OR last_error LIKE 'WEBP_%' OR last_error LIKE 'IMAGE_NORMALIZE_TIMEOUT%' OR last_error LIKE 'RSS_PRESSURE_%'
+                 THEN 'STEADY'
                ELSE 'PROBING'
              END,
-             last_error = CASE WHEN consecutive_failures <= 2 OR last_error LIKE 'PAGE_HTTP_%' THEN NULL ELSE last_error END,
+             last_error = CASE WHEN consecutive_failures <= 2 OR last_error LIKE 'PAGE_HTTP_%'
+               OR last_error LIKE 'WEBP_%' OR last_error LIKE 'IMAGE_NORMALIZE_TIMEOUT%' OR last_error LIKE 'RSS_PRESSURE_%'
+               THEN NULL ELSE last_error END,
              updated_at = now()
        WHERE health IN ('DEGRADED', 'RECOVERING')
          AND (
@@ -356,6 +365,9 @@ export async function runDeterministicAutoRecoveryCycle(
                    OR last_error LIKE '%returned 0 pages%'
                    OR last_error LIKE '%Imagens animadas%'
                    OR last_error LIKE '%prose novel%'
+                   OR last_error LIKE 'WEBP_%'
+                   OR last_error LIKE 'IMAGE_NORMALIZE_TIMEOUT%'
+                   OR last_error LIKE 'RSS_PRESSURE_%'
                  )
                )
              )
@@ -1015,7 +1027,10 @@ export async function runDeterministicAutoRecoveryCycle(
               WHERE ot.work_id = c.work_id
                 AND ot.chapter_key = c.canonical_chapter_key
                 AND ot.task_type = 'IMPORT_CHAPTER'
-                AND ot.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+                AND (
+                  ot.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+                  OR (ot.state = 'BLOCKED' AND COALESCE(ot.reason, '') LIKE ANY($3::text[]))
+                )
             )
           GROUP BY c.work_id, c.canonical_chapter_key
           ORDER BY bool_or(EXISTS (
@@ -1053,7 +1068,7 @@ export async function runDeterministicAutoRecoveryCycle(
              AND t.task_type = 'IMPORT_CHAPTER'
              AND t.state IN ('BLOCKED', 'DONE')
              AND COALESCE(t.reason, '') NOT LIKE 'CHAPTER_OWNED_BY_OTHER_ORIGIN%'
-             AND COALESCE(t.reason, '') NOT LIKE 'WORK_PROSE_NOVEL%'
+             AND COALESCE(t.reason, '') NOT LIKE ALL($3::text[])
           RETURNING t.id::text AS id, t.work_key
         ),
         inserted_chapters AS (
@@ -1137,7 +1152,7 @@ export async function runDeterministicAutoRecoveryCycle(
         SELECT id, work_key FROM inserted_chapters
         UNION ALL
         SELECT id, work_key FROM catalog_resyncs
-      `, [orphanLimit, activeRunId]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }));
+      `, [orphanLimit, activeRunId, EXTERNAL_NON_PUBLISHABLE_REASONS]).catch(() => ({ rowCount: 0, rows: [] as Array<{ id: string; work_key: string }> }));
 
       batchOrphansCount = orphans.rowCount || 0;
       summary.requeuedOrphanDrafts = batchOrphansCount;

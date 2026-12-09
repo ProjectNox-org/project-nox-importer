@@ -6491,10 +6491,15 @@ export class LiteRepository {
    * confirmed healthy alternative.
    */
   async recordSourceFailure(source: string, error: unknown): Promise<void> {
-    this.invalidateSourcePolicyCache(source);
     const detail = error as { retryAfter?: unknown; parameters?: { retry_after?: unknown }; message?: unknown } | undefined;
+    const rawMessage = String(detail?.message || 'SOURCE_FAILURE');
+    // Local sharp/RSS pressure is worker-side backpressure, never an upstream source failure.
+    if (/^(?:WEBP_|IMAGE_NORMALIZE_TIMEOUT|RSS_PRESSURE_)/.test(rawMessage)) {
+      return;
+    }
+    this.invalidateSourcePolicyCache(source);
     const retryAfter = Number(detail?.retryAfter || detail?.parameters?.retry_after || 0);
-    const message = String(detail?.message || 'SOURCE_FAILURE').slice(0, 500);
+    const message = rawMessage.slice(0, 500);
     const cls = classifySourceFailure(message, retryAfter);
     const isMaintenance = cls.isMaintenance;
     const cooldownSeconds = retryAfter > 0 ? Math.min(3600, retryAfter + 2) : (isMaintenance ? 1800 : 60);
