@@ -3515,7 +3515,7 @@ export class LiteRepository {
             const isCappedSlowishFocus =
               (desiredSize >= 20 && chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 4 : 3)))
               || (desiredSize >= 20 && chosen.source === 'hipercool' && chosenSourceCount >= 3)
-              || (chosen.source === 'manhastro' && chosenSourceCount >= 3)
+              || (chosen.source === 'manhastro' && chosenSourceCount >= (chosen.category === 'ADULT_18' && !chosen.isDegraded ? 6 : 3))
               || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
               || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
@@ -3527,7 +3527,7 @@ export class LiteRepository {
             if (isEmergencyPass && desiredSize >= 20 && (
               (chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'ADULT_18' && adultCohortCap > normalCohortCap ? 4 : 3))
               || (chosen.source === 'hipercool' && chosenSourceCount >= 4)
-              || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
+              || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency || (chosen.category === 'ADULT_18' && !chosen.isDegraded) ? 6 : 3))
               || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
               || (chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST' && chosenSourceCount >= 2)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)

@@ -4537,7 +4537,7 @@ export class ImporterLiteRuntime {
             !useHardExcluded
             && cat === 'NORMAL'
             && a5mRate < 8.5
-            && n5mRate >= 8.5
+            && (n5mRate >= 8.0 || (n5mRate >= 6.0 && n5mRate > a5mRate + 1.0))
             && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
           const excl = reserveAdultMixed
             ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
