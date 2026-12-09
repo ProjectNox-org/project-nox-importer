@@ -6,6 +6,7 @@ export class FleurBlancheAdapter extends MadaraAdapter {
             name: 'Fleur Blanche',
             baseUrl: 'https://squadxfbs.com',
             mangaSubString: 'manga',
+            rateLimitRps: 8.0,
         }, rateLimiter, transport);
     }
 }

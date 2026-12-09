@@ -52,7 +52,7 @@ describe('V3 throughput optimization guarantees', () => {
     const discloudCfg = readFileSync(new URL('../discloud.config', import.meta.url), 'utf8');
     expect(discloudCfg).toContain('MALLOC_MMAP_THRESHOLD_=65536');
     expect(discloudCfg).toContain('MALLOC_TRIM_THRESHOLD_=65536');
-    expect(discloudCfg).toContain('WEBP_MAX_CONCURRENT=3');
+    expect(discloudCfg).toContain('WEBP_MAX_CONCURRENT=1');
     expect(discloudCfg).toContain('WEBP_MAX_CONCURRENT_HEAVY=1');
 
     const MIB = 1024 * 1024;
@@ -93,18 +93,18 @@ describe('V3 throughput optimization guarantees', () => {
     const bytes = new PageByteBudget(128 * MIB);
     const platGuard = new LiteMemoryPressureGuard(buffers, bytes, 64, 128 * MIB, 1600);
 
-    const n = platGuard.sample({ rss: 950 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 30 * MIB, arrayBuffers: 20 * MIB });
+    const n = platGuard.sample({ rss: 850 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 30 * MIB, arrayBuffers: 20 * MIB });
     expect(n.state).toBe('NORMAL');
     expect(n.containerRamMiB).toBe(1600);
-    expect(n.normalRssMiB).toBe(1152);
-    expect(n.criticalRssMiB).toBe(1344);
+    expect(n.normalRssMiB).toBe(992);
+    expect(n.criticalRssMiB).toBe(1184);
 
-    const r = platGuard.sample({ rss: 1200 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 40 * MIB, arrayBuffers: 25 * MIB });
+    const r = platGuard.sample({ rss: 1050 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 40 * MIB, arrayBuffers: 25 * MIB });
     expect(r.state).toBe('REDUCED');
     expect(buffers.capacity).toBe(48);
     expect(bytes.capacityBytes).toBe(96 * MIB);
 
-    const c = platGuard.sample({ rss: 1360 * MIB, heapUsed: 220 * MIB, heapTotal: 300 * MIB, external: 50 * MIB, arrayBuffers: 30 * MIB });
+    const c = platGuard.sample({ rss: 1200 * MIB, heapUsed: 220 * MIB, heapTotal: 300 * MIB, external: 50 * MIB, arrayBuffers: 30 * MIB });
     expect(c.state).toBe('CRITICAL');
     expect(buffers.capacity).toBe(1);
     expect(bytes.capacityBytes).toBe(20 * MIB);

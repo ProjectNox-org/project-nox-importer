@@ -13,7 +13,7 @@ export class HentaiTecaAdapter extends MadaraAdapter {
         id: 'hentaiteca',
         name: 'Hentai Teca',
         baseUrl: 'https://hentaiteca.online',
-        rateLimitRps: 1.0,
+        rateLimitRps: 4.0,
       },
       rateLimiter,
       transport,

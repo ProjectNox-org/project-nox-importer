@@ -20,14 +20,8 @@ const WARM_START_SLOW_PRIORS = new Set([
     'mangaflix',
     'mangotoons',
     'hipercool',
-    'universohentai',
-    'mundohentai',
     'hentaitokyo',
-    'nhentaibr',
-    'hentaihome',
     'hentaifusion',
-    'littletyrant',
-    'fleurblanche',
     'maidscan',
 ]);
 function percentile(samples, q) {

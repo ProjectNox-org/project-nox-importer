@@ -8,7 +8,7 @@ export class NHentaiBrAdapter extends WpGalleryAdapter {
         id: 'nhentaibr',
         name: 'NHentai.net.br',
         baseUrl: 'https://nhentai.net.br',
-        rateLimitRps: 2.0,
+        rateLimitRps: 6.0,
       },
       rateLimiter,
       transport

@@ -62,14 +62,8 @@ const WARM_START_SLOW_PRIORS = new Set<string>([
   'mangaflix',
   'mangotoons',
   'hipercool',
-  'universohentai',
-  'mundohentai',
   'hentaitokyo',
-  'nhentaibr',
-  'hentaihome',
   'hentaifusion',
-  'littletyrant',
-  'fleurblanche',
   'maidscan',
 ]);
 

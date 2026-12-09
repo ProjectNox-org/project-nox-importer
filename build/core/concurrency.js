@@ -188,9 +188,9 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     // Its CDN and Supabase host rate limiters (8 req/s burst 16, 4 req/s burst 8)
     // comfortably pace up to 22 concurrent chapters with 14 concurrent pages.
     nexus: { maxChapters: 22, fairMaxChapters: 18, maxPagesPerChapter: 14 },
-    instahentai: { maxChapters: 2, maxPagesPerChapter: 4 },
+    instahentai: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },
     euphoriascan: { maxChapters: 2, maxPagesPerChapter: 4 },
-    fleurblanche: { maxChapters: 5, fairMaxChapters: 4, maxPagesPerChapter: 10 },
+    fleurblanche: { maxChapters: 5, fairMaxChapters: 5, maxPagesPerChapter: 10 },
     littletyrant: { maxChapters: 2, maxPagesPerChapter: 4 },
     mangalivreto: { maxChapters: 3, maxPagesPerChapter: 6 },
     montetai: { maxChapters: 3, maxPagesPerChapter: 6 },
@@ -218,17 +218,15 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     ler999: { maxChapters: 4, maxPagesPerChapter: 6 },
     maidscan: { maxChapters: 4, maxPagesPerChapter: 8 },
     hentaihome: { maxChapters: 4, maxPagesPerChapter: 6 },
-    mundohentai: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 4 },
+    mundohentai: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 8 },
     hentaiseason: { maxChapters: 4, maxPagesPerChapter: 6 },
-    // New source validated through the shared Madara adapter. Start
-    // conservatively: it is an opportunistic P2 provider, not a throughput lane.
-    hentaiteca: { maxChapters: 1, maxPagesPerChapter: 2 },
+    hentaiteca: { maxChapters: 3, fairMaxChapters: 2, maxPagesPerChapter: 6 },
     imperiodabritannia: { maxChapters: 6, fairMaxChapters: 5, maxPagesPerChapter: 6 },
     hentaitokyo: { maxChapters: 2, fairMaxChapters: 1, maxPagesPerChapter: 4 },
     universohentai: { maxChapters: 2, fairMaxChapters: 1, maxPagesPerChapter: 4 },
     hentaifusion: { maxChapters: 4, maxPagesPerChapter: 6 },
     zettahq: { maxChapters: 4, maxPagesPerChapter: 6 },
-    nhentaibr: { maxChapters: 1, fairMaxChapters: 1, maxPagesPerChapter: 4 },
+    nhentaibr: { maxChapters: 5, fairMaxChapters: 4, maxPagesPerChapter: 8 },
     brasilhentai: { maxChapters: 3, maxPagesPerChapter: 6 },
     // New PT-BR sources (discovery batch 2026-11-29)
     animy: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 6 },
@@ -236,7 +234,7 @@ export const SOURCE_CONCURRENCY_LIMITS = {
     hipertoon: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 3 },
     egotoons: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 2 },
     zinnes: { maxChapters: 3, maxPagesPerChapter: 6 },
-    cerisescans: { maxChapters: 2, fairMaxChapters: 2, maxPagesPerChapter: 4 },
+    cerisescans: { maxChapters: 4, fairMaxChapters: 3, maxPagesPerChapter: 8 },
     dropescan: { maxChapters: 2, maxPagesPerChapter: 4 },
     toonbr: { maxChapters: 3, maxPagesPerChapter: 6 },
     sukimangas: { maxChapters: 4, maxPagesPerChapter: 8 },

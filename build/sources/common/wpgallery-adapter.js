@@ -316,9 +316,19 @@ export class WpGalleryAdapter {
                     }
                 }
             }
-            // If no images in content, try scraping the link
+            // If no images in content, try scraping the link (reject offsite ad/affiliate redirects immediately)
             if (pages.length === 0 && link) {
                 let targetLink = link;
+                try {
+                    const targetHost = new URL(targetLink, this.baseUrl).hostname.replace(/^www\./, '').toLowerCase();
+                    if (targetHost !== baseHost) {
+                        throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: Offsite affiliate/redirect link ${targetLink}`);
+                    }
+                }
+                catch (hostErr) {
+                    if (String(hostErr?.message || '').includes('CHAPTER_CONTENT_INVALID_PLACEHOLDER'))
+                        throw hostErr;
+                }
                 let html = await this.fetchHtml(targetLink);
                 // Check for dedicated gallery link (e.g. Universo Hentai: a[title="Abrir galeria"] or .btn-ver-galeria)
                 const gallerySubMatch = html.match(/href=["']([^"']+)["'][^>]*title=["']Abrir galeria["']/i) ||
@@ -415,6 +425,10 @@ export class WpGalleryAdapter {
         }
         catch (err) {
             const msg = String(err?.message || '');
+            if (msg.includes('CHAPTER_CONTENT_INVALID_PLACEHOLDER')) {
+                this.logger.warn(`fetchChapterPages placeholder/offsite blocked for ${sourceChapterId}: ${msg}`);
+                throw err;
+            }
             if (/\bHTTP (?:404|410)\b/i.test(msg)) {
                 this.logger.warn(`fetchChapterPages terminal 404/410 for ${sourceChapterId}: ${msg}`);
                 throw new Error(`CHAPTER_CONTENT_INVALID_PLACEHOLDER: ${msg}`);
