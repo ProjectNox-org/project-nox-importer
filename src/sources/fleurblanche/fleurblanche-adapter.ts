@@ -10,6 +10,7 @@ export class FleurBlancheAdapter extends MadaraAdapter {
         baseUrl: 'https://squadxfbs.com',
         mangaSubString: 'manga',
         rateLimitRps: 8.0,
+        legacyHosts: ['fbsquadx.com', 'www.fbsquadx.com'],
       },
       rateLimiter,
       transport

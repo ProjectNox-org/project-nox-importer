@@ -1024,17 +1024,8 @@ export class LiteExecutor {
       if (allowFallbackOnSaturation) {
         return null;
       }
-      if (!priorityReservation && this.hasFairAlternative(source)) {
-        await this.queue.yieldForSourceFairness(task, workerId, 3_000);
-        return null;
-      }
-      if (priorityReservation && this.hasFairAlternative(source)) {
-        // A priority reservation that times out on a saturated source yields briefly,
-        // preventing worker crashes and allowing fair progress across alternatives.
-        await this.queue.yieldForSourceFairness(task, workerId, 1_000);
-        return null;
-      }
-      throw error;
+      await this.queue.yieldForSourceFairness(task, workerId, priorityReservation ? 1_000 : 3_000);
+      return null;
     } finally {
       if (priorityReservation) {
         priorityReservation = false;
@@ -2345,9 +2336,11 @@ export class LiteExecutor {
         this.onChapterPublished?.(task, 'PUBLISHED');
       }
     } catch (error: any) {
-      const presentation = String(error?.message || '').includes('WORK_PRESENTATION_INCOMPLETE');
-      await this.queue.finish(task, workerId, { state: presentation ? 'BLOCKED' : 'RETRY_WAIT',
-        reason: String(error?.message || 'PUBLISH_FAILED'), nextRunAt: presentation ? undefined : new Date(Date.now() + 60_000) });
+      const msg = String(error?.message || 'PUBLISH_FAILED');
+      const terminalPublishError = msg.includes('WORK_PRESENTATION_INCOMPLETE')
+        || msg.includes('Incomplete stored page manifest');
+      await this.queue.finish(task, workerId, { state: terminalPublishError ? 'BLOCKED' : 'RETRY_WAIT',
+        reason: msg, nextRunAt: terminalPublishError ? undefined : new Date(Date.now() + 60_000) });
     }
   }
 }

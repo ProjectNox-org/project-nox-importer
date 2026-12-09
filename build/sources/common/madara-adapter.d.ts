@@ -7,6 +7,7 @@ export interface MadaraOptions {
     baseUrl: string;
     mangaSubString?: string;
     rateLimitRps?: number;
+    legacyHosts?: string[];
 }
 export declare class MadaraAdapter implements SourceAdapter {
     protected rateLimiter: HostRateLimiter;
@@ -15,6 +16,7 @@ export declare class MadaraAdapter implements SourceAdapter {
     readonly name: string;
     readonly baseUrl: string;
     readonly mangaSubString: string;
+    private readonly legacyHosts;
     /**
      * Madara homepages are frequently protected independently from their
      * catalog.  Probe the same catalog route fetchUpdatedWorks uses; subsequent
@@ -35,6 +37,7 @@ export declare class MadaraAdapter implements SourceAdapter {
      * being parsed corrupts the canonical work.  This intentionally rejects
      * an unfamiliar URL shape rather than guessing its ownership.
      */
+    protected normalizeChapterUrl(sourceChapterId: string): string;
     isChapterOwnedByWork(sourceWorkId: string, sourceChapterId: string): boolean;
     fetchUpdatedWorks(cursor?: string | null, options?: {
         mode?: 'bootstrap' | 'maintenance';
