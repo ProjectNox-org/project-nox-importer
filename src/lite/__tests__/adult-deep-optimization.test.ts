@@ -221,4 +221,90 @@ describe('adult-deep-optimization', () => {
     expect(finished).toBe(true);
     expect(syncSpy).toHaveBeenCalledWith('17838179-f186-43e7-851b-fe8e123250f7');
   });
+
+  it('persists permanentFailedSources on yieldForSourceFairness and blocks placeholder loop on next attempt', async () => {
+    const yieldForSourceFairness = vi.fn(async () => true);
+    const finish = vi.fn(async () => true);
+    const executor = new LiteExecutor(
+      { query: vi.fn(async () => ({ rows: [] })) } as any,
+      {
+        uploadReceipts: vi.fn(async () => new Map()),
+        yieldForSourceFairness,
+        finish,
+        recordSourceFailure: vi.fn(async () => {}),
+      } as any,
+      {
+        get: (src: string) => ({
+          fetchChapterPages: vi.fn(async () => {
+            if (src === 'mundohentai') {
+              throw new Error('CHAPTER_CONTENT_INVALID_PLACEHOLDER: Offsite affiliate/redirect link');
+            }
+            return ['https://cdn.example.com/1.jpg'];
+          }),
+        }),
+      } as any,
+      {} as any,
+      'importer-user',
+      new AsyncSemaphore(24, 'downloads'),
+      8,
+      new AsyncSemaphore(48, 'buffered'),
+      undefined,
+      24,
+    );
+
+    // Saturate fallback source 'nhentaibr' so acquireSourcePermit yields after mundohentai fails
+    const fallbackSlot = (executor as any).sourceSlot('nhentaibr');
+    for (let i = 0; i < 5; i++) fallbackSlot.tryAcquire();
+
+    const taskBase = {
+      id: 'task-placeholder-loop',
+      workId: 'w-1',
+      workKey: 'work:w-1',
+      chapterKey: 'pt-br|default|chapter|1|-',
+      taskType: 'IMPORT_CHAPTER',
+      state: 'RUNNING',
+      priority: 'P1',
+      attempts: 1,
+      maxAttempts: 8,
+      monitoring: false,
+      payload: { displayNumber: '1', language: 'pt-br', edition: 'default' },
+      checkpoint: {},
+    } as any;
+
+    // Stub routes() to avoid DB dependency
+    (executor as any).routes = vi.fn(async () => ({
+      routes: [
+        { source: 'mundohentai', sourceWorkId: '1', sourceChapterId: '10', canonicalChapterKey: 'pt-br|default|chapter|1|-', workId: 'w-1', language: 'pt-br', edition: 'default', sourceRank: 1, confirmed: true, hasChapter: true, health: 'HEALTHY', cooldownUntil: null },
+        { source: 'nhentaibr', sourceWorkId: '2', sourceChapterId: '20', canonicalChapterKey: 'pt-br|default|chapter|1|-', workId: 'w-1', language: 'pt-br', edition: 'default', sourceRank: 2, confirmed: true, hasChapter: true, health: 'HEALTHY', cooldownUntil: null },
+      ],
+      legacy: null,
+      hasUploadReceipts: false,
+    }));
+
+    await executor.importChapter(taskBase, 'w-1');
+    expect(yieldForSourceFairness).toHaveBeenCalledWith(
+      taskBase,
+      'w-1',
+      expect.any(Number),
+      expect.objectContaining({
+        failedSources: expect.arrayContaining(['mundohentai']),
+        permanentFailedSources: expect.arrayContaining(['mundohentai']),
+      }),
+    );
+
+    // Next attempt with persisted permanentFailedSources skips mundohentai cleanly
+    (executor as any).routes = vi.fn(async () => ({
+      routes: [
+        { source: 'mundohentai', sourceWorkId: '1', sourceChapterId: '10', canonicalChapterKey: 'pt-br|default|chapter|1|-', workId: 'w-1', language: 'pt-br', edition: 'default', sourceRank: 1, confirmed: true, hasChapter: true, health: 'HEALTHY', cooldownUntil: null },
+      ],
+      legacy: null,
+      hasUploadReceipts: false,
+    }));
+    await executor.importChapter({ ...taskBase, checkpoint: { permanentFailedSources: ['mundohentai'] } }, 'w-1');
+    expect(finish).toHaveBeenCalledWith(
+      expect.anything(),
+      'w-1',
+      expect.objectContaining({ state: 'BLOCKED', reason: 'CHAPTER_CONTENT_INVALID_PLACEHOLDER:ALL_ROUTES_PERMANENTLY_FAILED' }),
+    );
+  });
 });

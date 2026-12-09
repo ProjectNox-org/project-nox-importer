@@ -2699,13 +2699,13 @@ export class LiteRepository {
               AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
-        LIMIT 192
+        LIMIT 288
       ), candidate_adult_works AS (
         SELECT raw.work_key, raw.work_id, raw.next_run_at, raw.last_claimed_at
         FROM raw_adult_works raw
         CROSS JOIN runnable_source_arr rsa
         WHERE ${buildRunnableTaskFilterSql('raw.work_key', 'rcs.source = ANY(rsa.arr)')}
-        LIMIT 72
+        LIMIT 108
       ), raw_adult_empty_works AS (
         SELECT rw.work_key,
                NULLIF(substring(rw.work_key from 6), '')::uuid AS work_id,
@@ -3065,6 +3065,7 @@ export class LiteRepository {
     const nextFocus: P1FocusWorkEntry[] = [];
     const selectedSet = new Set<string>();
     const sourceCounts = new Map<string, number>();
+    const catSourceCounts = new Map<string, number>();
     const kindCounts = new Map<string, number>();
     const ratingCounts = new Map<string, number>();
     const genreCounts = new Map<string, number>();
@@ -3072,7 +3073,9 @@ export class LiteRepository {
     const categoryCounts = new Map<PublicationCategory, number>([['NORMAL', 0], ['ADULT_18', 0]]);
     const histProfile = this.p1DiversityHistory.getDecayedProfile();
     let totalSlowCount = 0;
-    const minCategoryFloor = desiredSize >= 20 ? Math.min(10, Math.floor(desiredSize * 0.42)) : 2;
+    const minCategoryFloor = desiredSize >= 20
+      ? Math.min(10, Math.floor(desiredSize * 0.34))
+      : 2;
     const normalCohortCap = Math.max(minCategoryFloor, Math.min(desiredSize - minCategoryFloor, Math.trunc(options.categoryCaps?.normal ?? Math.floor(desiredSize / 2))));
     const adultCohortCap = Math.max(minCategoryFloor, Math.min(desiredSize - minCategoryFloor, Math.trunc(options.categoryCaps?.adult ?? Math.floor(desiredSize / 2))));
     const capForCategory = (category: PublicationCategory): number =>
@@ -3088,6 +3091,7 @@ export class LiteRepository {
       popularityTier: 'HIGH' | 'MID' | 'TAIL';
     }) => {
       sourceCounts.set(cand.source, (sourceCounts.get(cand.source) || 0) + 1);
+      catSourceCounts.set(`${cand.category}:${cand.source}`, (catSourceCounts.get(`${cand.category}:${cand.source}`) || 0) + 1);
       kindCounts.set(cand.kind, (kindCounts.get(cand.kind) || 0) + 1);
       ratingCounts.set(cand.contentRating, (ratingCounts.get(cand.contentRating) || 0) + 1);
       categoryCounts.set(cand.category, (categoryCounts.get(cand.category) || 0) + 1);
@@ -3172,7 +3176,7 @@ export class LiteRepository {
       ) {
         continue;
       }
-      if (desiredSize >= 20 && cand.source === 'fleurblanche' && prevSrcCount >= (cand.category === 'NORMAL' ? 2 : 3)) {
+      if (desiredSize >= 20 && cand.source === 'fleurblanche' && prevSrcCount >= (cand.category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 4 : 3))) {
         continue;
       }
       const prevIsSlow = isSingleLaneOrSlowSource(cand.source) || cand.isDegraded;
@@ -3216,7 +3220,7 @@ export class LiteRepository {
     const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
     const maxCohortSourceCeiling = (source: string, category?: PublicationCategory): number => {
       if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix')) return Math.max(6, maxEmergencySourceCeiling);
-      if (desiredSize >= 20 && source === 'fleurblanche') return category === 'NORMAL' ? 2 : 3;
+      if (desiredSize >= 20 && source === 'fleurblanche') return category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 4 : 3);
       if (desiredSize >= 20 && source === 'hipercool') return 4;
       if (desiredSize >= 20 && source === 'manhastro') return 4;
       if (desiredSize >= 20 && source === 'mrtenzus') return 1;
@@ -3509,7 +3513,7 @@ export class LiteRepository {
               return false;
             }
             const isCappedSlowishFocus =
-              (desiredSize >= 20 && chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'NORMAL' ? 2 : 3))
+              (desiredSize >= 20 && chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 4 : 3)))
               || (desiredSize >= 20 && chosen.source === 'hipercool' && chosenSourceCount >= 3)
               || (chosen.source === 'manhastro' && chosenSourceCount >= 3)
               || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
@@ -3521,7 +3525,7 @@ export class LiteRepository {
               && chosen.category === 'ADULT_18'
               && (categoryCounts.get('ADULT_18') || 0) < adultCohortCap;
             if (isEmergencyPass && desiredSize >= 20 && (
-              (chosen.source === 'fleurblanche' && chosenSourceCount >= 3)
+              (chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'ADULT_18' && adultCohortCap > normalCohortCap ? 4 : 3))
               || (chosen.source === 'hipercool' && chosenSourceCount >= 4)
               || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency ? 6 : 3))
               || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
@@ -3614,11 +3618,12 @@ export class LiteRepository {
         if (nextFocus.length < desiredSize) {
           const allowWarmManhastroOverflow = Boolean(sourceTiers && sourceTiers.size > 0);
           const lastResortSourceCap = Math.max(8, Math.ceil(desiredSize * 0.28));
-          const fillLastResort = (targetCategory: PublicationCategory | null, allowUnattributed = false) => {
+          const fillLastResort = (targetCategory: PublicationCategory | null, allowUnattributed = false, allowDegraded = false) => {
             for (const tierPass of ['P1_A', 'P1_B'] as const) {
               for (const chosen of remainingCandidates) {
                 if (nextFocus.length >= desiredSize) break;
-                if (selectedSet.has(chosen.workKey) || chosen.isDegraded) continue;
+                if (selectedSet.has(chosen.workKey)) continue;
+                if (chosen.isDegraded && !allowDegraded) continue;
                 if (!allowUnattributed && chosen.source === 'unattributed') continue;
                 if (chosen.tier !== tierPass) continue;
                 if (targetCategory && chosen.category !== targetCategory) continue;
@@ -3626,10 +3631,14 @@ export class LiteRepository {
                 if (targetCategory === 'NORMAL' && (categoryCounts.get('NORMAL') || 0) >= normalCohortCap) break;
                 const effSrc = resolveEffectiveSource(chosen);
                 const configuredMax = SOURCE_CONCURRENCY_LIMITS[effSrc]?.maxChapters;
-                const srcCap = effSrc === 'unattributed'
+                const srcCap = allowDegraded && chosen.isDegraded
+                  ? 1
+                  : effSrc === 'unattributed'
                   ? 2
                   : effSrc === 'fleurblanche' && desiredSize >= 20
-                    ? 3
+                    ? (chosen.category === 'ADULT_18' && adultCohortCap > normalCohortCap ? 4 : 3)
+                    : (desiredSize >= 28 && (effSrc === 'nhentaibr' || effSrc === 'hentaitokyo'))
+                      ? 2
                     : effSrc === 'hipercool' && desiredSize >= 20
                       ? 4
                     : effSrc === 'manhastro'
@@ -3639,7 +3648,11 @@ export class LiteRepository {
                         : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
                           ? 2
                           : Math.min(lastResortSourceCap, Math.max(2, configuredMax ?? lastResortSourceCap));
-                if ((sourceCounts.get(effSrc) || 0) >= srcCap) continue;
+                const effectiveCount = (effSrc === 'manhastro' || effSrc === 'mangaflix') && chosen.category === 'ADULT_18'
+                  ? (catSourceCounts.get(`${chosen.category}:${effSrc}`) || 0)
+                  : (sourceCounts.get(effSrc) || 0);
+                if (effectiveCount >= srcCap) continue;
+                if ((sourceCounts.get(effSrc) || 0) >= Math.max(srcCap, 8)) continue;
                 chosen.source = effSrc;
                 selectedSet.add(chosen.workKey);
                 recordSelectedTaxonomy(chosen);
@@ -3661,10 +3674,13 @@ export class LiteRepository {
           const adultDef = Math.max(0, adultCohortCap - (categoryCounts.get('ADULT_18') || 0));
           const firstDeficitCat: PublicationCategory = normalDef >= adultDef ? 'NORMAL' : 'ADULT_18';
           const secondDeficitCat: PublicationCategory = firstDeficitCat === 'NORMAL' ? 'ADULT_18' : 'NORMAL';
-          fillLastResort(firstDeficitCat, false);
-          if (nextFocus.length < desiredSize) fillLastResort(secondDeficitCat, false);
-          if (nextFocus.length < desiredSize) fillLastResort(null, false);
-          if (nextFocus.length < desiredSize) fillLastResort(null, true);
+          fillLastResort(firstDeficitCat, false, false);
+          if (nextFocus.length < desiredSize) fillLastResort(secondDeficitCat, false, false);
+          if (nextFocus.length < desiredSize) fillLastResort(null, false, false);
+          if (nextFocus.length < desiredSize) fillLastResort(null, true, false);
+          if (nextFocus.length < desiredSize) fillLastResort(firstDeficitCat, false, true);
+          if (nextFocus.length < desiredSize) fillLastResort(secondDeficitCat, false, true);
+          if (nextFocus.length < desiredSize) fillLastResort(null, false, true);
         }
       }
     }
@@ -5200,7 +5216,23 @@ export class LiteRepository {
    * work. Moving the work briefly behind its peers lets a source with an
    * available permit proceed without changing durable priority.
    */
-  async yieldForSourceFairness(task: LiteTask, workerId: string, delayMs = 750): Promise<boolean> {
+  async yieldForSourceFairness(
+    task: LiteTask,
+    workerId: string,
+    delayMs = 750,
+    checkpointPatch?: Record<string, unknown>,
+  ): Promise<boolean> {
+    if (checkpointPatch && Object.keys(checkpointPatch).length > 0) {
+      await this.db.query(
+        `UPDATE public.importer_lite_tasks
+            SET checkpoint = COALESCE(checkpoint, '{}'::jsonb) || $2::jsonb,
+                updated_at = now()
+          WHERE id = $1::uuid
+            AND state = 'RUNNING'
+            AND lease_owner = $3`,
+        [task.id, JSON.stringify(checkpointPatch), workerId],
+      ).catch(() => {});
+    }
     const clampedDelay = Math.max(50, Math.min(5_000, delayMs));
     const result = await this.db.query<{ yielded: boolean }>(
       'SELECT public.importer_lite_yield_task($1::uuid, $2, $3::int) AS yielded',

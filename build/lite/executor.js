@@ -962,7 +962,15 @@ export class LiteExecutor {
      * bounded priority waiter merely receives the next released slot and never
      * preempts an in-flight chapter or expands source/global concurrency.
      */
-    async acquireSourcePermit(task, workerId, source, allowFallbackOnSaturation = false) {
+    async acquireSourcePermit(task, workerId, source, allowFallbackOnSaturation = false, yieldCheckpointPatch) {
+        const yieldWithOptionalPatch = async (delayMs) => {
+            if (yieldCheckpointPatch && Object.keys(yieldCheckpointPatch).length > 0) {
+                await this.queue.yieldForSourceFairness(task, workerId, delayMs, yieldCheckpointPatch);
+            }
+            else {
+                await this.queue.yieldForSourceFairness(task, workerId, delayMs);
+            }
+        };
         const sourceSlot = this.sourceSlot(source);
         await this.refreshStaleSingletonDemand(source, sourceSlot);
         const urgent = task.priority === 'STAFF' || task.priority === 'P0';
@@ -992,7 +1000,7 @@ export class LiteExecutor {
                     if (this.hasUnsaturatedPrimaryAlternative() && !hasAmpleIdleGlobalCapacity) {
                         if (!allowFallbackOnSaturation) {
                             this.recentlyYieldedSources.set(source, Date.now() + 1_500);
-                            await this.queue.yieldForSourceFairness(task, workerId, 4_000);
+                            await yieldWithOptionalPatch(4_000);
                         }
                         return null;
                     }
@@ -1034,7 +1042,7 @@ export class LiteExecutor {
                 return null;
             }
             this.recentlyYieldedSources.set(source, Date.now() + 1_500);
-            await this.queue.yieldForSourceFairness(task, workerId, priorityReservation ? 1_000 : 3_000);
+            await yieldWithOptionalPatch(priorityReservation ? 1_000 : 3_000);
             return null;
         }
         finally {
@@ -1532,28 +1540,37 @@ export class LiteExecutor {
             }
             return trackerRank;
         };
-        const failedSourcesList = Array.isArray(task.checkpoint?.failedSources)
-            ? [...new Set(task.checkpoint.failedSources.map((s) => String(s || '').trim()).filter(Boolean))].slice(-12)
+        const permanentFailedSourcesList = Array.isArray(task.checkpoint?.permanentFailedSources)
+            ? [...new Set(task.checkpoint.permanentFailedSources.map((s) => String(s || '').trim()).filter(Boolean))].slice(-12)
             : [];
+        const failedSourcesList = Array.isArray(task.checkpoint?.failedSources)
+            ? [...new Set([...task.checkpoint.failedSources.map((s) => String(s || '').trim()).filter(Boolean), ...permanentFailedSourcesList])].slice(-12)
+            : [...permanentFailedSourcesList];
         const selection = selectableChapterSources(routeSet, { language: String(task.payload.language || 'und'), edition: String(task.payload.edition || 'default') }, new Date(), speedRank, failedSourcesList);
+        const permanentFailedSet = new Set(permanentFailedSourcesList);
+        if (selection.routes.length > 0 && permanentFailedSet.size > 0) {
+            selection.routes = selection.routes.filter((r) => !permanentFailedSet.has(r.source));
+        }
         if (!selection.routes.length) {
             const until = routeSet.map((route) => route.cooldownUntil?.getTime() || 0).filter(Boolean).sort()[0];
             const primarySource = routeSet[0]?.source ?? null;
-            const failState = selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED';
+            const allRoutesPermanentlyBlocked = permanentFailedSet.size > 0 && !selection.reason;
+            const failState = !allRoutesPermanentlyBlocked && selection.reason === 'ALL_ROUTES_COOLDOWN' ? 'RETRY_WAIT' : 'BLOCKED';
             await this.queue.finish(task, workerId, {
                 state: failState,
-                reason: selection.reason,
-                nextRunAt: until ? new Date(until) : undefined,
+                reason: allRoutesPermanentlyBlocked ? 'CHAPTER_CONTENT_INVALID_PLACEHOLDER:ALL_ROUTES_PERMANENTLY_FAILED' : selection.reason,
+                nextRunAt: failState === 'RETRY_WAIT' && until ? new Date(until) : undefined,
                 checkpoint: {
                     ...(primarySource ? { lastFailedSource: primarySource } : {}),
+                    ...(permanentFailedSourcesList.length > 0 ? { permanentFailedSources: permanentFailedSourcesList.slice(-12) } : {}),
                     coolingSources: routeSet.map((route) => route.source).slice(0, 5),
-                    ...(selection.reason === 'ALL_ROUTES_COOLDOWN' && primarySource
+                    ...(failState === 'RETRY_WAIT' && selection.reason === 'ALL_ROUTES_COOLDOWN' && primarySource
                         ? { rateLimitedSource: primarySource, ...(until ? { rateLimitedUntil: new Date(until).toISOString() } : {}) }
                         : {}),
                 },
             });
             if (failState === 'BLOCKED') {
-                await this.triggerAlternativeRouteDiscovery(task, String(selection.reason || 'NO_CONFIRMED_ROUTE'));
+                await this.triggerAlternativeRouteDiscovery(task, String(allRoutesPermanentlyBlocked ? 'CHAPTER_CONTENT_INVALID_PLACEHOLDER' : (selection.reason || 'NO_CONFIRMED_ROUTE')));
             }
             return;
         }
@@ -1645,7 +1662,13 @@ export class LiteExecutor {
                 // A hot source must not keep a worker parked when the bounded runtime
                 // sample has a healthy alternative ready. Normal work remains a durable
                 // yield; one STAFF/P0 task instead reserves the next source slot.
-                const sourcePermit = await this.acquireSourcePermit(task, workerId, route.source, hasAlternativeFallback);
+                const yieldCheckpointPatch = !hasAlternativeFallback && (failedSourcesList.length > 0 || permanentFailedSourcesList.length > 0)
+                    ? {
+                        ...(failedSourcesList.length > 0 ? { failedSources: failedSourcesList.slice(-12) } : {}),
+                        ...(permanentFailedSourcesList.length > 0 ? { permanentFailedSources: permanentFailedSourcesList.slice(-12) } : {}),
+                    }
+                    : undefined;
+                const sourcePermit = await this.acquireSourcePermit(task, workerId, route.source, hasAlternativeFallback, yieldCheckpointPatch);
                 if (!sourcePermit) {
                     if (hasAlternativeFallback) {
                         lastError = new Error(`SOURCE_CAPACITY_SATURATED:${route.source}`);
@@ -2130,6 +2153,10 @@ export class LiteExecutor {
                         failedSourcesList.push(route.source);
                     }
                     const errMessage = String(error?.message || '');
+                    if (/(?:CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|access denied \(LICENSED\))/.test(errMessage)
+                        && !permanentFailedSourcesList.includes(route.source)) {
+                        permanentFailedSourcesList.push(route.source);
+                    }
                     const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
                     const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED)/.test(errMessage)
                         || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
@@ -2206,11 +2233,12 @@ export class LiteExecutor {
         await this.queue.finish(task, workerId, {
             state: finalState, reason: message.slice(0, 500),
             nextRunAt: nextRunAtDate,
-            ...(lastAttemptedSource || failedSourcesList.length > 0
+            ...(lastAttemptedSource || failedSourcesList.length > 0 || permanentFailedSourcesList.length > 0
                 ? {
                     checkpoint: {
                         ...(lastAttemptedSource ? { lastFailedSource: lastAttemptedSource } : {}),
                         ...(failedSourcesList.length > 0 ? { failedSources: failedSourcesList.slice(-12) } : {}),
+                        ...(permanentFailedSourcesList.length > 0 ? { permanentFailedSources: permanentFailedSourcesList.slice(-12) } : {}),
                         ...(is429Like && lastAttemptedSource
                             ? {
                                 rateLimitedSource: lastAttemptedSource,

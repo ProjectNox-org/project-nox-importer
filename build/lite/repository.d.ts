@@ -515,7 +515,7 @@ export declare class LiteRepository {
      * work. Moving the work briefly behind its peers lets a source with an
      * available permit proceed without changing durable priority.
      */
-    yieldForSourceFairness(task: LiteTask, workerId: string, delayMs?: number): Promise<boolean>;
+    yieldForSourceFairness(task: LiteTask, workerId: string, delayMs?: number, checkpointPatch?: Record<string, unknown>): Promise<boolean>;
     /**
      * Discovery is a low-cost producer, never a reason to monopolize P2.  This
      * bounded startup repair only defers due DISCOVER rows; catalog and chapter
