@@ -2000,6 +2000,7 @@ export class ImporterLiteRuntime {
             if (snap?.focusSources && typeof this.executor.mergeFairSourceDemandCounts === 'function') {
                 this.executor.mergeFairSourceDemandCounts(snap.focusSources);
             }
+            this.emptyTierClaimMemo?.clear();
             // Wake cross-source v7 verifier promptly so exited cohort works graduate without sitting idle in READY.
             if (typeof this.runCrossSourceMetadataDiscovery === 'function') {
                 void this.runCrossSourceMetadataDiscovery().catch(() => { });
@@ -4353,9 +4354,9 @@ export class ImporterLiteRuntime {
                 const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon'];
                 const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
                 const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
-                // Only reserve mixed sources away from NORMAL when NORMAL is already >= 8.0/min and ADULT_18 lags < 8.0/min.
+                // Reserve mixed sources away from NORMAL when ADULT_18 lags < 8.0/min and NORMAL leads (or >= 8.0/min); ANY:ANY:H still prevents NORMAL starvation.
                 const shouldReserveAdultMixed = a5mRate < 8.0
-                    && n5mRate >= 8.0
+                    && (n5mRate >= 8.0 || n5mRate > a5mRate + 1.0)
                     && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                 const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
                     const baseExcl = useHardExcluded ? hardExcludedForMemo : excludedSources;
@@ -4367,7 +4368,7 @@ export class ImporterLiteRuntime {
                     const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
                     const memo = memoMap.get(memoKey);
                     const nowMs = Date.now();
-                    const memoTtlMs = requireP1A ? 300 : 200;
+                    const memoTtlMs = requireP1A ? 1500 : 1000;
                     const isSupersetOfMemoExcl = memo
                         ? [...memo.exclSet].every((s) => exclSet.has(s))
                         : false;
@@ -4382,7 +4383,7 @@ export class ImporterLiteRuntime {
                     const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);
                     if (claimed)
                         return claimed;
-                    if (exclSet.size > 0) {
+                    if (exclSet.size > 0 || tierFocusKeys.length > 0) {
                         memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
                         if (useHardExcluded) {
                             // Hard exclusions are a subset of soft exclusions: if hard-excluded returned null,
