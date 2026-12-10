@@ -4593,15 +4593,26 @@ export class ImporterLiteRuntime {
         // capacity in preferredCat before admitting P1-B, and only spilling to otherCat afterward.
         const prefHasP1A = (preferredCat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys).length > 0;
         const otherHasP1A = (otherCat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys).length > 0;
+        const fastAdultClaim = preferredCat === 'ADULT_18' && a5mRate < 8.0;
         if (prefHasP1A) {
-          task = await tryClaimCategoryTier(preferredCat, true, false);
-          if (!task && hardExcludedForMemo.length < excludedSources.length) {
+          if (fastAdultClaim) {
             task = await tryClaimCategoryTier(preferredCat, true, true);
+          } else {
+            task = await tryClaimCategoryTier(preferredCat, true, false);
+            if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
+              task = await tryClaimCategoryTier(preferredCat, true, true);
+            }
           }
         }
-        if (!task) task = await tryClaimCategoryTier(preferredCat, false, false);
-        if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
-          task = await tryClaimCategoryTier(preferredCat, false, true);
+        if (!task) {
+          if (fastAdultClaim) {
+            task = await tryClaimCategoryTier(preferredCat, false, true);
+          } else {
+            task = await tryClaimCategoryTier(preferredCat, false, false);
+            if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
+              task = await tryClaimCategoryTier(preferredCat, false, true);
+            }
+          }
         }
         if (!task && otherHasP1A) task = await tryClaimCategoryTier(otherCat, true, false);
         if (!task) task = await tryClaimCategoryTier(otherCat, false, false);
