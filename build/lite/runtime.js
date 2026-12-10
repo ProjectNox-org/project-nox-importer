@@ -4349,6 +4349,12 @@ export class ImporterLiteRuntime {
                 const hardExcludedForMemo = typeof this.executor.getHardSaturatedSources === 'function'
                     ? this.executor.getHardSaturatedSources(liveCounts)
                     : [];
+                const excludedSourcesAdult = typeof this.executor.getSaturatedFairSources === 'function'
+                    ? this.executor.getSaturatedFairSources(liveCounts, { ignoreSlowGate: true })
+                    : excludedSources;
+                const hardExcludedAdult = typeof this.executor.getHardSaturatedSources === 'function'
+                    ? this.executor.getHardSaturatedSources(liveCounts, { ignoreSlowGate: true })
+                    : hardExcludedForMemo;
                 const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
                 const memoMap = (this.emptyTierClaimMemo ??= new Map());
                 const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon', 'neotoons', 'egotoons'];
@@ -4359,7 +4365,9 @@ export class ImporterLiteRuntime {
                     && (n5mRate >= 8.0 || n5mRate > a5mRate + 1.0)
                     && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                 const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
-                    const baseExcl = useHardExcluded ? hardExcludedForMemo : excludedSources;
+                    const baseExcl = cat === 'ADULT_18'
+                        ? (useHardExcluded ? hardExcludedAdult : excludedSourcesAdult)
+                        : (useHardExcluded ? hardExcludedForMemo : excludedSources);
                     const reserveAdultMixed = shouldReserveAdultMixed && cat === 'NORMAL';
                     const excl = reserveAdultMixed
                         ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
@@ -4381,8 +4389,12 @@ export class ImporterLiteRuntime {
                     activeExcluded = excl;
                     // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
                     const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);
-                    if (claimed)
+                    if (claimed) {
+                        if (cat === 'ADULT_18') {
+                            claimed.__liteCategory = 'ADULT_18';
+                        }
                         return claimed;
+                    }
                     if (exclSet.size > 0 || tierFocusKeys.length > 0) {
                         memoMap.set(memoKey, { at: nowMs, focusSig, exclSet });
                         if (useHardExcluded) {
@@ -4410,14 +4422,15 @@ export class ImporterLiteRuntime {
                 }
                 if (!task)
                     task = await tryClaimCategoryTier(preferredCat, false, false);
+                if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
+                    task = await tryClaimCategoryTier(preferredCat, false, true);
+                }
                 if (!task && otherHasP1A)
                     task = await tryClaimCategoryTier(otherCat, true, false);
                 if (!task)
                     task = await tryClaimCategoryTier(otherCat, false, false);
                 if (!task && hardExcludedForMemo.length < excludedSources.length) {
-                    task = await tryClaimCategoryTier(preferredCat, false, true);
-                    if (!task)
-                        task = await tryClaimCategoryTier(otherCat, false, true);
+                    task = await tryClaimCategoryTier(otherCat, false, true);
                 }
                 if (!task) {
                     const anyExclSet = new Set(hardExcludedForMemo);

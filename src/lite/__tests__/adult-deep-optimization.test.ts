@@ -307,4 +307,56 @@ describe('adult-deep-optimization', () => {
       expect.objectContaining({ state: 'BLOCKED', reason: 'CHAPTER_CONTENT_INVALID_PLACEHOLDER:ALL_ROUTES_PERMANENTLY_FAILED' }),
     );
   });
+
+  it('bypasses slowBackgroundGate saturation for ADULT_18 claims and ignoreSlowGate queries', async () => {
+    const tracker = new SourcePerformanceTracker();
+    for (let i = 0; i < 15; i++) {
+      tracker.recordPageDownload('mangaflix', 15_000, 100_000);
+      tracker.recordPageDownload('hipercool', 15_000, 100_000);
+      tracker.recordPageDownload('taimumangas', 200, 100_000);
+    }
+    const queue = {
+      uploadReceipts: vi.fn(async () => new Map()),
+      yieldForSourceFairness: vi.fn(async () => {}),
+    } as any;
+    const executor = new LiteExecutor(
+      {} as any,
+      queue,
+      {} as any,
+      {} as any,
+      'importer-user',
+      new AsyncSemaphore(24, 'downloads'),
+      8,
+      new AsyncSemaphore(48, 'buffered'),
+      undefined,
+      24,
+    );
+    executor.setPerformanceTracker(tracker);
+    executor.setFairSourceDemandCounts(new Map([
+      ['taimumangas', 10],
+      ['manhastro', 5],
+      ['mangaflix', 6],
+      ['hipercool', 6],
+    ]));
+
+    // Exhaust slowBackgroundGate and bring totalActive near cap (23/24)
+    const slowGate = (executor as any).slowBackgroundGate as AsyncSemaphore;
+    while (slowGate.available > 0) slowGate.tryAcquire();
+    const taiSlot = (executor as any).sourceSlot('taimumangas');
+    taiSlot.setCapacity(24);
+    for (let i = 0; i < 23; i++) taiSlot.tryAcquire();
+
+    expect(executor.getHardSaturatedSources()).toContain('hipercool');
+    expect(executor.getHardSaturatedSources(undefined, { ignoreSlowGate: true })).not.toContain('hipercool');
+    expect(executor.getSaturatedFairSources(undefined, { ignoreSlowGate: true })).not.toContain('hipercool');
+
+    const adultPermit = await (executor as any).acquireSourcePermit(
+      { id: 't-adult', priority: 'P1', __liteCategory: 'ADULT_18' },
+      'w-adult',
+      'mangaflix',
+      true,
+    );
+    expect(adultPermit).not.toBeNull();
+    adultPermit?.release();
+  });
 });
