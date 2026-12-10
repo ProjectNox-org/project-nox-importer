@@ -4534,12 +4534,10 @@ export class ImporterLiteRuntime {
                 this.queue.recordP1TierClaim(task);
             }
             if (task?.taskType === 'IMPORT_CHAPTER' && task.priority !== this.fairDemandImportPriority) {
-                // The claim gate makes this a true priority-boundary refresh: no
-                // second worker can begin a stale P0-sized source wave while the
-                // first task of the new priority updates the local source caps.
-                // It is one bounded read per transition, never per page or task.
-                if (await this.refreshSourceFairness(true))
-                    this.fairDemandImportPriority = task.priority;
+                // Trigger fairness refresh asynchronously so claimGate is never stalled by a PG query.
+                const claimedPriority = task.priority;
+                this.fairDemandImportPriority = claimedPriority;
+                void this.refreshSourceFairness(true).catch(() => { });
             }
             this.lastClaimFilteredByExclusions = !task && (activeExcluded.length > 0 || hasP1APools);
             this.idleClaimUntil = task || this.lastClaimFilteredByExclusions ? 0 : Date.now() + 150;
