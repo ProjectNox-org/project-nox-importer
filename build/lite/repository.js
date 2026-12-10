@@ -3430,10 +3430,28 @@ export class LiteRepository {
             const minTierDepth = Math.min(desiredSize, targetCat === 'ADULT_18' ? 24 : 12);
             if (inCohort.length < minTierDepth) {
                 const extra = sortTierCandidates([...candidateByKey.values()].filter((c) => !cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier && !c.isDegraded));
+                const perSourceInPool = new Map();
+                for (const c of inCohort) {
+                    perSourceInPool.set(c.source, (perSourceInPool.get(c.source) || 0) + 1);
+                }
+                const addedKeys = new Set();
+                // Pass 1: cap each source to <= 3 works so one fast source (e.g. fleurblanche) cannot starve other ADULT_18 sources.
                 for (const c of extra) {
-                    inCohort.push(c);
                     if (inCohort.length >= minTierDepth)
                         break;
+                    if ((perSourceInPool.get(c.source) || 0) >= 3)
+                        continue;
+                    inCohort.push(c);
+                    addedKeys.add(c.workKey);
+                    perSourceInPool.set(c.source, (perSourceInPool.get(c.source) || 0) + 1);
+                }
+                // Pass 2: fill any remaining slots if fewer than minTierDepth diverse works exist.
+                for (const c of extra) {
+                    if (inCohort.length >= minTierDepth)
+                        break;
+                    if (addedKeys.has(c.workKey))
+                        continue;
+                    inCohort.push(c);
                 }
             }
             return inCohort.map((c) => c.workKey).slice(0, desiredSize);
