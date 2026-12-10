@@ -3738,19 +3738,34 @@ export class LiteRepository {
     // enforcing Requisito 35 (P1-A gap recovery ahead of P1-B empty works) inside both NORMAL and ADULT_18.
     const cohortKeySet = new Set(this.p1FocusWorkKeys);
     const buildCategoryTierPool = (targetCat: PublicationCategory, targetTier: 'P1_A' | 'P1_B'): string[] => {
-      const inCohort = [...candidateByKey.values()].filter(
-        (c) => cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier,
+      const sortTierCandidates = (list: typeof nextFocus extends Array<infer _> ? any[] : any[]) =>
+        list.sort((a, b) => {
+          if (a.isInternalGap !== b.isInternalGap) return a.isInternalGap ? -1 : 1;
+          const aDeg = a.isDegraded ? 1 : 0;
+          const bDeg = b.isDegraded ? 1 : 0;
+          if (aDeg !== bDeg) return aDeg - bDeg;
+          const aSpeed = speedRankFor(a.source);
+          const bSpeed = speedRankFor(b.source);
+          if (aSpeed !== bSpeed) return aSpeed - bSpeed;
+          return a.remainingChapters - b.remainingChapters;
+        });
+      const inCohort = sortTierCandidates(
+        [...candidateByKey.values()].filter(
+          (c) => cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier,
+        ),
       );
-      inCohort.sort((a, b) => {
-        if (a.isInternalGap !== b.isInternalGap) return a.isInternalGap ? -1 : 1;
-        const aDeg = a.isDegraded ? 1 : 0;
-        const bDeg = b.isDegraded ? 1 : 0;
-        if (aDeg !== bDeg) return aDeg - bDeg;
-        const aSpeed = speedRankFor(a.source);
-        const bSpeed = speedRankFor(b.source);
-        if (aSpeed !== bSpeed) return aSpeed - bSpeed;
-        return a.remainingChapters - b.remainingChapters;
-      });
+      const minTierDepth = Math.min(desiredSize, 12);
+      if (inCohort.length < minTierDepth) {
+        const extra = sortTierCandidates(
+          [...candidateByKey.values()].filter(
+            (c) => !cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier && !c.isDegraded,
+          ),
+        );
+        for (const c of extra) {
+          inCohort.push(c);
+          if (inCohort.length >= minTierDepth) break;
+        }
+      }
       return inCohort.map((c) => c.workKey).slice(0, desiredSize);
     };
 
