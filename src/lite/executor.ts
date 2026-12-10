@@ -2243,8 +2243,9 @@ export class LiteExecutor {
             this.recomputeSourceCapacities();
             this.onTierChanged?.(route.source);
           }
-          // Single-chapter 404/manifest/image-format defects must trigger fallback without poisoning source health for P1 focus.
-          if (!isContentDefect) {
+          // Single-chapter 404/manifest/image-format defects and local sharp/WebP queue timeouts must not poison remote source health.
+          const isLocalWebpQueueError = /^(?:WEBP_ENCODE_DEADLINE_EXCEEDED|WEBP_SHARP_SLOT_|WEBP_HEAVY_SLOT_|IMAGE_NORMALIZE_TIMEOUT)/.test(errMessage);
+          if (!isContentDefect && !isLocalWebpQueueError) {
             await this.queue.recordSourceFailure(route.source, error);
           }
           const isUploadOutcomeError = /UPLOAD_OUTCOME_UNKNOWN/.test(errMessage);
