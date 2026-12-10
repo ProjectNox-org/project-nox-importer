@@ -2860,7 +2860,7 @@ export class LiteRepository {
                 && [...candidateByKey.values()].some((c) => !selectedSet.has(c.workKey) && c.category === 'ADULT_18' && c.source === cand.source && !c.isDegraded)) {
                 continue;
             }
-            if (desiredSize >= 20 && cand.source === 'fleurblanche' && prevSrcCount >= (cand.category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 4 : 3))) {
+            if (desiredSize >= 20 && cand.source === 'fleurblanche' && prevSrcCount >= (cand.category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 6 : 4))) {
                 continue;
             }
             const prevIsSlow = isSingleLaneOrSlowSource(cand.source) || cand.isDegraded;
@@ -2900,7 +2900,7 @@ export class LiteRepository {
             if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix'))
                 return Math.max(6, maxEmergencySourceCeiling);
             if (desiredSize >= 20 && source === 'fleurblanche')
-                return category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 4 : 3);
+                return category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 6 : 4);
             if (desiredSize >= 20 && source === 'hipercool')
                 return 4;
             if (desiredSize >= 20 && source === 'manhastro')
@@ -3436,11 +3436,12 @@ export class LiteRepository {
                     perSourceInPool.set(c.source, (perSourceInPool.get(c.source) || 0) + 1);
                 }
                 const addedKeys = new Set();
-                // Pass 1: cap each source to <= 3 works so one fast source (e.g. fleurblanche) cannot starve other ADULT_18 sources.
+                // Pass 1: cap each source to <= 3 works (<= 5 for ADULT_18) so one fast source cannot starve others while still filling adult capacity.
+                const pass1SourceCap = targetCat === 'ADULT_18' ? 5 : 3;
                 for (const c of extra) {
                     if (inCohort.length >= minTierDepth)
                         break;
-                    if ((perSourceInPool.get(c.source) || 0) >= 3)
+                    if ((perSourceInPool.get(c.source) || 0) >= pass1SourceCap)
                         continue;
                     inCohort.push(c);
                     addedKeys.add(c.workKey);
