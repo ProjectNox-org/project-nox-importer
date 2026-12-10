@@ -3452,6 +3452,16 @@ export class LiteRepository {
                     if (addedKeys.has(c.workKey))
                         continue;
                     inCohort.push(c);
+                    addedKeys.add(c.workKey);
+                }
+                // Pass 3: if non-degraded candidates still leave the tier pool below minTierDepth, append degraded candidates at the back so the pool never collapses to 4-5 works.
+                if (inCohort.length < minTierDepth) {
+                    const degradedExtra = sortTierCandidates([...candidateByKey.values()].filter((c) => !cohortKeySet.has(c.workKey) && !addedKeys.has(c.workKey) && c.category === targetCat && c.tier === targetTier && c.isDegraded));
+                    for (const c of degradedExtra) {
+                        if (inCohort.length >= minTierDepth)
+                            break;
+                        inCohort.push(c);
+                    }
                 }
             }
             return inCohort.map((c) => c.workKey).slice(0, desiredSize);
