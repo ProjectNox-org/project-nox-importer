@@ -4350,7 +4350,7 @@ export class ImporterLiteRuntime {
                     : [];
                 const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
                 const memoMap = (this.emptyTierClaimMemo ??= new Map());
-                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche'];
+                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon', 'neotoons'];
                 const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
                 const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
                 const shouldReserveAdultMixed = a5mRate < 8.5
@@ -4418,22 +4418,25 @@ export class ImporterLiteRuntime {
                         task = await tryClaimCategoryTier(otherCat, false, true);
                 }
                 if (!task) {
-                    const anyExclSet = new Set(hardExcludedForMemo);
+                    const anyBaseExcl = shouldReserveAdultMixed
+                        ? Array.from(new Set([...hardExcludedForMemo, ...ADULT_CRITICAL_MIXED_SOURCES]))
+                        : hardExcludedForMemo;
+                    const anyExclSet = new Set(anyBaseExcl);
                     const anyMemo = memoMap.get('ANY:ANY:H');
                     const anyNowMs = Date.now();
                     const anySuperset = anyMemo
                         ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
                         : false;
                     if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 200 && anySuperset)) {
-                        activeExcluded = hardExcludedForMemo;
+                        activeExcluded = anyBaseExcl;
                         task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                             focusWorkKeys: effectiveFocusKeys,
                             preferFocus: false,
                             strictFocus: false,
-                            excludedSources: hardExcludedForMemo,
+                            excludedSources: anyBaseExcl,
                             chaptersOnly: true,
                         });
-                        if (!task && anyExclSet.size > 0) {
+                        if (!task && hardExcludedForMemo.length > 0) {
                             memoMap.set('ANY:ANY:H', { at: anyNowMs, focusSig, exclSet: anyExclSet });
                         }
                     }
