@@ -38,7 +38,7 @@ sharp.concurrency(1);
 
 // Bounds simultaneous native libvips decodes/encodes so worker RSS stays inside container envelope.
 // Heavy strips (> 4.5 MP) are serialized on a 1-slot native lane so 800x15587 strips never overlap (~200 MiB libwebp spikes).
-const MAX_CONCURRENT_SHARP_JOBS = Math.min(2, Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT || '1')));
+const MAX_CONCURRENT_SHARP_JOBS = Math.min(2, Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT || '2')));
 const HEAVY_STRIP_PIXELS = 4_500_000;
 const MAX_CONCURRENT_HEAVY_STRIPS = Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT_HEAVY || '1'));
 const WEBP_SLOT_WAIT_TIMEOUT_MS = Math.max(1_000, Number(process.env.WEBP_SLOT_WAIT_TIMEOUT_MS || '25000'));
@@ -156,11 +156,9 @@ async function runBoundedSharpTask<T>(
   fn: () => Promise<T>,
   timeoutMs = WEBP_ENCODE_TIMEOUT_MS,
 ): Promise<T> {
-  const run = () => withSharpSlot(fn);
-  return withEncodeDeadline(
-    () => (isHeavy ? withHeavyStripSlot(run) : run()),
-    timeoutMs,
-  );
+  // Bound queue wait by WEBP_SLOT_WAIT_TIMEOUT_MS and time only the actual sharp encode with WEBP_ENCODE_TIMEOUT_MS.
+  const run = () => withSharpSlot(() => withEncodeDeadline(fn, timeoutMs));
+  return isHeavy ? withHeavyStripSlot(run) : run();
 }
 
 export const DEFAULT_CHAPTER_TARGET_BYTES = 5 * 1024 * 1024; // 5 MiB average per chapter
