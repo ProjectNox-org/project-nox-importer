@@ -4350,11 +4350,12 @@ export class ImporterLiteRuntime {
                     : [];
                 const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
                 const memoMap = (this.emptyTierClaimMemo ??= new Map());
-                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon', 'neotoons'];
+                const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon'];
                 const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
                 const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
-                const shouldReserveAdultMixed = a5mRate < 8.5
-                    && (n5mRate >= 8.0 || (n5mRate >= 5.0 && n5mRate > a5mRate + 0.5))
+                // Only reserve mixed sources away from NORMAL when NORMAL is already >= 8.0/min and ADULT_18 lags < 8.0/min.
+                const shouldReserveAdultMixed = a5mRate < 8.0
+                    && n5mRate >= 8.0
                     && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                 const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
                     const baseExcl = useHardExcluded ? hardExcludedForMemo : excludedSources;
@@ -4418,25 +4419,22 @@ export class ImporterLiteRuntime {
                         task = await tryClaimCategoryTier(otherCat, false, true);
                 }
                 if (!task) {
-                    const anyBaseExcl = shouldReserveAdultMixed
-                        ? Array.from(new Set([...hardExcludedForMemo, ...ADULT_CRITICAL_MIXED_SOURCES]))
-                        : hardExcludedForMemo;
-                    const anyExclSet = new Set(anyBaseExcl);
+                    const anyExclSet = new Set(hardExcludedForMemo);
                     const anyMemo = memoMap.get('ANY:ANY:H');
                     const anyNowMs = Date.now();
                     const anySuperset = anyMemo
                         ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
                         : false;
                     if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 200 && anySuperset)) {
-                        activeExcluded = anyBaseExcl;
+                        activeExcluded = hardExcludedForMemo;
                         task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                             focusWorkKeys: effectiveFocusKeys,
                             preferFocus: false,
                             strictFocus: false,
-                            excludedSources: anyBaseExcl,
+                            excludedSources: hardExcludedForMemo,
                             chaptersOnly: true,
                         });
-                        if (!task && hardExcludedForMemo.length > 0) {
+                        if (!task && anyExclSet.size > 0) {
                             memoMap.set('ANY:ANY:H', { at: anyNowMs, focusSig, exclSet: anyExclSet });
                         }
                     }
