@@ -41,7 +41,7 @@ sharp.concurrency(1);
 const MAX_CONCURRENT_SHARP_JOBS = Math.min(2, Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT || '1')));
 const HEAVY_STRIP_PIXELS = 4_500_000;
 const MAX_CONCURRENT_HEAVY_STRIPS = Math.max(1, Number(process.env.WEBP_MAX_CONCURRENT_HEAVY || '1'));
-const WEBP_SLOT_WAIT_TIMEOUT_MS = Math.max(1_000, Number(process.env.WEBP_SLOT_WAIT_TIMEOUT_MS || '8000'));
+const WEBP_SLOT_WAIT_TIMEOUT_MS = Math.max(1_000, Number(process.env.WEBP_SLOT_WAIT_TIMEOUT_MS || '20000'));
 const WEBP_ENCODE_TIMEOUT_MS = Math.max(2_000, Number(process.env.WEBP_ENCODE_TIMEOUT_MS || '12000'));
 const NORMALIZE_LIMIT_INPUT_PIXELS = 64_000_000;
 const OPTIMIZE_LIMIT_INPUT_PIXELS = 32_000_000;
@@ -110,7 +110,7 @@ async function withSharpSlot<T>(fn: () => Promise<T>): Promise<T> {
     (v) => { activeSharpJobs = v; },
     sharpWaiters,
     MAX_CONCURRENT_SHARP_JOBS,
-    MAX_CONCURRENT_SHARP_JOBS * 3,
+    Math.max(12, MAX_CONCURRENT_SHARP_JOBS * 12),
     'WEBP_SHARP_SLOT',
   );
   try {
@@ -126,7 +126,7 @@ async function withHeavyStripSlot<T>(fn: () => Promise<T>): Promise<T> {
     (v) => { activeHeavyStrips = v; },
     heavyStripWaiters,
     MAX_CONCURRENT_HEAVY_STRIPS,
-    Math.max(3, MAX_CONCURRENT_HEAVY_STRIPS * 3),
+    Math.max(12, MAX_CONCURRENT_HEAVY_STRIPS * 12),
     'WEBP_HEAVY_SLOT',
   );
   try {
