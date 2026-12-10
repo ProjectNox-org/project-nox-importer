@@ -2157,17 +2157,21 @@ export class LiteExecutor {
                         failedSourcesList.push(route.source);
                     }
                     const errMessage = String(error?.message || '');
-                    if (/(?:CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|access denied \(LICENSED\))/.test(errMessage)
+                    const isZeroPagesError = /returned 0 pages|contains 0 valid content pages/i.test(errMessage);
+                    if ((/(?:CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|access denied \(LICENSED\))/.test(errMessage)
+                        || (isZeroPagesError && Number(task.attempts || 0) >= 2))
                         && !permanentFailedSourcesList.includes(route.source)) {
                         permanentFailedSourcesList.push(route.source);
                     }
                     const isLeaseLost = /LEASE_LOST_BEFORE_MEDIA_STORAGE/.test(errMessage);
                     const isContentDefect = /^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|UNSUPPORTED_ANIMATED_MEDIA|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED)/.test(errMessage)
-                        || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage);
+                        || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas/.test(errMessage)
+                        || isZeroPagesError;
                     const isFallbackableContentOrUploadError = !isLeaseLost &&
                         hasAlternativeFallback &&
                         (/^(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_40[34]|PAGE_HTTP_422|PAGE_HTTP_5\d\d|PAGE_NON_IMAGE_RESPONSE|CHAPTER_CONTENT_INVALID_PLACEHOLDER|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|UPLOAD_OUTCOME_UNKNOWN|CHAPTER_MANIFEST_TIMEOUT|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|fetch failed|The operation was aborted due to timeout)/.test(errMessage)
-                            || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas|HTTP 40[34] from/.test(errMessage));
+                            || /Cada página deve ter no máximo|Formato não permitido|Dimensões inválidas|Imagens animadas|HTTP 40[34] from/.test(errMessage)
+                            || isZeroPagesError);
                     if (isSourceFailure(error) || isFallbackableContentOrUploadError) {
                         if (!isContentDefect && this.performanceTracker?.recordChapterOutcome(route.source, {
                             succeeded: false,
