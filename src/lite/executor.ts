@@ -16,6 +16,7 @@ import { BoundedSamples } from '../core/bounded-samples.js';
 import { chapterKind, chapterOrderKey } from './chapter-identity.js';
 import { PageByteBudget, type PageByteReservation, unknownPageInitialReservationBytes } from './page-byte-budget.js';
 import type { SourcePerformanceSnapshot, SourcePerformanceTracker } from './source-performance.js';
+import { ADULT_ONLY_SOURCES } from '../core/content-rating.js';
 
 export const KNOWN_PLACEHOLDER_HASHES = new Set<string>([
   'bff6cd5561f14d02a0c831423cb3535997ed3f136de1aa6e34997c4eb28ee496', // Nocturne owl mascot (escolhida-1.webp)
@@ -696,7 +697,10 @@ export class LiteExecutor {
     return Math.min(effectiveMax, this.effectiveChapterAdmissionCap, baseCap + Math.min(isSlow ? 2 : 3, idleWorkers));
   }
 
-  public getHardSaturatedSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
+  public getHardSaturatedSources(
+    extraActiveBySource?: ReadonlyMap<string, number>,
+    options?: { ignoreSlowGate?: boolean },
+  ): string[] {
     const now = Date.now();
     const saturatedSet = new Set<string>();
     for (const [yieldedSrc, expiresAt] of this.recentlyYieldedSources) {
@@ -717,7 +721,7 @@ export class LiteExecutor {
         : (SOURCE_CONCURRENCY_LIMITS[source]?.maxChapters ?? 2);
       if (active >= hardCap) saturatedSet.add(source);
     }
-    if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && this.hasPrimaryAlternative(saturatedSet)) {
+    if (!options?.ignoreSlowGate && this.performanceTracker && this.slowBackgroundGate.available <= 0 && this.hasPrimaryAlternative(saturatedSet)) {
       const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
       const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 1);
       if (!hasAmpleIdleGlobalCapacity) {
@@ -872,11 +876,14 @@ export class LiteExecutor {
       [...this.fairDemandSources].some((candidate) => candidate !== source);
   }
 
-  public getSaturatedFairSources(extraActiveBySource?: ReadonlyMap<string, number>): string[] {
+  public getSaturatedFairSources(
+    extraActiveBySource?: ReadonlyMap<string, number>,
+    options?: { ignoreSlowGate?: boolean },
+  ): string[] {
     if (this.fairDemandSources.size <= 1) {
-      return this.getHardSaturatedSources(extraActiveBySource);
+      return this.getHardSaturatedSources(extraActiveBySource, options);
     }
-    const saturatedSet = new Set<string>(this.getHardSaturatedSources(extraActiveBySource));
+    const saturatedSet = new Set<string>(this.getHardSaturatedSources(extraActiveBySource, options));
     const candidateSources = new Set<string>([
       ...this.fairDemandSources,
       ...this.sourceSlots.keys(),
@@ -892,7 +899,7 @@ export class LiteExecutor {
     }
     const totalActive = [...this.sourceSlots.values()].reduce((sum, slot) => sum + slot.active, 0);
     const hasAmpleIdleGlobalCapacity = totalActive < Math.max(4, this.effectiveChapterAdmissionCap - 3);
-    if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && !hasAmpleIdleGlobalCapacity) {
+    if (!options?.ignoreSlowGate && this.performanceTracker && this.slowBackgroundGate.available <= 0 && !hasAmpleIdleGlobalCapacity) {
       const hasUnsaturatedPrimary = [...this.fairDemandSources].some(
         (s) => this.performanceTracker!.getTier(s) !== 'SLOW'
           && !this.performanceTracker!.isSeverelyFailing?.(s)
@@ -911,8 +918,8 @@ export class LiteExecutor {
     if (hasAvailableAlternative) return saturated;
     // Never return [] when hard-saturated or gate-starved SLOW sources exist, otherwise
     // workers spin-claim saturated sources only to yield them back immediately.
-    const hardSaturated = new Set<string>(this.getHardSaturatedSources(extraActiveBySource));
-    if (this.performanceTracker && this.slowBackgroundGate.available <= 0 && !hasAmpleIdleGlobalCapacity) {
+    const hardSaturated = new Set<string>(this.getHardSaturatedSources(extraActiveBySource, options));
+    if (!options?.ignoreSlowGate && this.performanceTracker && this.slowBackgroundGate.available <= 0 && !hasAmpleIdleGlobalCapacity) {
       for (const source of saturatedSet) {
         if (this.performanceTracker.getTier(source) === 'SLOW') {
           hardSaturated.add(source);
@@ -1008,7 +1015,10 @@ export class LiteExecutor {
     const sourceSlot = this.sourceSlot(source);
     await this.refreshStaleSingletonDemand(source, sourceSlot);
     const urgent = task.priority === 'STAFF' || task.priority === 'P0';
+    const isAdultTask = (task as any).__liteCategory === 'ADULT_18'
+      || ADULT_ONLY_SOURCES.has(source.toLowerCase());
     const useSlowBackgroundPool = !urgent
+      && !isAdultTask
       && Boolean(this.performanceTracker)
       && this.performanceTracker!.getTier(source) === 'SLOW'
       && this.hasPrimaryAlternative();
