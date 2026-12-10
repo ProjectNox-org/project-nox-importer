@@ -4525,7 +4525,7 @@ export class ImporterLiteRuntime {
           : [];
         const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
         const memoMap = (this.emptyTierClaimMemo ??= new Map());
-        const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon'];
+        const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon', 'neotoons', 'egotoons'];
         const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
         const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
         // Reserve mixed sources away from NORMAL when ADULT_18 lags < 8.0/min and NORMAL leads (or >= 8.0/min); ANY:ANY:H still prevents NORMAL starvation.
