@@ -149,9 +149,9 @@ describe('adult-deep-optimization', () => {
     runtime.inFlightClaimSourceByTaskId = new Map();
 
     await runtime.claimNext('w-1', true);
-    // Should NOT call requireP1A=true for either category when P1_A pools are empty:
-    // 1: (ADULT_18, false, S), 2: (NORMAL, false, S), 3: (ANY:ANY:H) = 3 calls max
-    expect(claimCalls.length).toBe(3);
+    // Should NOT call requireP1A=true for either category when P1_A pools are empty;
+    // fastAdultClaim (a5mRate=2 < 8) goes straight to (ADULT_18, false, H) then (ANY:ANY:H) = 2 calls.
+    expect(claimCalls.length).toBe(2);
 
     // Immediate second call with same empty state should hit emptyTierClaimMemo (0 new SQL calls)
     claimCalls.length = 0;

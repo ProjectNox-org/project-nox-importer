@@ -4614,9 +4614,11 @@ export class ImporterLiteRuntime {
             }
           }
         }
-        if (!task && otherHasP1A) task = await tryClaimCategoryTier(otherCat, true, false);
-        if (!task) task = await tryClaimCategoryTier(otherCat, false, false);
-        if (!task && hardExcludedForMemo.length < excludedSources.length) {
+        if (!task && otherHasP1A) {
+          task = await tryClaimCategoryTier(otherCat, true, fastAdultClaim ? true : false);
+        }
+        if (!task && !fastAdultClaim) task = await tryClaimCategoryTier(otherCat, false, false);
+        if (!task && !fastAdultClaim && hardExcludedForMemo.length < excludedSources.length) {
           task = await tryClaimCategoryTier(otherCat, false, true);
         }
         if (!task) {
