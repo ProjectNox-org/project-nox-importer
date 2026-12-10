@@ -3755,7 +3755,7 @@ export class LiteRepository {
           (c) => cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier,
         ),
       );
-      const minTierDepth = Math.min(desiredSize, targetCat === 'ADULT_18' ? 24 : 12);
+      const minTierDepth = Math.min(desiredSize, targetCat === 'ADULT_18' ? desiredSize : 12);
       if (inCohort.length < minTierDepth) {
         const extra = sortTierCandidates(
           [...candidateByKey.values()].filter(

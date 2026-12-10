@@ -3428,7 +3428,7 @@ export class LiteRepository {
                 return a.remainingChapters - b.remainingChapters;
             });
             const inCohort = sortTierCandidates([...candidateByKey.values()].filter((c) => cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier));
-            const minTierDepth = Math.min(desiredSize, targetCat === 'ADULT_18' ? 24 : 12);
+            const minTierDepth = Math.min(desiredSize, targetCat === 'ADULT_18' ? desiredSize : 12);
             if (inCohort.length < minTierDepth) {
                 const extra = sortTierCandidates([...candidateByKey.values()].filter((c) => !cohortKeySet.has(c.workKey) && c.category === targetCat && c.tier === targetTier && !c.isDegraded));
                 const perSourceInPool = new Map();
