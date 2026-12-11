@@ -2300,12 +2300,13 @@ export class LiteExecutor {
       if (leaseHeartbeat) clearInterval(leaseHeartbeat);
     }
     const message = String((lastError as Error | null)?.message || 'IMPORT_FAILED');
+    const isLastLocalWebpQueueError = /^(?:WEBP_ENCODE_DEADLINE_EXCEEDED|WEBP_SHARP_SLOT_|WEBP_HEAVY_SLOT_|IMAGE_NORMALIZE_TIMEOUT)/.test(message);
     const permanent =
       /CHAPTER_OWNED_BY_OTHER_ORIGIN|CHAPTER_DISPLAY_NUMBER|CHAPTER_NUMBER_COLLISION|SOURCE_PAGE_MANIFEST_CHANGED_AFTER_PARTIAL_STORAGE|SOURCE_CHAPTER_OWNERSHIP_UNVERIFIED|CHAPTER_CONTENT_INVALID_PLACEHOLDER|CLIENT_SIDE_ANTI_SCRAPE_BLOCKED|UNSUPPORTED_ANIMATED_MEDIA|UPLOAD_OUTCOME_UNKNOWN|access denied \(LICENSED\)/.test(message)
       || (/(?:INVALID_PAGE_MANIFEST|PAGE_HTTP_404|PAGE_HTTP_403|PAGE_NON_IMAGE_RESPONSE)/.test(message) && task.attempts >= 2);
     const retryAfter = Number((lastError as SourceFailure | null)?.retryAfter || (lastError as any)?.parameters?.retry_after || 0);
     const is429Like = /(?:SOURCE_RATE_LIMITED|RATE_?LIMIT|429|too many requests)/i.test(message);
-    const finalState = permanent || task.attempts >= task.maxAttempts ? 'BLOCKED' : 'RETRY_WAIT';
+    const finalState = permanent || (!isLastLocalWebpQueueError && task.attempts >= task.maxAttempts) ? 'BLOCKED' : 'RETRY_WAIT';
     const nextRunAtDate = permanent ? undefined : new Date(Date.now() + (retryAfter > 0
       ? (retryAfter + 2) * 1_000
       : Math.min(30 * 60_000, 30_000 * Math.max(1, task.attempts))));

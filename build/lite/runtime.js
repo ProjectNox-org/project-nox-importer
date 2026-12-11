@@ -4360,9 +4360,10 @@ export class ImporterLiteRuntime {
                 const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon', 'neotoons', 'egotoons'];
                 const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
                 const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
-                // Reserve mixed sources away from NORMAL when ADULT_18 lags < 8.5/min and NORMAL is >= 7.0/min or not behind ADULT_18; ANY:ANY:H still prevents NORMAL starvation.
+                // Reserve mixed sources away from NORMAL only when NORMAL is already >= 8.2/min and ADULT_18 lags < 8.5/min,
+                // so NORMAL never starves below 8/min when mixed sources have capacity.
                 const shouldReserveAdultMixed = a5mRate < 8.5
-                    && (n5mRate >= 7.0 || n5mRate >= a5mRate - 0.5)
+                    && n5mRate >= 8.2
                     && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
                 const tryClaimCategoryTier = async (cat, requireP1A, useHardExcluded = false) => {
                     const baseExcl = cat === 'ADULT_18'

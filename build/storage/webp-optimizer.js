@@ -105,7 +105,7 @@ async function withSharpSlot(fn) {
     }
 }
 async function withHeavyStripSlot(fn) {
-    const release = await acquireBoundedLane(() => activeHeavyStrips, (v) => { activeHeavyStrips = v; }, heavyStripWaiters, MAX_CONCURRENT_HEAVY_STRIPS, Math.max(24, MAX_CONCURRENT_HEAVY_STRIPS * 24), 'WEBP_HEAVY_SLOT');
+    const release = await acquireBoundedLane(() => activeHeavyStrips, (v) => { activeHeavyStrips = v; }, heavyStripWaiters, MAX_CONCURRENT_HEAVY_STRIPS, Math.max(64, MAX_CONCURRENT_HEAVY_STRIPS * 48), 'WEBP_HEAVY_SLOT');
     try {
         return await fn();
     }
