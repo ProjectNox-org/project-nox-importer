@@ -2268,32 +2268,30 @@ export class LiteRepository {
         const adultWorkSqlPred = buildWorkIsAdultWithTagIdsSql('cw', 'adult_tag_ids');
         const buildRunnableTaskFilterSql = (workKeyExpr, sourceFilterSql) => `
       EXISTS (
-        SELECT 1 FROM (
-          SELECT rt.work_id, rt.chapter_key
-          FROM importer_lite_tasks rt
-          WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
-            AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-            AND NOT EXISTS (
-              SELECT 1 FROM chapters pub_done
-              WHERE pub_done.work_id = rt.work_id
-                AND pub_done.canonical_chapter_key = rt.chapter_key
-                AND pub_done.published_at IS NOT NULL
+        SELECT 1
+        FROM importer_lite_tasks rt
+        WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
+          AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+          AND NOT EXISTS (
+            SELECT 1 FROM chapters pub_done
+            WHERE pub_done.work_id = rt.work_id
+              AND pub_done.canonical_chapter_key = rt.chapter_key
+              AND pub_done.published_at IS NOT NULL
+          )
+          AND (
+            NOT EXISTS (
+              SELECT 1 FROM importer_lite_chapter_sources rcs_any
+              WHERE rcs_any.work_id = rt.work_id
+                AND rcs_any.canonical_chapter_key = rt.chapter_key
+                AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
+            ) OR EXISTS (
+              SELECT 1 FROM importer_lite_chapter_sources rcs
+              WHERE rcs.work_id = rt.work_id
+                AND rcs.canonical_chapter_key = rt.chapter_key
+                AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+                AND ${sourceFilterSql}
             )
-          ORDER BY COALESCE(NULLIF(rt.payload->>'orderKey', ''), rt.chapter_key) ASC, rt.next_run_at ASC, rt.created_at ASC
-          LIMIT 1
-        ) ft_chk
-        WHERE NOT EXISTS (
-          SELECT 1 FROM importer_lite_chapter_sources rcs_any
-          WHERE rcs_any.work_id = ft_chk.work_id
-            AND rcs_any.canonical_chapter_key = ft_chk.chapter_key
-            AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
-        ) OR EXISTS (
-          SELECT 1 FROM importer_lite_chapter_sources rcs
-          WHERE rcs.work_id = ft_chk.work_id
-            AND rcs.canonical_chapter_key = ft_chk.chapter_key
-            AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-            AND ${sourceFilterSql}
-        )
+          )
       )`;
         const candidatesRes = await metaDb.query(`
       WITH current_focus_works AS (
@@ -2527,6 +2525,7 @@ export class LiteRepository {
           agg.remaining_chapters,
           agg.oldest_task_at,
           ft.frontier_chapter_key,
+          ft_meta.skipped_unrunnable_frontier,
           agg.min_ready_order_key,
           agg.reimport_only
         FROM ready_p1_works rpw
@@ -2545,16 +2544,49 @@ export class LiteRepository {
         ) agg
         CROSS JOIN LATERAL (
           SELECT t2.chapter_key AS frontier_chapter_key,
-                 COALESCE(NULLIF(t2.payload->>'orderKey', ''), t2.chapter_key) AS frontier_eff_order_key
+                 COALESCE(NULLIF(t2.payload->>'orderKey', ''), t2.chapter_key) AS frontier_eff_order_key,
+                 (
+                   EXISTS (
+                     SELECT 1 FROM importer_lite_chapter_sources rcs_any
+                     WHERE rcs_any.work_id = t2.work_id
+                       AND rcs_any.canonical_chapter_key = t2.chapter_key
+                       AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
+                   ) AND NOT EXISTS (
+                     SELECT 1 FROM importer_lite_chapter_sources rcs_ok
+                     JOIN active_sources s_ok ON s_ok.source = rcs_ok.source
+                     WHERE rcs_ok.work_id = t2.work_id
+                       AND rcs_ok.canonical_chapter_key = t2.chapter_key
+                       AND rcs_ok.confirmed = true AND COALESCE(rcs_ok.has_chapter, true) = true
+                       AND s_ok.is_runnable = true
+                   )
+                 ) AS frontier_unrunnable
           FROM importer_lite_tasks t2
           WHERE t2.work_key = rpw.work_key
             AND t2.state = 'READY'
             AND t2.priority = 2
             AND t2.monitoring = false
             AND t2.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-          ORDER BY COALESCE(NULLIF(t2.payload->>'orderKey', ''), t2.chapter_key) ASC, t2.next_run_at ASC, t2.created_at ASC
+          ORDER BY (
+            CASE WHEN NOT EXISTS (
+              SELECT 1 FROM importer_lite_chapter_sources rcs_any
+              WHERE rcs_any.work_id = t2.work_id
+                AND rcs_any.canonical_chapter_key = t2.chapter_key
+                AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
+            ) OR EXISTS (
+              SELECT 1 FROM importer_lite_chapter_sources rcs_ok
+              JOIN active_sources s_ok ON s_ok.source = rcs_ok.source
+              WHERE rcs_ok.work_id = t2.work_id
+                AND rcs_ok.canonical_chapter_key = t2.chapter_key
+                AND rcs_ok.confirmed = true AND COALESCE(rcs_ok.has_chapter, true) = true
+                AND s_ok.is_runnable = true
+            ) THEN 0 ELSE 1 END
+          ) ASC,
+          COALESCE(NULLIF(t2.payload->>'orderKey', ''), t2.chapter_key) ASC, t2.next_run_at ASC, t2.created_at ASC
           LIMIT 1
         ) ft
+        CROSS JOIN LATERAL (
+          SELECT (NOT ft.frontier_unrunnable AND COALESCE(agg.min_ready_order_key, '') <> '' AND ft.frontier_eff_order_key > agg.min_ready_order_key) AS skipped_unrunnable_frontier
+        ) ft_meta
         WHERE agg.remaining_chapters > 0
           AND NOT EXISTS (
             SELECT 1 FROM importer_lite_tasks bt
@@ -2607,6 +2639,7 @@ export class LiteRepository {
         ws.oldest_task_at,
         ws.min_ready_order_key,
         COALESCE(ws.reimport_only, false) AS reimport_only,
+        COALESCE(ws.skipped_unrunnable_frontier, false) AS skipped_unrunnable_frontier,
         COALESCE(ps.pub_chapter_count, 0)::int AS pub_chapter_count,
         ps.max_pub_order_key,
         rs.runnable_sources,
@@ -2629,6 +2662,48 @@ export class LiteRepository {
       LEFT JOIN work_tag_stats wts ON wts.work_id = ws.work_id
       WHERE ws.remaining_chapters > 0
     `, [horizonIso, currentFocusKeys]);
+        // Defer leading READY tasks whose confirmed routes are all currently non-runnable when the work has later runnable chapters,
+        // so importer_lite_claim_task_focused does not loop on the blocked frontier chapter.
+        const worksWithBlockedFrontier = (candidatesRes.rows || [])
+            .filter((r) => Boolean(r.skipped_unrunnable_frontier) && typeof r.work_key === 'string')
+            .map((r) => String(r.work_key))
+            .slice(0, 24);
+        if (worksWithBlockedFrontier.length > 0) {
+            try {
+                await this.db.query(`UPDATE importer_lite_tasks t
+           SET next_run_at = GREATEST(t.next_run_at, now() + interval '3 minutes'),
+               updated_at = now()
+           WHERE t.work_key = ANY($1::text[])
+             AND t.state = 'READY'
+             AND t.priority = 2
+             AND t.monitoring = false
+             AND t.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+             AND t.next_run_at <= now()
+             AND EXISTS (
+               SELECT 1 FROM importer_lite_chapter_sources cs_any
+               WHERE cs_any.work_id = t.work_id
+                 AND cs_any.canonical_chapter_key = t.chapter_key
+                 AND cs_any.confirmed = true AND COALESCE(cs_any.has_chapter, true) = true
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM importer_lite_chapter_sources cs_ok
+               JOIN importer_sources src ON src.id = cs_ok.source
+               LEFT JOIN importer_lite_source_health sh ON sh.source = src.id
+               WHERE cs_ok.work_id = t.work_id
+                 AND cs_ok.canonical_chapter_key = t.chapter_key
+                 AND cs_ok.confirmed = true AND COALESCE(cs_ok.has_chapter, true) = true
+                 AND src.enabled = true
+                 AND COALESCE(src.status, 'ACTIVE') <> 'DISABLED'
+                 AND COALESCE(src.chapter_ingestion_enabled, true) = true
+                 AND ${sourceExecutionEligibilitySql('src')}
+                 AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                 AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now() + interval '30 seconds')
+             )`, [worksWithBlockedFrontier]);
+            }
+            catch {
+                // Non-fatal on read-only/mock DBs.
+            }
+        }
         const now = Date.now();
         const classifyPopularity = (viewsTotal) => {
             if (viewsTotal >= 1000)
