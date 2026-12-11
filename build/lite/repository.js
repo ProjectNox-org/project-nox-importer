@@ -2417,15 +2417,13 @@ export class LiteRepository {
             SELECT 1 FROM importer_work_mappings iwm_r
             JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
-              AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 288
       ), candidate_adult_works AS (
         SELECT raw.work_key, raw.work_id, raw.next_run_at, raw.last_claimed_at
         FROM raw_adult_works raw
-        CROSS JOIN runnable_source_arr rsa
-        WHERE ${buildRunnableTaskFilterSql('raw.work_key', 'rcs.source = ANY(rsa.arr)')}
+        WHERE ${buildRunnableTaskFilterSql('raw.work_key', 'EXISTS (SELECT 1 FROM runnable_diverse_sources rds_f WHERE rds_f.source = rcs.source)')}
         LIMIT 108
       ), raw_adult_empty_works AS (
         SELECT rw.work_key,
@@ -2448,15 +2446,13 @@ export class LiteRepository {
             SELECT 1 FROM importer_work_mappings iwm_r
             JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
-              AND NOT rds_r.is_degraded
           )
         ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 64
       ), candidate_adult_empty_works AS (
         SELECT raew.work_key, raew.work_id, raew.next_run_at, raew.last_claimed_at
         FROM raw_adult_empty_works raew
-        CROSS JOIN runnable_source_arr rsa
-        WHERE ${buildRunnableTaskFilterSql('raew.work_key', 'rcs.source = ANY(rsa.arr)')}
+        WHERE ${buildRunnableTaskFilterSql('raew.work_key', 'EXISTS (SELECT 1 FROM runnable_diverse_sources rds_f WHERE rds_f.source = rcs.source)')}
         LIMIT 48
       ), pre_ranked_source_diverse AS (
         SELECT
