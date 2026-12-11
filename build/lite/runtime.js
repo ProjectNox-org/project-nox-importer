@@ -821,7 +821,7 @@ export class ImporterLiteRuntime {
             };
         }
         return {
-            pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, midLarge ? Math.max(8, Math.min(32, normalizedCap * 4)) : Math.max(8, normalizedCap * 8)),
+            pageBufferCapacity: Math.min(this.configuredPageBufferCapacity, midLarge ? Math.max(8, normalizedCap * 4) : Math.max(8, normalizedCap * 8)),
             pageByteCapacity: normalizedCap <= 2
                 ? 48 * 1024 * 1024
                 : widePlatinum
@@ -4070,30 +4070,66 @@ export class ImporterLiteRuntime {
                     continue;
                 }
                 if (!this.claimGate.tryAcquire()) {
-                    this.setWorkerLiveness(workerId, 'CLAIM');
+                    this.setWorkerLiveness(workerId, 'IDLE');
                     telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB', 'claim-serialization');
-                    await sleep(10 + Math.floor(Math.random() * 20));
-                    continue;
+                    if (typeof this.claimGate.acquire === 'function') {
+                        await this.claimGate.acquire();
+                    }
+                    else {
+                        await sleep(30 + Math.floor(Math.random() * 40));
+                        continue;
+                    }
                 }
                 let task = null;
                 let admissionAcquired = false;
                 let trackedClaimTaskId = null;
+                let sleepAfterGateMs = 0;
                 try {
-                    if (!this.chapterAdmissionGate.tryAcquire()) {
+                    if (this.stopped || !this.isRuntimeLeader) {
+                        this.setWorkerLiveness(workerId, 'IDLE');
+                        telemetryCollector.setSlotState(slotIndex, 'WAITING_BARRIER', 'runtime-standby');
+                        sleepAfterGateMs = 250;
+                    }
+                    else if (this.shouldPauseChapterAdmission()) {
+                        this.setWorkerLiveness(workerId, 'IDLE');
+                        telemetryCollector.setSlotState(slotIndex, 'WAITING_BARRIER', 'site-protection');
+                        sleepAfterGateMs = 250;
+                    }
+                    else if (Date.now() < this.emptyClaimCooldownUntil) {
+                        this.setWorkerLiveness(workerId, 'IDLE');
+                        telemetryCollector.setSlotState(slotIndex, 'WAITING_BARRIER', 'empty-cooldown');
+                        const remainingCooldownMs = Math.max(0, this.emptyClaimCooldownUntil - Date.now());
+                        sleepAfterGateMs = Math.max(25, Math.min(250, remainingCooldownMs + Math.floor(Math.random() * 25)));
+                    }
+                    else if (!this.chapterAdmissionGate.tryAcquire()) {
                         this.setWorkerLiveness(workerId, 'IDLE');
                         telemetryCollector.setSlotState(slotIndex, 'WAITING_BARRIER', 'operator-chapter-cap');
-                        await sleep(500 + Math.floor(Math.random() * 500));
-                        continue;
+                        sleepAfterGateMs = 500 + Math.floor(Math.random() * 500);
                     }
-                    admissionAcquired = true;
-                    this.setWorkerLiveness(workerId, 'CLAIM');
-                    telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB');
-                    task = await this.claimNext(workerId, true);
-                    if (task && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH')) {
-                        const rawSrc = String(task.payload?.source || task.checkpoint?.selectedSource || '').trim();
-                        if (rawSrc) {
-                            trackedClaimTaskId = task.id;
-                            this.inFlightClaimSourceByTaskId.set(task.id, rawSrc);
+                    else {
+                        admissionAcquired = true;
+                        this.setWorkerLiveness(workerId, 'CLAIM');
+                        telemetryCollector.setSlotState(slotIndex, 'WAITING_CLAIM_DB');
+                        task = await this.claimNext(workerId, true);
+                        if (task && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH')) {
+                            const rawSrc = String(task.payload?.source || task.checkpoint?.selectedSource || '').trim();
+                            if (rawSrc) {
+                                trackedClaimTaskId = task.id;
+                                this.inFlightClaimSourceByTaskId.set(task.id, rawSrc);
+                            }
+                        }
+                        else if (!task) {
+                            if (admissionAcquired) {
+                                this.chapterAdmissionGate.release();
+                                admissionAcquired = false;
+                            }
+                            const cooldownMs = this.lastClaimFilteredByExclusions
+                                ? 200 + Math.floor(Math.random() * 80)
+                                : 150 + Math.floor(Math.random() * 100);
+                            this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + cooldownMs);
+                            this.setWorkerLiveness(workerId, 'IDLE');
+                            telemetryCollector.setSlotState(slotIndex, 'IDLE');
+                            sleepAfterGateMs = cooldownMs;
                         }
                     }
                 }
@@ -4114,6 +4150,10 @@ export class ImporterLiteRuntime {
                 finally {
                     this.claimGate.release();
                 }
+                if (sleepAfterGateMs > 0) {
+                    await sleep(sleepAfterGateMs);
+                    continue;
+                }
                 let activeCategory = null;
                 const isP2ChapterClaimed = task?.priority === 'P2' && (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH');
                 if (isP2ChapterClaimed)
@@ -4124,16 +4164,9 @@ export class ImporterLiteRuntime {
                             this.chapterAdmissionGate.release();
                             admissionAcquired = false;
                         }
-                        if (this.lastClaimFilteredByExclusions) {
-                            this.setWorkerLiveness(workerId, 'IDLE');
-                            telemetryCollector.setSlotState(slotIndex, 'IDLE');
-                            await sleep(90 + Math.floor(Math.random() * 60));
-                            continue;
-                        }
-                        this.emptyClaimCooldownUntil = Math.max(this.emptyClaimCooldownUntil, Date.now() + 60 + Math.floor(Math.random() * 40));
                         this.setWorkerLiveness(workerId, 'IDLE');
                         telemetryCollector.setSlotState(slotIndex, 'IDLE');
-                        await sleep(60 + Math.floor(Math.random() * 40));
+                        await sleep(150 + Math.floor(Math.random() * 100));
                         continue;
                     }
                     if (task.taskType === 'IMPORT_CHAPTER' || task.taskType === 'PUBLISH') {
@@ -4187,6 +4220,10 @@ export class ImporterLiteRuntime {
                         this.getCategoryBalancer().releaseActive(activeCategory);
                     if (admissionAcquired)
                         this.chapterAdmissionGate.release();
+                    if (task) {
+                        this.emptyClaimCooldownUntil = 0;
+                        this.idleClaimUntil = 0;
+                    }
                 }
             }
             catch {
@@ -4349,17 +4386,20 @@ export class ImporterLiteRuntime {
                         chaptersOnly: true,
                     });
                 };
+                const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
+                const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
                 const preferredCat = prefCategory ?? 'NORMAL';
                 const otherCat = preferredCat === 'ADULT_18' ? 'NORMAL' : 'ADULT_18';
-                const claimUnfocusedCategory = async (cat, requireP1A, excluded, preferredKeys) => {
+                const claimUnfocusedCategory = async (cat, requireP1A, excluded, preferredKeys, useHardExcluded = false) => {
                     const catFocusKeys = cat === 'ADULT_18'
                         ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
                         : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
                     const keys = preferredKeys && preferredKeys.length > 0 ? preferredKeys : catFocusKeys;
-                    const passKey = `${cat}:${requireP1A ? 'A' : 'B'}`;
+                    const passKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
                     const passAt = (this.unfocusedClaimPassAt ??= new Map());
                     const nowPassMs = Date.now();
-                    const allowUnfocusedPass = keys.length === 0 || (nowPassMs - (passAt.get(passKey) || 0) >= 10_000);
+                    const unfocusedCooldownMs = cat === 'ADULT_18' && a5mRate < 8.5 ? 2_000 : 10_000;
+                    const allowUnfocusedPass = keys.length === 0 || (nowPassMs - (passAt.get(passKey) || 0) >= unfocusedCooldownMs);
                     const claimedTask = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: keys,
                         preferFocus: keys.length > 0,
@@ -4392,8 +4432,6 @@ export class ImporterLiteRuntime {
                 const reservedAdultMixedSources = adultFocusSources !== null
                     ? ADULT_CRITICAL_MIXED_SOURCES.filter((s) => adultFocusSources.includes(s))
                     : ADULT_CRITICAL_MIXED_SOURCES;
-                const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
-                const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
                 // Reserve mixed sources away from NORMAL only when NORMAL has headroom (>= 10.0/min), ADULT_18 lags < 8.5/min,
                 // and those mixed sources actually hold active ADULT_18 focus works.
                 const shouldReserveAdultMixed = a5mRate < 8.5
@@ -4424,7 +4462,7 @@ export class ImporterLiteRuntime {
                         : (cat === 'ADULT_18' ? p1BAdultKeys : p1BNormalKeys);
                     activeExcluded = excl;
                     // Single SQL call checks focusWorkKeys (v_pass=1) and seamlessly falls back to unfocused (v_pass=2).
-                    const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys);
+                    const claimed = await claimUnfocusedCategory(cat, requireP1A, excl, tierFocusKeys, useHardExcluded);
                     if (claimed) {
                         if (cat === 'ADULT_18') {
                             claimed.__liteCategory = 'ADULT_18';

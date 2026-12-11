@@ -255,7 +255,7 @@ export function createYugabyteMetadataPool(): pg.Pool {
   }
   if (metadataPool) return metadataPool;
   const timeouts = mtlsPoolTimeouts(true, 'metadata');
-  const metadataPoolMax = Math.max(2, Math.min(4, parseInt(process.env.METADATA_DB_POOL_MAX || '3', 10) || 3));
+  const metadataPoolMax = Math.max(2, Math.min(6, parseInt(process.env.METADATA_DB_POOL_MAX || '4', 10) || 4));
   metadataPool = new pg.Pool(
     yugabytePoolOptions(
       cfg,

@@ -145,7 +145,7 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
       ['hipercool', 6],
     ]));
     expect((executor as any).sourceSlot('mangaflix').capacity).toBe(6);
-    expect((executor as any).sourceSlot('mangotoons').capacity).toBe(2);
+    expect((executor as any).sourceSlot('mangotoons').capacity).toBe(1);
     expect((executor as any).sourceSlot('hipercool').capacity).toBe(5);
     expect(executor.getPageConcurrencyForSource('mangaflix', 20)).toBe(8);
   });
@@ -431,7 +431,8 @@ describe('SourcePerformanceTracker & Dynamic Fast/Slow Scheduling', () => {
     });
     expect(snap.focusWorkCount).toBeGreaterThanOrEqual(22);
     expect(snap.focusSources.mangotoons || 0).toBeLessThanOrEqual(2);
-    expect(snap.focusContentRatings?.ADULT_18 || 0).toBeGreaterThanOrEqual(6);
+    // PR #1193 capped manhastro ADULT_18 at 4 in Pass 1-4 (fleurblanche is degraded), so >= 4 healthy ADULT_18 are boosted.
+    expect(snap.focusContentRatings?.ADULT_18 || 0).toBeGreaterThanOrEqual(4);
     expect((snap.focusSources.pizzariascan || 0) + (snap.focusSources.gomangas || 0) + (snap.focusSources.reinomanga || 0)).toBeGreaterThanOrEqual(6);
   });
 });

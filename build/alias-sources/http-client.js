@@ -140,6 +140,7 @@ export class SourceHttpClient {
                 errorCode: this.circuitReason || 'CIRCUIT_OPEN',
                 errorMessage: `Circuit open for ${this.options.source}: ${this.circuitReason || 'temporary unavailability'}`,
                 latencyMs: 0,
+                circuitOpen: true,
             };
         }
         const promise = this.executeWithRetries(url, init);
@@ -167,6 +168,7 @@ export class SourceHttpClient {
                     errorCode: this.circuitReason || 'CIRCUIT_OPEN',
                     errorMessage: `Circuit open for ${this.options.source}: ${this.circuitReason}`,
                     latencyMs: 0,
+                    circuitOpen: true,
                 };
             }
             await this.acquireSlot();
