@@ -2545,31 +2545,46 @@ export class LiteRepository {
     const adultTagSqlPred = buildAdultTagPredicateSql('tg');
     const adultWorkSqlPred = buildWorkIsAdultWithTagIdsSql('cw', 'adult_tag_ids');
     const buildRunnableTaskFilterSql = (workKeyExpr: string, sourceFilterSql: string) => `
-      EXISTS (
-        SELECT 1
-        FROM importer_lite_tasks rt
-        WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
-          AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
-          AND NOT EXISTS (
-            SELECT 1 FROM chapters pub_done
-            WHERE pub_done.work_id = rt.work_id
-              AND pub_done.canonical_chapter_key = rt.chapter_key
-              AND pub_done.published_at IS NOT NULL
-          )
-          AND (
-            NOT EXISTS (
-              SELECT 1 FROM importer_lite_chapter_sources rcs_any
-              WHERE rcs_any.work_id = rt.work_id
-                AND rcs_any.canonical_chapter_key = rt.chapter_key
-                AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
-            ) OR EXISTS (
-              SELECT 1 FROM importer_lite_chapter_sources rcs
-              WHERE rcs.work_id = rt.work_id
-                AND rcs.canonical_chapter_key = rt.chapter_key
-                AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
-                AND ${sourceFilterSql}
+      (
+        EXISTS (
+          SELECT 1
+          FROM importer_lite_tasks rt
+          JOIN importer_lite_chapter_sources rcs
+            ON rcs.work_id = rt.work_id
+           AND rcs.canonical_chapter_key = rt.chapter_key
+           AND rcs.confirmed = true AND COALESCE(rcs.has_chapter, true) = true
+          WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
+            AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+            AND ${sourceFilterSql}
+            AND NOT EXISTS (
+              SELECT 1 FROM chapters pub_done
+              WHERE pub_done.work_id = rt.work_id
+                AND pub_done.canonical_chapter_key = rt.chapter_key
+                AND pub_done.published_at IS NOT NULL
             )
+        )
+        OR EXISTS (
+          SELECT 1 FROM (
+            SELECT rt.work_id, rt.chapter_key
+            FROM importer_lite_tasks rt
+            WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
+              AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+              AND NOT EXISTS (
+                SELECT 1 FROM chapters pub_done
+                WHERE pub_done.work_id = rt.work_id
+                  AND pub_done.canonical_chapter_key = rt.chapter_key
+                  AND pub_done.published_at IS NOT NULL
+              )
+            ORDER BY COALESCE(NULLIF(rt.payload->>'orderKey', ''), rt.chapter_key) ASC, rt.next_run_at ASC, rt.created_at ASC
+            LIMIT 1
+          ) ft_chk
+          WHERE NOT EXISTS (
+            SELECT 1 FROM importer_lite_chapter_sources rcs_any
+            WHERE rcs_any.work_id = ft_chk.work_id
+              AND rcs_any.canonical_chapter_key = ft_chk.chapter_key
+              AND rcs_any.confirmed = true AND COALESCE(rcs_any.has_chapter, true) = true
           )
+        )
       )`;
 
     const candidatesRes = await metaDb.query<Row>(`
@@ -3815,6 +3830,9 @@ export class LiteRepository {
     const buildCategoryTierPool = (targetCat: PublicationCategory, targetTier: 'P1_A' | 'P1_B'): string[] => {
       const sortTierCandidates = (list: typeof nextFocus extends Array<infer _> ? any[] : any[]) =>
         list.sort((a, b) => {
+          const aUnattr = a.source === 'unattributed' ? 1 : 0;
+          const bUnattr = b.source === 'unattributed' ? 1 : 0;
+          if (aUnattr !== bUnattr) return aUnattr - bUnattr;
           if (a.isInternalGap !== b.isInternalGap) return a.isInternalGap ? -1 : 1;
           const aDeg = a.isDegraded ? 1 : 0;
           const bDeg = b.isDegraded ? 1 : 0;
