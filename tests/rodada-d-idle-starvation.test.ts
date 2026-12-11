@@ -110,15 +110,15 @@ describe('Rodada D IDLE starvation regressions', () => {
       ]),
     );
 
-    // With 0 active slots (8 idle workers), healthy SLOW sources expand from 1 -> 2.
-    const capIdle = (executor as any).sourceCapacity('mangotoons');
+    // With 0 active slots (8 idle workers), healthy SLOW sources with fairMaxChapters >= 2 expand from 1 -> 2.
+    const capIdle = (executor as any).sourceCapacity('mangaflix');
     expect(capIdle).toBe(2);
 
     // When 7 workers are active (< 2 idle), SLOW sources stay at baseCap (1).
     const busySem = new AsyncSemaphore(8, 'test-busy');
     for (let i = 0; i < 7; i++) busySem.tryAcquire();
     (executor as any).sourceSlots.set('__busy_slot__', busySem);
-    const capBusy = (executor as any).sourceCapacity('mangotoons');
+    const capBusy = (executor as any).sourceCapacity('mangaflix');
     expect(capBusy).toBe(1);
   });
 });

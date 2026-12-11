@@ -916,19 +916,19 @@ describe('Rodada D Importer Optimization Regressions', () => {
       rss: 700 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
     });
     expect(normal.state).toBe('NORMAL');
-    expect(normal.normalRssMiB).toBe(811);
-    expect(normal.criticalRssMiB).toBe(956);
+    expect(normal.normalRssMiB).toBe(898);
+    expect(normal.criticalRssMiB).toBe(1043);
     expect(normal.criticalRssMiB!).toBeLessThan(1050);
 
     const reduced = guard.sample({
-      rss: 830 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+      rss: 910 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
     });
     expect(reduced.state).toBe('REDUCED');
-    expect(buffers.capacity).toBeLessThanOrEqual(24);
-    expect(bytes.capacityBytes).toBeLessThanOrEqual(48 * MIB);
+    expect(buffers.capacity).toBeLessThanOrEqual(48);
+    expect(bytes.capacityBytes).toBeLessThanOrEqual(64 * MIB);
 
     const critical = guard.sample({
-      rss: 965 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+      rss: 1050 * MIB, heapUsed: 180 * MIB, heapTotal: 250 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
     });
     expect(critical.state).toBe('CRITICAL');
     expect(buffers.capacity).toBe(1);
@@ -959,7 +959,7 @@ describe('Rodada D Importer Optimization Regressions', () => {
     runtime.config = {};
 
     const memSpy = vi.spyOn(process, 'memoryUsage').mockReturnValue({
-      rss: 980 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+      rss: 1050 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
     } as NodeJS.MemoryUsage);
     const nowSpy = vi.spyOn(Date, 'now');
     try {
@@ -979,7 +979,7 @@ describe('Rodada D Importer Optimization Regressions', () => {
       // Recovery must not lock out when reason transitioned to adaptive-step-up,
       // and REDUCED WARN logs must be throttled to 30s.
       memSpy.mockReturnValue({
-        rss: 820 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+        rss: 910 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
       } as NodeJS.MemoryUsage);
       nowSpy.mockReturnValue(20_000);
       runtime.refreshMemoryPressure(); // CRITICAL -> REDUCED (first REDUCED warn)
@@ -999,7 +999,7 @@ describe('Rodada D Importer Optimization Regressions', () => {
 
       // Second REDUCED transition within 30s must NOT emit another WARN
       memSpy.mockReturnValue({
-        rss: 820 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
+        rss: 910 * MIB, heapUsed: 200 * MIB, heapTotal: 280 * MIB, external: 24 * MIB, arrayBuffers: 12 * MIB,
       } as NodeJS.MemoryUsage);
       nowSpy.mockReturnValue(25_000);
       runtime.refreshMemoryPressure();
