@@ -5433,7 +5433,7 @@ export class ImporterLiteRuntime {
         ? Math.max(0, (focusSnap.targetSize || 10) - (focusSnap.focusWorkCount || 0))
         : 0;
       const adultDeficit = focusSnap?.refreshedAt
-        ? Math.max(0, 14 - (focusSnap.adultFocusPoolSize ?? 0))
+        ? Math.max(0, 14 - ((focusSnap as any).p1AGapPoolSizeAdult ?? focusSnap.adultFocusPoolSize ?? 0))
         : 0;
       const effectiveDeficit = Math.max(p1Deficit, adultDeficit);
       const allowDeficitReplenishment = p1Backlog.pending && effectiveDeficit > 0;

@@ -194,7 +194,14 @@ export class MadaraAdapter implements SourceAdapter {
     if (!html || html.trim() === '0' || html.trim().length < 50) {
       // 2. Fallback: standard pagination
       const pageUrl = page === 1 ? `${this.baseUrl}/${this.mangaSubString}/` : `${this.baseUrl}/${this.mangaSubString}/page/${page}/`;
-      html = await this.fetchHtml(pageUrl);
+      try {
+        html = await this.fetchHtml(pageUrl);
+      } catch (err: any) {
+        if (page > 1 && /\b404\b/.test(String(err?.message || ''))) {
+          return { works: [], nextCursor: null };
+        }
+        throw err;
+      }
     }
 
     const works: SourceWorkSummary[] = [];
