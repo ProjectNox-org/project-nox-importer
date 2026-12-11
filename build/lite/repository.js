@@ -2080,28 +2080,17 @@ export class LiteRepository {
     async claimHistoricalP1Catalog(workerId, leaseSeconds) {
         const metaDb = this.sourceMetadataDb || this.db;
         const result = await metaDb.query(`
-      WITH runnable_candidates AS (
+      WITH base_candidates AS MATERIALIZED (
         SELECT
           t.id,
           t.work_key,
+          t.work_id,
           t.priority,
-          t.payload->>'source' AS source,
-          t.created_at,
-          (
-            t.checkpoint ? 'manualRecoveryRunId'
-            OR t.checkpoint ? 'recoveryAttempts'
-            OR t.payload ? 'blockedChapterAltSync'
-            OR t.payload ? 'orphanRouteSync'
-          ) AS is_recovery_catalog,
-          (COALESCE(w.content_rating, 'GENERAL') = 'ADULT_18'
-            OR lower(COALESCE(t.payload->>'source', '')) IN (${ADULT_ONLY_SOURCES_SQL})) AS is_adult_priority,
-          (COALESCE(h.health, 'HEALTHY') = 'HEALTHY' AND COALESCE(h.consecutive_failures, 0) = 0) AS is_healthy_source
+          t.payload,
+          t.checkpoint,
+          t.created_at
         FROM importer_lite_tasks t
-        JOIN importer_sources s ON s.id = t.payload->>'source'
-        LEFT JOIN importer_lite_source_health h ON h.source = s.id
-        LEFT JOIN works w ON w.id = t.work_id
-        WHERE t.state IN ('READY', 'RUNNING', 'RETRY_WAIT')
-          AND t.state = 'READY'
+        WHERE t.state = 'READY'
           AND t.monitoring = false
           AND t.priority IN (0, 1, 2)
           AND t.task_type = 'CATALOG'
@@ -2119,7 +2108,33 @@ export class LiteRepository {
             )
           )
           AND t.next_run_at <= now()
-          AND s.enabled = true
+        ORDER BY
+          t.priority ASC,
+          t.next_run_at ASC,
+          t.created_at ASC,
+          t.id ASC
+        LIMIT 128
+      ), runnable_candidates AS (
+        SELECT
+          t.id,
+          t.work_key,
+          t.priority,
+          t.payload->>'source' AS source,
+          t.created_at,
+          (
+            t.checkpoint ? 'manualRecoveryRunId'
+            OR t.checkpoint ? 'recoveryAttempts'
+            OR t.payload ? 'blockedChapterAltSync'
+            OR t.payload ? 'orphanRouteSync'
+          ) AS is_recovery_catalog,
+          (COALESCE(w.content_rating, 'GENERAL') = 'ADULT_18'
+            OR lower(COALESCE(t.payload->>'source', '')) IN (${ADULT_ONLY_SOURCES_SQL})) AS is_adult_priority,
+          (COALESCE(h.health, 'HEALTHY') = 'HEALTHY' AND COALESCE(h.consecutive_failures, 0) = 0) AS is_healthy_source
+        FROM base_candidates t
+        JOIN importer_sources s ON s.id = t.payload->>'source'
+        LEFT JOIN importer_lite_source_health h ON h.source = s.id
+        LEFT JOIN works w ON w.id = t.work_id
+        WHERE s.enabled = true
           AND s.id NOT IN ('mangaball','mangadex','mangafire')
           AND COALESCE(s.status, 'ACTIVE') <> 'DISABLED'
           AND COALESCE(s.chapter_ingestion_enabled, true) = true

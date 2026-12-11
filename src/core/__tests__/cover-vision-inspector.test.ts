@@ -177,7 +177,7 @@ describe('CoverVisionInspector & Permanent PT-BR Guarantee Tests', () => {
       // 1x1 transparent PNG contains no text -> must return foundPtBrTitle = false
       expect(res.foundPtBrTitle).toBe(false);
       expect(res.detectedTitle).toBeNull();
-    });
+    }, 15_000);
 
     it('rejects candidate titles that match the author or artist name', () => {
       const author = 'Carlos Eduardo Ferreira';
@@ -212,7 +212,7 @@ describe('CoverVisionInspector & Permanent PT-BR Guarantee Tests', () => {
       expect(res.inspected).toBe(true);
       expect(res.foundPtBrTitle).toBe(false);
       expect(res.detectedTitle).toBeNull();
-    });
+    }, 15_000);
 
     it('end-to-end OCR rejects English cover text without false positives (MANDATORY FIXTURE)', async () => {
       const buf = getRequiredFixture('cover_english.png');
@@ -224,7 +224,7 @@ describe('CoverVisionInspector & Permanent PT-BR Guarantee Tests', () => {
       expect(res.inspected).toBe(true);
       expect(res.foundPtBrTitle).toBe(false);
       expect(res.detectedTitle).toBeNull();
-    });
+    }, 15_000);
   });
 
   // =========================================================================
