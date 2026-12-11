@@ -200,7 +200,7 @@ export const SOURCE_CONCURRENCY_LIMITS: Record<string, SourceConcurrencyConfig> 
   mangaflix: { maxChapters: 6, fairMaxChapters: 6, maxPagesPerChapter: 8 },
   manhastro: { maxChapters: 4, fairMaxChapters: 4, maxPagesPerChapter: 6 },
   mediocretoons: { maxChapters: 6, fairMaxChapters: 4, maxPagesPerChapter: 10 },
-  mangotoons: { maxChapters: 4, fairMaxChapters: 2, maxPagesPerChapter: 4 },
+  mangotoons: { maxChapters: 2, fairMaxChapters: 1, maxPagesPerChapter: 2 },
   taimumangas: { maxChapters: 10, fairMaxChapters: 8, maxPagesPerChapter: 12 },
   hipercool: { maxChapters: 6, fairMaxChapters: 5, maxPagesPerChapter: 10 },
   // Nexus is the primary fast backlog provider with 6,000+ ready chapters.

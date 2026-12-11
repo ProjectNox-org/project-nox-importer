@@ -2233,7 +2233,8 @@ describe('LiteRepository against the additive Lite migration', () => {
       expect(capacities[source]).toBeLessThanOrEqual(Math.min(count + 3, fairCap));
       expect(capacities[source]).toBeLessThanOrEqual(12);
     }
-    expect(capacities.mangotoons).toBe(2);
+    // mangotoons reduced to fairMaxChapters=1 (maxPagesPerChapter=2) to respect cdn.mangotoons.com 1.8 req/s cap.
+    expect(capacities.mangotoons).toBe(1);
   });
 
   it('re-samples a stale singleton source before it can take a long-source burst', async () => {

@@ -724,6 +724,8 @@ export declare class LiteRepository {
         sourceCooldownRecoveries: number;
         autoRecovery?: AutoRecoveryCycleSummary | null;
     }>;
+    /** Run a read-only snapshot query inside a transaction so PG18 accepts SET LOCAL statement_timeout without warning. */
+    private runReadSnapshotWithTimeout;
     operationalSnapshot(): Promise<Array<{
         priority: LitePriority;
         state: LiteTaskState;

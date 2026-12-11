@@ -21,6 +21,7 @@ export interface HttpJsonResponse<T = unknown> {
     errorMessage?: string;
     latencyMs: number;
     fromCache?: boolean;
+    circuitOpen?: boolean;
 }
 /**
  * Per-source adaptive HTTP client with:

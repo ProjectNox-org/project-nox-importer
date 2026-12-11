@@ -2432,7 +2432,14 @@ export class LiteRepository {
             JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
           )
-        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        ORDER BY
+          (CASE WHEN EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm_nd
+            JOIN runnable_diverse_sources rds_nd ON rds_nd.source = iwm_nd.source
+            WHERE iwm_nd.work_id = cw.id
+              AND NOT rds_nd.is_degraded
+          ) THEN 0 ELSE 1 END) ASC,
+          rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 288
       ), candidate_adult_works AS (
         SELECT raw.work_key, raw.work_id, raw.next_run_at, raw.last_claimed_at
@@ -2461,7 +2468,14 @@ export class LiteRepository {
             JOIN runnable_diverse_sources rds_r ON rds_r.source = iwm_r.source
             WHERE iwm_r.work_id = cw.id
           )
-        ORDER BY rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
+        ORDER BY
+          (CASE WHEN EXISTS (
+            SELECT 1 FROM importer_work_mappings iwm_nd
+            JOIN runnable_diverse_sources rds_nd ON rds_nd.source = iwm_nd.source
+            WHERE iwm_nd.work_id = cw.id
+              AND NOT rds_nd.is_degraded
+          ) THEN 0 ELSE 1 END) ASC,
+          rw.last_claimed_at ASC NULLS FIRST, rw.next_run_at ASC, rw.work_key ASC
         LIMIT 64
       ), candidate_adult_empty_works AS (
         SELECT raew.work_key, raew.work_id, raew.next_run_at, raew.last_claimed_at
@@ -4879,7 +4893,16 @@ export class LiteRepository {
             ? 'CASE WHEN rw.work_key = ANY($2::text[]) THEN 0 ELSE 1 END,'
             : '';
         const params = hasFocus ? [maximum, this.p1FocusWorkKeys] : [maximum];
-        const result = await db.query(`WITH candidate_works AS (
+        const result = await db.query(`WITH runnable_sources AS MATERIALIZED (
+        SELECT s.id AS source
+        FROM importer_sources s
+        LEFT JOIN importer_lite_source_health h ON h.source = s.id
+        WHERE s.enabled = true
+          AND COALESCE(s.chapter_ingestion_enabled, true)
+          AND ${sourceExecutionEligibilitySql('s')}
+          AND COALESCE(h.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+          AND (h.cooldown_until IS NULL OR h.cooldown_until <= now())
+      ), base_candidate_works AS (
         SELECT rw.work_key,rw.priority
         FROM importer_lite_ready_works rw
         WHERE rw.operation_rank<=1 AND rw.next_run_at<=now()
@@ -4899,6 +4922,53 @@ export class LiteRepository {
           )
         ORDER BY rw.priority,${focusOrderSql}rw.last_claimed_at NULLS FIRST,rw.next_run_at,rw.work_key
         LIMIT $1
+      ), stratified_source_works AS (
+        SELECT picked.work_key,picked.priority
+        FROM runnable_sources rs
+        CROSS JOIN (VALUES (false),(true)) AS cat(is_adult)
+        CROSS JOIN LATERAL (
+          SELECT rw.work_key,rw.priority
+          FROM importer_work_mappings iwm
+          JOIN importer_lite_ready_works rw
+            ON rw.work_key=('work:' || iwm.work_id::text)
+          WHERE iwm.source=rs.source
+            AND rw.is_adult=cat.is_adult
+            AND rw.operation_rank<=1
+            AND rw.next_run_at<=now()
+            AND NOT EXISTS (
+              SELECT 1
+              FROM importer_lite_tasks active_work
+              WHERE active_work.work_key=rw.work_key
+                AND active_work.task_type IN ('IMPORT_CHAPTER','PUBLISH')
+                AND active_work.state='RUNNING'
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM importer_lite_tasks rt
+              JOIN importer_lite_chapter_sources rcs
+                ON rcs.work_id=rt.work_id
+               AND rcs.canonical_chapter_key=rt.chapter_key
+               AND rcs.confirmed=true
+               AND COALESCE(rcs.has_chapter,true)=true
+              WHERE rt.work_key=rw.work_key
+                AND rt.state='READY'
+                AND rt.monitoring=false
+                AND rt.priority=rw.priority
+                AND rt.task_type='IMPORT_CHAPTER'
+                AND rt.next_run_at<=now()
+                AND rcs.source=rs.source
+            )
+          ORDER BY rw.priority,rw.last_claimed_at NULLS FIRST,rw.next_run_at,rw.work_key
+          LIMIT 2
+        ) picked
+      ), candidate_works AS (
+        SELECT work_key,min(priority)::int AS priority
+        FROM (
+          SELECT work_key,priority FROM base_candidate_works
+          UNION ALL
+          SELECT work_key,priority FROM stratified_source_works
+        ) combined_works
+        GROUP BY work_key
       ), raw_candidates AS MATERIALIZED (
         SELECT DISTINCT ON (rw.work_key) t.id,t.work_id,t.chapter_key,rw.priority
         FROM candidate_works rw
@@ -7241,6 +7311,24 @@ export class LiteRepository {
             client.release();
         }
     }
+    /** Run a read-only snapshot query inside a transaction so PG18 accepts SET LOCAL statement_timeout without warning. */
+    async runReadSnapshotWithTimeout(timeoutMs, fn) {
+        const client = await this.db.connect();
+        try {
+            await client.query('BEGIN');
+            await client.query(`SET LOCAL statement_timeout = '${Math.max(100, Math.floor(timeoutMs))}ms'`);
+            const out = await fn(client);
+            await client.query('COMMIT');
+            return out;
+        }
+        catch (error) {
+            await client.query('ROLLBACK').catch(() => { });
+            throw error;
+        }
+        finally {
+            client.release();
+        }
+    }
     async operationalSnapshot() {
         const now = Date.now();
         if (this.operationalSnapshotCache && now - this.operationalSnapshotCache.capturedAt < 15 * 60_000) {
@@ -7249,14 +7337,12 @@ export class LiteRepository {
         if (this.operationalSnapshotInFlight)
             return this.operationalSnapshotInFlight;
         this.operationalSnapshotInFlight = (async () => {
-            const client = await this.db.connect();
             try {
-                await client.query("SET LOCAL statement_timeout = '2000ms'");
-                const result = await client.query(`SELECT priority,state,monitoring,count(*)::int AS count,
-          min(created_at) FILTER (WHERE state='READY' AND monitoring=false) AS oldest_ready_at
-          FROM importer_lite_tasks
-          WHERE state IN ('READY', 'RUNNING', 'RETRY_WAIT')
-          GROUP BY priority,state,monitoring ORDER BY priority,state,monitoring`);
+                const result = await this.runReadSnapshotWithTimeout(2000, (client) => client.query(`SELECT priority,state,monitoring,count(*)::int AS count,
+            min(created_at) FILTER (WHERE state='READY' AND monitoring=false) AS oldest_ready_at
+            FROM importer_lite_tasks
+            WHERE state IN ('READY', 'RUNNING', 'RETRY_WAIT')
+            GROUP BY priority,state,monitoring ORDER BY priority,state,monitoring`));
                 const rows = result.rows.map((row) => ({ priority: priorityName(row.priority), state: row.state,
                     monitoring: Boolean(row.monitoring), count: Number(row.count), oldestReadyAt: row.oldest_ready_at ? new Date(row.oldest_ready_at) : null }));
                 this.operationalSnapshotCache = { capturedAt: Date.now(), rows };
@@ -7266,9 +7352,6 @@ export class LiteRepository {
                 // Fall back to prior cached rows and back off for 15 minutes to avoid slamming the DB on timeout
                 this.operationalSnapshotCache = { capturedAt: Date.now(), rows: this.operationalSnapshotCache?.rows || [] };
                 return this.operationalSnapshotCache.rows;
-            }
-            finally {
-                client.release();
             }
         })();
         try {
@@ -7280,22 +7363,20 @@ export class LiteRepository {
     }
     /** Small, indexed progress probe used for a human-operable Lite heartbeat. */
     async progressSnapshot() {
-        const client = await this.db.connect();
         try {
-            await client.query("SET LOCAL statement_timeout = '2000ms'");
-            const result = await client.query(`SELECT
-        (SELECT count(*)::int FROM importer_publication_events
-          WHERE transition_at >= now() - interval '1 minute') AS published_last_minute,
-        (SELECT min(created_at) FROM importer_lite_tasks WHERE state='READY' AND monitoring=false) AS oldest_ready_at,
-        (SELECT min(next_run_at) FROM importer_lite_tasks
-          WHERE state IN ('READY','RETRY_WAIT') AND task_type='CATALOG' AND monitoring=true) AS next_monitor_at,
-        (SELECT /*+ IndexScan(task importer_lite_tasks_publish_recovery_idx) */ task.updated_at
-          FROM importer_lite_tasks task
-          WHERE task.state='DONE' AND task.task_type='IMPORT_CHAPTER'
-            AND task.updated_at >= now() - interval '2 hours'
-            AND task.checkpoint ? 'mediaIds' AND NOT task.checkpoint ? 'publishedAt'
-          ORDER BY task.updated_at ASC
-          LIMIT 1) AS oldest_stored_unpublished_at`);
+            const result = await this.runReadSnapshotWithTimeout(2000, (client) => client.query(`SELECT
+          (SELECT count(*)::int FROM importer_publication_events
+            WHERE transition_at >= now() - interval '1 minute') AS published_last_minute,
+          (SELECT min(created_at) FROM importer_lite_tasks WHERE state='READY' AND monitoring=false) AS oldest_ready_at,
+          (SELECT min(next_run_at) FROM importer_lite_tasks
+            WHERE state IN ('READY','RETRY_WAIT') AND task_type='CATALOG' AND monitoring=true) AS next_monitor_at,
+          (SELECT /*+ IndexScan(task importer_lite_tasks_publish_recovery_idx) */ task.updated_at
+            FROM importer_lite_tasks task
+            WHERE task.state='DONE' AND task.task_type='IMPORT_CHAPTER'
+              AND task.updated_at >= now() - interval '2 hours'
+              AND task.checkpoint ? 'mediaIds' AND NOT task.checkpoint ? 'publishedAt'
+            ORDER BY task.updated_at ASC
+            LIMIT 1) AS oldest_stored_unpublished_at`));
             const row = result.rows[0] || {};
             return {
                 publishedLastMinute: Number(row.published_last_minute || 0),
@@ -7312,9 +7393,6 @@ export class LiteRepository {
                 nextMonitorAt: null,
             };
         }
-        finally {
-            client.release();
-        }
     }
     async blockedReasonSnapshot(limit = 8) {
         const now = Date.now();
@@ -7324,12 +7402,10 @@ export class LiteRepository {
         if (this.blockedReasonSnapshotInFlight)
             return this.blockedReasonSnapshotInFlight;
         this.blockedReasonSnapshotInFlight = (async () => {
-            const client = await this.db.connect();
             try {
-                await client.query("SET LOCAL statement_timeout = '2000ms'");
-                const result = await client.query(`SELECT COALESCE(reason,'UNSPECIFIED') AS reason,count(*)::int AS count
-          FROM importer_lite_tasks WHERE state='BLOCKED'
-          GROUP BY reason ORDER BY count DESC,reason LIMIT $1`, [Math.max(1, Math.min(limit, 20))]);
+                const result = await this.runReadSnapshotWithTimeout(2000, (client) => client.query(`SELECT COALESCE(reason,'UNSPECIFIED') AS reason,count(*)::int AS count
+            FROM importer_lite_tasks WHERE state='BLOCKED'
+            GROUP BY reason ORDER BY count DESC,reason LIMIT $1`, [Math.max(1, Math.min(limit, 20))]));
                 const rows = result.rows.map((row) => ({ reason: String(row.reason), count: Number(row.count) }));
                 this.blockedReasonSnapshotCache = { capturedAt: Date.now(), rows };
                 return rows;
@@ -7337,9 +7413,6 @@ export class LiteRepository {
             catch {
                 this.blockedReasonSnapshotCache = { capturedAt: Date.now(), rows: this.blockedReasonSnapshotCache?.rows || [] };
                 return this.blockedReasonSnapshotCache.rows;
-            }
-            finally {
-                client.release();
             }
         })();
         try {

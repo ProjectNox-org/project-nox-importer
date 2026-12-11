@@ -172,11 +172,11 @@ export class MangaBallAliasSource implements AliasOnlySourceAdapter {
       maxConcurrent: 5,
       minIntervalMs: 140,
       timeoutMs: 12_000,
-      maxRetries: 2,
-      circuitBreakerThreshold: 8,
-      circuitBreakerCooldownMs: 30_000,
+      maxRetries: 1,
+      circuitBreakerThreshold: 4,
+      circuitBreakerCooldownMs: 300_000,
       accessRestrictionDetector: (status, body) => {
-        if ((status === 403 || status === 503) && /cf-chl|Just a moment|Attention Required/i.test(body)) {
+        if ((status === 403 || status === 503) && /cf-chl|Just a moment|Attention Required|cloudflare|access denied/i.test(body)) {
           return 'CLOUDFLARE_CHALLENGE';
         }
         return null;
@@ -212,13 +212,12 @@ export class MangaBallAliasSource implements AliasOnlySourceAdapter {
       },
     });
 
-    if (!res.ok && res.status >= 500) {
+    if (!res.ok && !res.circuitOpen && res.status >= 500) {
       res = await this.http.request<MbSearchResponse>(buildSearchUrl(this.fallbackApiBase), {
         headers: {
           Accept: 'application/json, text/plain, */*',
           Referer: `${this.baseUrl}/`,
         },
-        bypassCircuit: true,
       });
     }
 

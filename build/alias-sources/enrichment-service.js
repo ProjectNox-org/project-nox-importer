@@ -132,6 +132,7 @@ export class AliasOnlyEnrichmentService {
                 lastError = searchRes.errorCode || searchRes.errorMessage || 'SEARCH_FAILED';
                 // If circuit is open or access restricted, do not repeat further queries on this source
                 if (searchRes.errorCode?.includes('CIRCUIT') ||
+                    searchRes.errorCode?.includes('CONSECUTIVE_FAILURES') ||
                     searchRes.errorCode?.includes('RESTRICTED') ||
                     searchRes.errorCode?.includes('CHALLENGE')) {
                     break;

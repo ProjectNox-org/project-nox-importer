@@ -139,4 +139,206 @@ describe('Rodada D CLAIM contention & memoization regressions', () => {
     expect(sql).toContain('v_p0_runnable_sources');
     expect(sql).toContain('LIMIT 96');
   });
+
+  it('separates :S and :H keys in unfocusedClaimPassAt so soft exclusion failure never blocks hard-excluded v_pass=2', async () => {
+    const rt = createBareRuntime();
+    rt.executor = {
+      getSaturatedFairSources: () => ['src-soft', 'src-hard'],
+      getHardSaturatedSources: () => ['src-hard'],
+    };
+    rt.getCategoryBalancer = () => ({
+      choosePreferredCategory: () => 'ADULT_18',
+      ratePerMin: () => 1.5,
+    });
+
+    const calls: Array<{ strictFocus?: boolean; excluded?: string[]; cat?: string; requireP1A?: boolean }> = [];
+    rt.queue = {
+      claim: vi.fn().mockImplementation(async (_w: string, _l: number, opts: any) => {
+        calls.push({
+          strictFocus: opts.strictFocus,
+          excluded: opts.excludedSources,
+          cat: opts.preferredCategory,
+          requireP1A: opts.requireP1A,
+        });
+        // Succeed only on hard-excluded unfocused (strictFocus: false) pass
+        if (opts.preferredCategory === 'ADULT_18' && opts.strictFocus === false && !opts.excludedSources.includes('src-soft')) {
+          return {
+            id: 't-adult-unfocused',
+            taskType: 'IMPORT_CHAPTER',
+            priority: 'P1',
+            workId: 'w-a1',
+            workKey: 'work:a1',
+            payload: { source: 'src-soft' },
+          };
+        }
+        return null;
+      }),
+      getP1FocusWorkKeys: () => ['work:a-focus'],
+      getP1CategoryFocusWorkKeys: (cat: string) => (cat === 'ADULT_18' ? ['work:a-focus'] : ['work:n-focus']),
+      getP1TieredCategoryFocusWorkKeys: (_tier: string, cat: string) =>
+        cat === 'ADULT_18' ? ['work:a-focus'] : ['work:n-focus'],
+      recordP1TierClaim: vi.fn(),
+    };
+
+    const res = await rt.claimNext('w-adult-pass', true);
+    expect(res?.id).toBe('t-adult-unfocused');
+    // First call is ADULT_18 P1_A :S (strictFocus=false, excluded=[src-soft, src-hard]),
+    // second call MUST be ADULT_18 P1_A :H (strictFocus=false, excluded=[src-hard]), NOT blocked by :S!
+    expect(calls.length).toBe(2);
+    expect(calls[0].strictFocus).toBe(false);
+    expect(calls[1].strictFocus).toBe(false);
+    expect(calls[1].excluded).toEqual(['src-hard']);
+  });
+
+  it('uses claimGate.acquire() queue and shared emptyClaimCooldownUntil on lastClaimFilteredByExclusions', async () => {
+    const rt = createBareRuntime();
+    rt.stopped = false;
+    rt.metadataTurboMode = { enabled: false };
+    rt.shouldPauseChapterAdmission = () => false;
+    rt.emptyClaimCooldownUntil = 0;
+    rt.chapterAdmissionGate = {
+      available: 4,
+      tryAcquire: () => true,
+      release: vi.fn(),
+    };
+    const acquireSpy = vi.fn().mockResolvedValue(undefined);
+    let tryCount = 0;
+    rt.claimGate = {
+      tryAcquire: () => {
+        tryCount++;
+        return tryCount > 1; // First worker uses acquire() queue path
+      },
+      acquire: acquireSpy,
+      release: vi.fn(),
+    };
+    rt.claimNext = vi.fn().mockImplementation(async () => {
+      rt.lastClaimFilteredByExclusions = true;
+      rt.stopped = true;
+      return null;
+    });
+
+    await (rt as any).worker('w-queued', 0);
+    expect(acquireSpy).toHaveBeenCalledTimes(1);
+    expect(rt.emptyClaimCooldownUntil).toBeGreaterThan(Date.now() - 500);
+  });
+
+  it('runs snapshot queries inside BEGIN/COMMIT transactions with SET LOCAL statement_timeout and tightens mangotoons limits', async () => {
+    const { LiteRepository } = await import('../src/lite/repository.js');
+    const { SOURCE_CONCURRENCY_LIMITS } = await import('../src/core/concurrency.js');
+    const executedSql: string[] = [];
+    const repo = new LiteRepository({
+      connect: async () => ({
+        query: async (sql: string) => {
+          executedSql.push(sql.trim());
+          return { rows: [], rowCount: 0 };
+        },
+        release: () => undefined,
+      }),
+    } as any);
+
+    await repo.operationalSnapshot();
+    await repo.progressSnapshot();
+    await repo.blockedReasonSnapshot();
+
+    expect(executedSql.filter((s) => s === 'BEGIN').length).toBe(3);
+    expect(executedSql.filter((s) => s.startsWith("SET LOCAL statement_timeout = '2000ms'")).length).toBe(3);
+    expect(executedSql.filter((s) => s === 'COMMIT').length).toBe(3);
+    expect(SOURCE_CONCURRENCY_LIMITS.mangotoons).toEqual({
+      maxChapters: 2,
+      fairMaxChapters: 1,
+      maxPagesPerChapter: 2,
+    });
+  });
+
+  it('prevents MangaBallAliasSource from hitting fallbackApiBase when circuit breaker is open', async () => {
+    const { MangaBallAliasSource } = await import('../src/alias-sources/mangaball-alias-source.js');
+    let fetchCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCalls++;
+      return new Response('<html>Just a moment... cf-chl</html>', { status: 403 });
+    };
+
+    const mb = new MangaBallAliasSource({
+      fetchImpl: mockFetch,
+      minIntervalMs: 0,
+      maxRetries: 0,
+      circuitBreakerCooldownMs: 60_000,
+    });
+
+    const r1 = await mb.searchWorks('Test Title');
+    expect(r1.ok).toBe(false);
+    expect(fetchCalls).toBe(1);
+
+    // Circuit is now open (403 CF challenge): second call must NOT bypass circuit to fallbackApiBase
+    const r2 = await mb.searchWorks('Another Title');
+    expect(r2.ok).toBe(false);
+    expect(fetchCalls).toBe(1);
+  });
+
+  it('refreshP1FocusGroup prioritizes non-degraded adult sources and filters runnable tasks in bounded pr.rn<=20 window, while readyImportSourceDemand stratifies across sources', async () => {
+    const { LiteRepository } = await import('../src/lite/repository.js');
+    const queries: string[] = [];
+    const repo = new LiteRepository({
+      query: vi.fn(async (sql: string) => {
+        queries.push(sql);
+        return { rows: [], rowCount: 0 };
+      }),
+    } as any);
+
+    await repo.refreshP1FocusGroup({ targetSize: 20, maxPerSource: 4 });
+    const focusSql = queries.find((q) => /WITH current_focus_works/i.test(q)) || '';
+    const eligibleSection = focusSql.slice(
+      focusSql.indexOf('eligible_source_diverse AS'),
+      focusSql.indexOf('candidate_source_diverse_works AS'),
+    );
+    expect(focusSql).toContain('NOT rds_nd.is_degraded');
+    expect(eligibleSection).toContain('pr.rn <= 20');
+    expect(eligibleSection).toContain('importer_lite_chapter_sources rcs');
+
+    queries.length = 0;
+    await repo.readyImportSourceDemand(128);
+    const demandSql = queries[0] || '';
+    expect(demandSql).toContain('stratified_source_works');
+    expect(demandSql).toContain('CROSS JOIN (VALUES (false),(true)) AS cat(is_adult)');
+  });
+
+  it('keeps 1448 MiB midLarge container at full 64 page buffers when cap=24 and avoids premature REDUCED pressure below 898 MiB', async () => {
+    const { AsyncSemaphore } = await import('../src/core/concurrency.js');
+    const { PageByteBudget } = await import('../src/lite/page-byte-budget.js');
+    const { LiteMemoryPressureGuard } = await import('../src/lite/memory-pressure.js');
+
+    const rt = createBareRuntime();
+    (rt as any).containerRamMiB = 1448;
+    (rt as any).configuredPageBufferCapacity = 64;
+    (rt as any).config = { MEMORY_PAGE_BYTE_BUDGET_MIB: 128 };
+    const profile24 = (rt as any).mediaProfileForChapterAdmissionCap(24);
+    expect(profile24.pageBufferCapacity).toBe(64);
+    expect(profile24.pageByteCapacity).toBe(128 * 1024 * 1024);
+
+    const mib = 1024 * 1024;
+    const buffers = new AsyncSemaphore(64, 'test-1448-buffers');
+    const bytes = new PageByteBudget(128 * mib);
+    const guard = new LiteMemoryPressureGuard(buffers, bytes, 64, 128 * mib, 1448);
+    const at850 = guard.sample({
+      rss: 850 * mib,
+      heapUsed: 300 * mib,
+      heapTotal: 420 * mib,
+      external: 40 * mib,
+      arrayBuffers: 30 * mib,
+    });
+    expect(at850.state).toBe('NORMAL');
+    expect(buffers.capacity).toBe(64);
+    expect(bytes.capacityBytes).toBe(128 * mib);
+
+    const at920 = guard.sample({
+      rss: 920 * mib,
+      heapUsed: 320 * mib,
+      heapTotal: 440 * mib,
+      external: 50 * mib,
+      arrayBuffers: 40 * mib,
+    });
+    expect(at920.state).toBe('REDUCED');
+    expect(buffers.capacity).toBe(48);
+    expect(bytes.capacityBytes).toBe(64 * mib);
+  });
 });

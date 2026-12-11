@@ -24,6 +24,7 @@ export interface HttpJsonResponse<T = unknown> {
   errorMessage?: string;
   latencyMs: number;
   fromCache?: boolean;
+  circuitOpen?: boolean;
 }
 
 class LruCache<V> {
@@ -178,6 +179,7 @@ export class SourceHttpClient {
         errorCode: this.circuitReason || 'CIRCUIT_OPEN',
         errorMessage: `Circuit open for ${this.options.source}: ${this.circuitReason || 'temporary unavailability'}`,
         latencyMs: 0,
+        circuitOpen: true,
       };
     }
 
@@ -210,6 +212,7 @@ export class SourceHttpClient {
           errorCode: this.circuitReason || 'CIRCUIT_OPEN',
           errorMessage: `Circuit open for ${this.options.source}: ${this.circuitReason}`,
           latencyMs: 0,
+          circuitOpen: true,
         };
       }
 
