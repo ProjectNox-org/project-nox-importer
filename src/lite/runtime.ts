@@ -4556,7 +4556,7 @@ export class ImporterLiteRuntime {
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
           const memo = memoMap.get(memoKey);
           const nowMs = Date.now();
-          const memoTtlMs = requireP1A ? 1500 : 1000;
+          const memoTtlMs = requireP1A ? 3500 : 2500;
           const isSupersetOfMemoExcl = memo
             ? [...memo.exclSet].every((s) => exclSet.has(s))
             : false;
@@ -4632,7 +4632,7 @@ export class ImporterLiteRuntime {
           const anySuperset = anyMemo
             ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
             : false;
-          if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 200 && anySuperset)) {
+          if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 800 && anySuperset)) {
             activeExcluded = hardExcludedForMemo;
             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
               focusWorkKeys: effectiveFocusKeys,
