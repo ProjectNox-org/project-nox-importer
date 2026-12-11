@@ -377,6 +377,7 @@ export declare class LiteRepository {
     getDiversityHistorySnapshot(): import("./dynamic-diversity-history.js").DiversityHistorySnapshot;
     getP1FocusWorkKeys(): string[];
     getP1CategoryFocusWorkKeys(category: PublicationCategory): string[];
+    getP1AdultFocusSources(): string[];
     getP1TieredCategoryFocusWorkKeys(tier: 'P1_A' | 'P1_B', category: PublicationCategory): string[];
     getP1CategoryAvailability(): {
         normal: boolean;

@@ -359,4 +359,150 @@ describe('adult-deep-optimization', () => {
     expect(adultPermit).not.toBeNull();
     adultPermit?.release();
   });
+
+  it('reopens p1_completed/p1_blocked works with runnable READY tasks, exposes getP1AdultFocusSources, and allows non-metadata work_id IS NOT NULL in claimNewWorkCatalog', async () => {
+    const queries: string[] = [];
+    const repo = new LiteRepository({
+      query: vi.fn(async (sql: string) => {
+        queries.push(sql);
+        if (/WITH current_focus_works AS/i.test(sql)) {
+          return {
+            rows: [
+              {
+                work_key: 'work:00000000-0000-4000-8000-000000000901',
+                work_id: '00000000-0000-4000-8000-000000000901',
+                remaining_chapters: 10,
+                oldest_task_at: '2026-12-10T00:00:00Z',
+                pub_chapter_count: 2,
+                runnable_sources: ['fleurblanche'],
+                healthy_runnable_sources: ['fleurblanche'],
+                has_recorded_routes: true,
+                content_rating: 'ADULT_18',
+                age_rating: 18,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+    } as any);
+
+    await repo.refreshP1FocusGroup({ targetSize: 20, maxPerSource: 4 });
+    expect(repo.getP1AdultFocusSources()).toEqual(['fleurblanche']);
+    expect(queries.some((q) => /reopen_candidates/i.test(q) && /l\.p1_completed = true OR l\.p1_blocked = true/i.test(q))).toBe(true);
+
+    await repo.claimNewWorkCatalog('w-cat', 60, ['nhentaibr']);
+    const catSql = queries.find((q) => /UPDATE importer_lite_tasks task/i.test(q) && /task\.task_type='CATALOG'/i.test(q)) || '';
+    expect(catSql).toContain("NOT (task.payload ? 'metadataCrossSourceDiscovery')");
+    expect(catSql).toContain('(task.work_id IS NULL) DESC');
+  });
+
+  it('only reserves mixed sources present in getP1AdultFocusSources when NORMAL >= 10/min and tries soft exclusions before hard in fastAdultClaim', async () => {
+    const claimCalls: Array<{ cat?: string; excluded?: string[] }> = [];
+    const rt: any = Object.create(ImporterLiteRuntime.prototype);
+    rt.isRuntimeLeader = true;
+    rt.manualProtectiveStop = { active: false };
+    rt.idleClaimUntil = 0;
+    rt.lastFreshP0ProbeAt = Date.now();
+    rt.lastP2ChapterPacedAt = Date.now();
+    rt.p2ChapterPacedInFlight = false;
+    rt.inFlightClaimSourceByTaskId = new Map();
+    rt.workerLiveness = new Map();
+    rt.refreshP1FocusGroupNow = vi.fn().mockResolvedValue(undefined);
+    rt.isDualCategoryBalancingEnabled = () => true;
+    rt.getP2ChapterPacedIntervalMs = () => 0;
+    rt.config = { QUEUE_LEASE_DURATION_SECONDS: 60 };
+    rt.executor = {
+      getSaturatedFairSources: (_c: any, opts?: any) => (opts?.ignoreSlowGate ? ['manhastro'] : ['manhastro', 'animy']),
+      getHardSaturatedSources: () => [],
+    };
+    let n5m = 8.8;
+    rt.getCategoryBalancer = () => ({
+      choosePreferredCategory: () => 'ADULT_18',
+      ratePerMin: (cat: string) => (cat === 'ADULT_18' ? 1 : n5m),
+    });
+    rt.queue = {
+      getP1FocusWorkKeys: () => ['work:a1', 'work:n1'],
+      getP1CategoryFocusWorkKeys: (cat: string) => (cat === 'ADULT_18' ? ['work:a1'] : ['work:n1']),
+      getP1TieredCategoryFocusWorkKeys: (_tier: string, cat: string) => (cat === 'ADULT_18' ? ['work:a1'] : ['work:n1']),
+      getP1AdultFocusSources: () => ['fleurblanche'],
+      claim: vi.fn(async (_w: string, _l: number, opts: any) => {
+        claimCalls.push({ cat: opts.preferredCategory, excluded: opts.excludedSources });
+        return null;
+      }),
+    };
+
+    // With n5m = 8.8 (< 10.0), NORMAL must NOT be blocked from mixed sources, and ADULT_18 tries soft exclusions first.
+    await rt.claimNext('w-1', true);
+    const firstAdultCall = claimCalls.find((c) => c.cat === 'ADULT_18');
+    expect(firstAdultCall?.excluded).toEqual(['manhastro']);
+    const normalCallLowRate = claimCalls.find((c) => c.cat === 'NORMAL');
+    expect(normalCallLowRate?.excluded).not.toContain('fleurblanche');
+    expect(normalCallLowRate?.excluded).not.toContain('hipertoon');
+
+    // With n5m = 11.0 (>= 10.0), only fleurblanche (present in getP1AdultFocusSources) is reserved from NORMAL, NOT hipertoon.
+    claimCalls.length = 0;
+    rt.idleClaimUntil = 0;
+    (rt.emptyTierClaimMemo as Map<string, unknown>)?.clear?.();
+    n5m = 11.0;
+    await rt.claimNext('w-2', true);
+    const normalCallHighRate = claimCalls.find((c) => c.cat === 'NORMAL');
+    expect(normalCallHighRate?.excluded).toContain('fleurblanche');
+    expect(normalCallHighRate?.excluded).not.toContain('hipertoon');
+  });
+
+  it('marks zero-page chapter failures BLOCKED at attempts >= 2 instead of looping in RETRY_WAIT', async () => {
+    const finish = vi.fn(async () => true);
+    const executor = new LiteExecutor(
+      { query: vi.fn(async () => ({ rows: [] })) } as any,
+      {
+        uploadReceipts: vi.fn(async () => new Map()),
+        yieldForSourceFairness: vi.fn(async () => {}),
+        finish,
+        recordSourceFailure: vi.fn(async () => {}),
+      } as any,
+      {
+        get: () => ({
+          fetchChapterPages: vi.fn(async () => {
+            throw new Error('Manhastro returned 0 pages');
+          }),
+        }),
+      } as any,
+      {} as any,
+      'importer-user',
+      new AsyncSemaphore(8, 'downloads'),
+      4,
+      new AsyncSemaphore(16, 'buffered'),
+      undefined,
+      8,
+    );
+    (executor as any).routes = vi.fn(async () => ({
+      routes: [
+        { source: 'manhastro', sourceWorkId: '1', sourceChapterId: '10', canonicalChapterKey: 'pt-br|default|chapter|1|-', workId: 'w-1', language: 'pt-br', edition: 'default', sourceRank: 1, confirmed: true, hasChapter: true, health: 'HEALTHY', cooldownUntil: null },
+      ],
+      legacy: null,
+      hasUploadReceipts: false,
+    }));
+
+    await executor.importChapter({
+      id: 'task-zero-pages',
+      workId: 'w-1',
+      workKey: 'work:w-1',
+      chapterKey: 'pt-br|default|chapter|1|-',
+      taskType: 'IMPORT_CHAPTER',
+      state: 'RUNNING',
+      priority: 'P1',
+      attempts: 2,
+      maxAttempts: 8,
+      monitoring: false,
+      payload: { displayNumber: '1', language: 'pt-br', edition: 'default' },
+      checkpoint: {},
+    } as any, 'w-1');
+
+    expect(finish).toHaveBeenCalledWith(
+      expect.anything(),
+      'w-1',
+      expect.objectContaining({ state: 'BLOCKED', reason: 'Manhastro returned 0 pages' }),
+    );
+  });
 });
