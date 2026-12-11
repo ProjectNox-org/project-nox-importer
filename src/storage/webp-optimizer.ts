@@ -126,7 +126,7 @@ async function withHeavyStripSlot<T>(fn: () => Promise<T>): Promise<T> {
     (v) => { activeHeavyStrips = v; },
     heavyStripWaiters,
     MAX_CONCURRENT_HEAVY_STRIPS,
-    Math.max(24, MAX_CONCURRENT_HEAVY_STRIPS * 24),
+    Math.max(64, MAX_CONCURRENT_HEAVY_STRIPS * 48),
     'WEBP_HEAVY_SLOT',
   );
   try {
