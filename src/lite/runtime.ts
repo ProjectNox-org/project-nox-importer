@@ -4622,22 +4622,25 @@ export class ImporterLiteRuntime {
           task = await tryClaimCategoryTier(otherCat, false, true);
         }
         if (!task) {
-          const anyExclSet = new Set(hardExcludedForMemo);
+          const anyBaseExcl = shouldReserveAdultMixed
+            ? Array.from(new Set([...hardExcludedForMemo, ...ADULT_CRITICAL_MIXED_SOURCES]))
+            : hardExcludedForMemo;
+          const anyExclSet = new Set(anyBaseExcl);
           const anyMemo = memoMap.get('ANY:ANY:H');
           const anyNowMs = Date.now();
           const anySuperset = anyMemo
             ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
             : false;
           if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 200 && anySuperset)) {
-            activeExcluded = hardExcludedForMemo;
+            activeExcluded = anyBaseExcl;
             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
               focusWorkKeys: effectiveFocusKeys,
               preferFocus: false,
               strictFocus: false,
-              excludedSources: hardExcludedForMemo,
+              excludedSources: anyBaseExcl,
               chaptersOnly: true,
             });
-            if (!task && hardExcludedForMemo.length > 0) {
+            if (!task && anyBaseExcl.length > 0) {
               memoMap.set('ANY:ANY:H', { at: anyNowMs, focusSig, exclSet: anyExclSet });
             }
           }
