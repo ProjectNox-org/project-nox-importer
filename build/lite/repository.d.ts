@@ -438,7 +438,7 @@ export declare class LiteRepository {
      * sources continuously feed the unmapped NEW_WORK onboarding lane without
      * waiting for the entire historical chapter backlog to drain.
      */
-    claimDueDiscovery(workerId: string, leaseSeconds: number): Promise<LiteTask | null>;
+    claimDueDiscovery(workerId: string, leaseSeconds: number, preferSources?: string[]): Promise<LiteTask | null>;
     /**
      * Look up already-mapped source_work_id -> work_id in one indexed batch so
      * discovery only enqueues unmapped CATALOG tasks (work_id IS NULL) for
