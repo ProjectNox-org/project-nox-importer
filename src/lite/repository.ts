@@ -2556,6 +2556,7 @@ export class LiteRepository {
           WHERE rt.work_key = ${workKeyExpr} AND rt.state = 'READY' AND rt.priority = 2
             AND rt.monitoring = false AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
             AND ${sourceFilterSql}
+            AND NOT (COALESCE(rt.checkpoint->'permanentFailedSources', '[]'::jsonb) ? rcs.source)
             AND NOT EXISTS (
               SELECT 1 FROM chapters pub_done
               WHERE pub_done.work_id = rt.work_id
@@ -3276,7 +3277,9 @@ export class LiteRepository {
       if (prevIsSlow && prevSrcCount >= prevSlowCap && oppositeHasCandidates(cand.category === 'ADULT_18' ? 'NORMAL' : 'ADULT_18')) {
         continue;
       }
-      const retainedAdultBoost = cand.category === 'ADULT_18' && !cand.isDegraded && (cand.source === 'mangaflix' || (cand.source === 'manhastro' && sourceTiers?.get('manhastro') !== 'SLOW')) ? 6 : 0;
+      const retainedAdultBoost = cand.category === 'ADULT_18' && !cand.isDegraded && (cand.source === 'mangaflix' || (cand.source === 'manhastro' && sourceTiers?.get('manhastro') !== 'SLOW'))
+        ? (cand.source === 'manhastro' ? 4 : 6)
+        : 0;
       const retainedSourceCap = (desiredSize >= 20 && cand.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
         ? 2
         : Math.min(
@@ -3309,7 +3312,8 @@ export class LiteRepository {
       Boolean(isSingleLaneOrSlowSource(c.source) || c.isDegraded);
     const maxEmergencySourceCeiling = Math.max(6, Math.ceil(desiredSize * 0.22));
     const maxCohortSourceCeiling = (source: string, category?: PublicationCategory): number => {
-      if (category === 'ADULT_18' && (source === 'manhastro' || source === 'mangaflix')) return Math.max(6, maxEmergencySourceCeiling);
+      if (category === 'ADULT_18' && source === 'mangaflix') return Math.max(6, maxEmergencySourceCeiling);
+      if (category === 'ADULT_18' && source === 'manhastro') return sourceTiers?.get('manhastro') === 'SLOW' ? 3 : 4;
       if (desiredSize >= 20 && source === 'fleurblanche') return category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 6 : 4);
       if (desiredSize >= 20 && source === 'hipercool') return 4;
       if (desiredSize >= 20 && source === 'manhastro') return 4;
@@ -3567,8 +3571,10 @@ export class LiteRepository {
         });
       }
       if (nextFocus.length < desiredSize) {
+        const manhastroAdultCap = (c: { category: PublicationCategory; isDegraded: boolean }): number =>
+          (c.category === 'ADULT_18' && !c.isDegraded && sourceTiers?.get('manhastro') !== 'SLOW') ? 4 : 3;
         const isHardCappedOut = (c: { source: string; category: PublicationCategory; isDegraded: boolean }): boolean =>
-          (desiredSize >= 20 && c.source === 'manhastro' && (sourceCounts.get('manhastro') || 0) >= (c.category === 'ADULT_18' && !c.isDegraded ? 6 : 3))
+          (desiredSize >= 20 && c.source === 'manhastro' && (sourceCounts.get('manhastro') || 0) >= manhastroAdultCap(c))
           || (desiredSize >= 20 && c.source === 'mrtenzus' && (sourceCounts.get('mrtenzus') || 0) >= 1);
         const pickableLeft = (c: { workKey: string; source: string; category: PublicationCategory; isDegraded: boolean }): boolean =>
           !selectedSet.has(c.workKey) && !isHardCappedOut(c);
@@ -3610,7 +3616,7 @@ export class LiteRepository {
             const isCappedSlowishFocus =
               (desiredSize >= 20 && chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'NORMAL' ? 2 : (adultCohortCap > normalCohortCap ? 4 : 3)))
               || (desiredSize >= 20 && chosen.source === 'hipercool' && chosenSourceCount >= 3)
-              || (chosen.source === 'manhastro' && chosenSourceCount >= (chosen.category === 'ADULT_18' && !chosen.isDegraded ? 6 : 3))
+              || (chosen.source === 'manhastro' && chosenSourceCount >= manhastroAdultCap(chosen))
               || (chosen.source === 'mangotoons' && chosenSourceCount >= 4)
               || (chosen.source === 'universohentai' && chosenSourceCount >= 2)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
@@ -3622,7 +3628,7 @@ export class LiteRepository {
             if (isEmergencyPass && desiredSize >= 20 && (
               (chosen.source === 'fleurblanche' && chosenSourceCount >= (chosen.category === 'ADULT_18' && adultCohortCap > normalCohortCap ? 4 : 3))
               || (chosen.source === 'hipercool' && chosenSourceCount >= 4)
-              || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency || (chosen.category === 'ADULT_18' && !chosen.isDegraded) ? 6 : 3))
+              || (chosen.source === 'manhastro' && chosenSourceCount >= (adultDeficitEmergency || (chosen.category === 'ADULT_18' && !chosen.isDegraded) ? manhastroAdultCap(chosen) : 3))
               || (chosen.source === 'mangaflix' && chosenSourceCount >= 8)
               || (chosen.source === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST' && chosenSourceCount >= 2)
               || (chosen.source === 'mrtenzus' && chosenSourceCount >= 1)
@@ -3737,7 +3743,7 @@ export class LiteRepository {
                     : effSrc === 'hipercool' && desiredSize >= 20
                       ? 4
                     : effSrc === 'manhastro'
-                      ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' ? 8 : 6) : 3)
+                      ? (allowWarmManhastroOverflow ? (chosen.category === 'ADULT_18' && sourceTiers?.get('manhastro') !== 'SLOW' ? 6 : 4) : 3)
                       : effSrc === 'mrtenzus'
                         ? 1
                         : (desiredSize >= 20 && effSrc === 'mangotoons' && sourceTiers?.get('mangotoons') !== 'FAST')
@@ -3934,6 +3940,18 @@ export class LiteRepository {
 
   getP1CategoryFocusWorkKeys(category: PublicationCategory): string[] {
     return category === 'ADULT_18' ? this.p1AdultFocusWorkKeys : this.p1NormalFocusWorkKeys;
+  }
+
+  getP1AdultFocusSources(): string[] {
+    const adultSet = new Set(this.p1AdultFocusWorkKeys);
+    if (adultSet.size === 0) return [];
+    const sources = new Set<string>();
+    for (const entry of this.p1FocusMeta.values()) {
+      if (adultSet.has(entry.workKey) && entry.source && entry.source !== 'unattributed') {
+        sources.add(entry.source);
+      }
+    }
+    return [...sources];
   }
 
   getP1TieredCategoryFocusWorkKeys(tier: 'P1_A' | 'P1_B', category: PublicationCategory): string[] {
@@ -4210,6 +4228,72 @@ export class LiteRepository {
     // cross-source scans never starve completed works out of a small LIMIT window.
     if (!runGraduationSweep) {
       return;
+    }
+    try {
+      const adultTagSqlPredReopen = buildAdultTagPredicateSql('tg');
+      const adultWorkSqlPredReopen = buildWorkIsAdultWithTagIdsSql('cw', 'reopen_adult_tags');
+      await metaDb.query(
+        `WITH reopen_adult_tags AS MATERIALIZED (
+           SELECT tg.id FROM tags tg WHERE ${adultTagSqlPredReopen}
+         ), reopen_candidates AS (
+           SELECT l.work_id
+           FROM public.importer_work_lifecycle l
+           JOIN public.importer_lite_ready_works rw
+             ON rw.work_key = ('work:' || l.work_id::text)
+            AND rw.priority = 2
+            AND rw.operation_rank <= 1
+            AND rw.next_run_at <= now()
+           JOIN public.works cw ON cw.id = l.work_id
+           WHERE (l.p1_completed = true OR l.p1_blocked = true)
+             AND EXISTS (
+               SELECT 1
+               FROM public.importer_lite_tasks rt
+               JOIN public.importer_lite_chapter_sources rcs
+                 ON rcs.work_id = rt.work_id
+                AND rcs.canonical_chapter_key = rt.chapter_key
+                AND rcs.confirmed = true
+                AND COALESCE(rcs.has_chapter, true) = true
+               JOIN public.importer_sources src ON src.id = rcs.source
+               LEFT JOIN public.importer_lite_source_health sh ON sh.source = src.id
+               WHERE rt.work_key = rw.work_key
+                 AND rt.state = 'READY'
+                 AND rt.priority = 2
+                 AND rt.monitoring = false
+                 AND rt.task_type IN ('IMPORT_CHAPTER', 'PUBLISH')
+                 AND rt.next_run_at <= now()
+                 AND NOT (COALESCE(rt.checkpoint->'permanentFailedSources', '[]'::jsonb) ? rcs.source)
+                 AND src.enabled = true
+                 AND COALESCE(src.status, 'ACTIVE') <> 'DISABLED'
+                 AND COALESCE(src.chapter_ingestion_enabled, true) = true
+                 AND ${sourceExecutionEligibilitySql('src')}
+                 AND COALESCE(sh.health, 'HEALTHY') NOT IN ('BROKEN', 'DISABLED')
+                 AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now() + interval '30 seconds')
+                 AND NOT EXISTS (
+                   SELECT 1 FROM public.chapters pub_done
+                   WHERE pub_done.work_id = rt.work_id
+                     AND pub_done.canonical_chapter_key = rt.chapter_key
+                     AND pub_done.published_at IS NOT NULL
+                 )
+             )
+           ORDER BY
+             (${adultWorkSqlPredReopen}) DESC,
+             (l.p1_completed = true) DESC,
+             l.updated_at ASC
+           LIMIT 24
+         )
+         UPDATE public.importer_work_lifecycle l
+         SET stage = 'P1_ACTIVE',
+             p1_completed = false,
+             p1_blocked = false,
+             p1_blocked_reason = NULL,
+             reopened_count = l.reopened_count + 1,
+             last_audit_note = '[auto-reopen] runnable P1 ready chapter detected',
+             updated_at = now()
+         FROM reopen_candidates rc
+         WHERE l.work_id = rc.work_id`,
+      );
+    } catch {
+      // Non-fatal on isolated mock DBs without full lifecycle/works schema
     }
     const pendingGraduation = await metaDb.query<{ work_id: string }>(
       `SELECT l.work_id::text AS work_id
@@ -4914,7 +4998,14 @@ export class LiteRepository {
         JOIN importer_sources source ON source.id=task.payload->>'source'
         LEFT JOIN importer_lite_source_health health ON health.source=source.id
         WHERE task.task_type='CATALOG'
-          AND task.work_id IS NULL
+          AND (
+            task.work_id IS NULL
+            OR (
+              NOT (task.payload ? 'metadataCrossSourceDiscovery')
+              AND NOT (task.payload ? 'historicalP1Backfill')
+              AND NOT (task.payload ? 'metadataCrossSourceP1Discovery')
+            )
+          )
           AND task.state='READY'
           AND task.monitoring=false
           AND task.next_run_at<=now()
@@ -4928,10 +5019,12 @@ export class LiteRepository {
           AND NOT (task.payload ? 'metadataSourceRefresh')
         ORDER BY
           ($3::text[] IS NOT NULL AND (task.payload->>'source') = ANY($3::text[])) DESC,
+          (task.work_id IS NULL) DESC,
           NOT EXISTS (
             SELECT 1 FROM importer_work_mappings iwm
             WHERE iwm.source = source.id AND iwm.work_id IS NOT NULL
           ) DESC,
+          task.priority ASC,
           task.created_at,
           task.id
         LIMIT 1 FOR UPDATE OF task SKIP LOCKED
