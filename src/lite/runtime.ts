@@ -1,3 +1,4 @@
+import { ADULT_ONLY_SOURCES } from '../core/content-rating.js';
 import { MonitorFinishBatcher } from './monitor-finish-batcher.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -3364,7 +3365,7 @@ export class ImporterLiteRuntime {
         ? ((adultFocusSnap as any).p1AGapPoolSizeAdult ?? adultFocusSnap.adultFocusPoolSize ?? 0)
         : 0;
       const adultOnlyPrefer = (adultFocusSnap?.refreshedAt && adultGapOrFocus < 18) || adultLagging
-        ? ['hipercool','instahentai','tankouhentai','zettahq','hentaihome','hentaiseason','hentaiteca','hqdesexo','lapkzone','quadrinhosdesexo','brasilhentai','hanamiheaven','universohentai','mundohentai','horahentai']
+        ? [...new Set([...ADULT_ONLY_SOURCES, 'mangaonlinetv', 'pinkrosa'])]
         : undefined;
       const discoveryFirstTurn = (this.newWorkTurnCounter = ((this.newWorkTurnCounter || 0) + 1)) % 2 === 0;
       if (pressured || discoveryFirstTurn) {
@@ -3382,7 +3383,9 @@ export class ImporterLiteRuntime {
           );
           if (discovery) {
             await this.discover(discovery, workerId);
-            return;
+            if (pressured || !adultOnlyPrefer) {
+              return;
+            }
           }
         }
       }
@@ -4046,21 +4049,35 @@ export class ImporterLiteRuntime {
           row.language, row.edition, row.orderKey, row.sourceRank);
         return `($${start + 1}::uuid,$${start + 2},$${start + 3},$${start + 4},$${start + 5},$${start + 6},$${start + 7},$${start + 8},$${start + 9},true,true,now())`;
       });
-      await this.getAvailablePool().query(`INSERT INTO importer_lite_chapter_sources
-        (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed,has_chapter,last_verified_at)
-        VALUES ${tuples.join(',')}
-        ON CONFLICT(source,source_chapter_id) DO UPDATE SET canonical_chapter_key=excluded.canonical_chapter_key,
-          source_work_id=excluded.source_work_id,language=excluded.language,edition=excluded.edition,order_key=excluded.order_key,source_rank=excluded.source_rank,
-          confirmed=true,has_chapter=true,last_verified_at=now(),updated_at=now()
-        WHERE importer_lite_chapter_sources.work_id IS DISTINCT FROM excluded.work_id
-           OR importer_lite_chapter_sources.canonical_chapter_key IS DISTINCT FROM excluded.canonical_chapter_key
-           OR importer_lite_chapter_sources.source_work_id IS DISTINCT FROM excluded.source_work_id
-           OR importer_lite_chapter_sources.language IS DISTINCT FROM excluded.language
-           OR importer_lite_chapter_sources.edition IS DISTINCT FROM excluded.edition
-           OR importer_lite_chapter_sources.order_key IS DISTINCT FROM excluded.order_key
-           OR importer_lite_chapter_sources.source_rank IS DISTINCT FROM excluded.source_rank
-           OR importer_lite_chapter_sources.confirmed IS NOT TRUE
-           OR importer_lite_chapter_sources.has_chapter IS NOT TRUE`, values);
+      try {
+        await this.getAvailablePool().query(`INSERT INTO importer_lite_chapter_sources
+          (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed,has_chapter,last_verified_at)
+          VALUES ${tuples.join(',')}
+          ON CONFLICT(source,source_chapter_id) DO UPDATE SET canonical_chapter_key=excluded.canonical_chapter_key,
+            source_work_id=excluded.source_work_id,language=excluded.language,edition=excluded.edition,order_key=excluded.order_key,source_rank=excluded.source_rank,
+            confirmed=true,has_chapter=true,last_verified_at=now(),updated_at=now()
+          WHERE importer_lite_chapter_sources.work_id IS DISTINCT FROM excluded.work_id
+             OR importer_lite_chapter_sources.canonical_chapter_key IS DISTINCT FROM excluded.canonical_chapter_key
+             OR importer_lite_chapter_sources.source_work_id IS DISTINCT FROM excluded.source_work_id
+             OR importer_lite_chapter_sources.language IS DISTINCT FROM excluded.language
+             OR importer_lite_chapter_sources.edition IS DISTINCT FROM excluded.edition
+             OR importer_lite_chapter_sources.order_key IS DISTINCT FROM excluded.order_key
+             OR importer_lite_chapter_sources.source_rank IS DISTINCT FROM excluded.source_rank
+             OR importer_lite_chapter_sources.confirmed IS NOT TRUE
+             OR importer_lite_chapter_sources.has_chapter IS NOT TRUE`, values);
+      } catch (error: any) {
+        if (String(error?.code || '') !== '23505') throw error;
+        for (const row of batch) {
+          await this.getAvailablePool().query(
+            `INSERT INTO importer_lite_chapter_sources
+              (work_id,canonical_chapter_key,source,source_work_id,source_chapter_id,language,edition,order_key,source_rank,confirmed,has_chapter,last_verified_at)
+              VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,true,true,now())
+              ON CONFLICT DO NOTHING`,
+            [row.workId, row.chapterKey, row.source, row.sourceWorkId, row.sourceChapterId,
+              row.language, row.edition, row.orderKey, row.sourceRank],
+          );
+        }
+      }
     }
   }
 
@@ -4548,13 +4565,20 @@ export class ImporterLiteRuntime {
         const focusSig = `${p1ANormalKeys.length}:${p1AAdultKeys.length}:${p1BNormalKeys.length}:${p1BAdultKeys.length}:${effectiveFocusKeys.slice(0, 6).join(',')}`;
         const memoMap = (this.emptyTierClaimMemo ??= new Map());
         const ADULT_CRITICAL_MIXED_SOURCES = ['mangaflix', 'manhastro', 'montetai', 'fleurblanche', 'animy', 'hipertoon', 'neotoons', 'egotoons'];
+        const adultFocusSources = typeof (this.queue as any).getP1AdultFocusSources === 'function'
+          ? ((this.queue as any).getP1AdultFocusSources() as string[])
+          : null;
+        const reservedAdultMixedSources = adultFocusSources !== null
+          ? ADULT_CRITICAL_MIXED_SOURCES.filter((s) => adultFocusSources.includes(s))
+          : ADULT_CRITICAL_MIXED_SOURCES;
         const a5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('ADULT_18', 300_000) : 0;
         const n5mRate = typeof balancer.ratePerMin === 'function' ? balancer.ratePerMin('NORMAL', 300_000) : 0;
-        // Reserve mixed sources away from NORMAL only when NORMAL is already >= 8.2/min and ADULT_18 lags < 8.5/min,
-        // so NORMAL never starves below 8/min when mixed sources have capacity.
+        // Reserve mixed sources away from NORMAL only when NORMAL has headroom (>= 10.0/min), ADULT_18 lags < 8.5/min,
+        // and those mixed sources actually hold active ADULT_18 focus works.
         const shouldReserveAdultMixed =
           a5mRate < 8.5
-          && n5mRate >= 8.2
+          && n5mRate >= 10.0
+          && reservedAdultMixedSources.length > 0
           && (p1AAdultKeys.length > 0 || p1BAdultKeys.length > 0);
         const tryClaimCategoryTier = async (
           cat: 'NORMAL' | 'ADULT_18',
@@ -4566,7 +4590,7 @@ export class ImporterLiteRuntime {
             : (useHardExcluded ? hardExcludedForMemo : excludedSources);
           const reserveAdultMixed = shouldReserveAdultMixed && cat === 'NORMAL';
           const excl = reserveAdultMixed
-            ? Array.from(new Set([...baseExcl, ...ADULT_CRITICAL_MIXED_SOURCES]))
+            ? Array.from(new Set([...baseExcl, ...reservedAdultMixedSources]))
             : baseExcl;
           const exclSet = new Set(excl);
           const memoKey = `${cat}:${requireP1A ? 'A' : 'B'}:${useHardExcluded ? 'H' : 'S'}`;
@@ -4612,27 +4636,22 @@ export class ImporterLiteRuntime {
         const otherHasP1A = (otherCat === 'ADULT_18' ? p1AAdultKeys : p1ANormalKeys).length > 0;
         const fastAdultClaim = preferredCat === 'ADULT_18' && a5mRate < 8.0;
         if (prefHasP1A) {
-          if (fastAdultClaim) {
+          task = await tryClaimCategoryTier(preferredCat, true, false);
+          if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
             task = await tryClaimCategoryTier(preferredCat, true, true);
-          } else {
-            task = await tryClaimCategoryTier(preferredCat, true, false);
-            if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
-              task = await tryClaimCategoryTier(preferredCat, true, true);
-            }
           }
         }
         if (!task) {
-          if (fastAdultClaim) {
+          task = await tryClaimCategoryTier(preferredCat, false, false);
+          if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
             task = await tryClaimCategoryTier(preferredCat, false, true);
-          } else {
-            task = await tryClaimCategoryTier(preferredCat, false, false);
-            if (!task && (preferredCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
-              task = await tryClaimCategoryTier(preferredCat, false, true);
-            }
           }
         }
         if (!task && otherHasP1A) {
-          task = await tryClaimCategoryTier(otherCat, true, fastAdultClaim ? true : false);
+          task = await tryClaimCategoryTier(otherCat, true, false);
+          if (!task && (otherCat === 'ADULT_18' ? hardExcludedAdult.length < excludedSourcesAdult.length : hardExcludedForMemo.length < excludedSources.length)) {
+            task = await tryClaimCategoryTier(otherCat, true, true);
+          }
         }
         if (!task && !fastAdultClaim) task = await tryClaimCategoryTier(otherCat, false, false);
         if (!task && !fastAdultClaim && hardExcludedForMemo.length < excludedSources.length) {
@@ -4640,7 +4659,7 @@ export class ImporterLiteRuntime {
         }
         if (!task) {
           const anyBaseExcl = shouldReserveAdultMixed
-            ? Array.from(new Set([...hardExcludedForMemo, ...ADULT_CRITICAL_MIXED_SOURCES]))
+            ? Array.from(new Set([...hardExcludedForMemo, ...reservedAdultMixedSources]))
             : hardExcludedForMemo;
           const anyExclSet = new Set(anyBaseExcl);
           const anyMemo = memoMap.get('ANY:ANY:H');
