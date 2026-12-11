@@ -2804,7 +2804,7 @@ export class LiteRepository {
           agg.remaining_chapters,
           agg.oldest_task_at,
           ft.frontier_chapter_key,
-          ft.skipped_unrunnable_frontier,
+          ft_meta.skipped_unrunnable_frontier,
           agg.min_ready_order_key,
           agg.reimport_only
         FROM ready_p1_works rpw

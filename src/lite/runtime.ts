@@ -4640,7 +4640,7 @@ export class ImporterLiteRuntime {
               excludedSources: anyBaseExcl,
               chaptersOnly: true,
             });
-            if (!task && anyBaseExcl.length > 0) {
+            if (!task && hardExcludedForMemo.length > 0) {
               memoMap.set('ANY:ANY:H', { at: anyNowMs, focusSig, exclSet: anyExclSet });
             }
           }
