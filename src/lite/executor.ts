@@ -2258,7 +2258,7 @@ export class LiteExecutor {
             this.onTierChanged?.(route.source);
           }
           // Single-chapter 404/manifest/image-format defects and local sharp/WebP queue timeouts must not poison remote source health.
-          const isLocalWebpQueueError = /^(?:WEBP_ENCODE_DEADLINE_EXCEEDED|WEBP_SHARP_SLOT_|WEBP_HEAVY_SLOT_|IMAGE_NORMALIZE_TIMEOUT)/.test(errMessage);
+          const isLocalWebpQueueError = /^(?:WEBP_ENCODE_DEADLINE_EXCEEDED|WEBP_SHARP_SLOT_|WEBP_HEAVY_SLOT_|IMAGE_NORMALIZE_TIMEOUT)|Input image exceeds pixel limit/.test(errMessage);
           if (!isContentDefect && !isLocalWebpQueueError) {
             await this.queue.recordSourceFailure(route.source, error);
           }

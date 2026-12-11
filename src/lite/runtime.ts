@@ -4728,7 +4728,7 @@ export class ImporterLiteRuntime {
         this.fairDemandImportPriority = claimedPriority;
         void this.refreshSourceFairness(true).catch(() => {});
       }
-      this.lastClaimFilteredByExclusions = !task && (activeExcluded.length > 0 || hasP1APools);
+      this.lastClaimFilteredByExclusions = !task && activeExcluded.length > 0;
       this.idleClaimUntil = task || this.lastClaimFilteredByExclusions ? 0 : Date.now() + 150;
       return task;
     };

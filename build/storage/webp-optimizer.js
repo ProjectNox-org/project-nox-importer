@@ -158,7 +158,7 @@ export async function convertAnimatedWebpToStaticWebp(inputBytes) {
         const out = await sharp(toZeroCopyBuffer(inputBytes), {
             animated: false,
             page: 0,
-            limitInputPixels: 48_000_000,
+            limitInputPixels: 120_000_000,
             sequentialRead: true,
         })
             .resize({ width: 4096, height: 16000, fit: 'inside', withoutEnlargement: true })
