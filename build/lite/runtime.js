@@ -4446,7 +4446,10 @@ export class ImporterLiteRuntime {
                     task = await tryClaimCategoryTier(otherCat, false, true);
                 }
                 if (!task) {
-                    const anyExclSet = new Set(hardExcludedForMemo);
+                    const anyBaseExcl = shouldReserveAdultMixed
+                        ? Array.from(new Set([...hardExcludedForMemo, ...ADULT_CRITICAL_MIXED_SOURCES]))
+                        : hardExcludedForMemo;
+                    const anyExclSet = new Set(anyBaseExcl);
                     const anyMemo = memoMap.get('ANY:ANY:H');
                     const anyNowMs = Date.now();
                     const anySuperset = anyMemo
@@ -4458,7 +4461,7 @@ export class ImporterLiteRuntime {
                             focusWorkKeys: effectiveFocusKeys,
                             preferFocus: false,
                             strictFocus: false,
-                            excludedSources: hardExcludedForMemo,
+                            excludedSources: anyBaseExcl,
                             chaptersOnly: true,
                         });
                         if (!task && hardExcludedForMemo.length > 0) {
