@@ -3192,7 +3192,7 @@ export class ImporterLiteRuntime {
                     ? Math.max(0, (focusSnap.targetSize || 10) - (focusSnap.focusWorkCount || 0))
                     : 0;
                 const adultDeficit = focusSnap?.refreshedAt
-                    ? Math.max(0, 14 - (focusSnap.adultFocusPoolSize ?? 0))
+                    ? Math.max(0, 14 - (focusSnap.p1AGapPoolSizeAdult ?? focusSnap.adultFocusPoolSize ?? 0))
                     : 0;
                 const effectiveDeficit = Math.max(p1Deficit, adultDeficit);
                 const allowDeficitReplenishment = p1Backlog.pending && effectiveDeficit > 0;
@@ -3232,6 +3232,16 @@ export class ImporterLiteRuntime {
         }
         try {
             const workerId = `${this.runtimeInstanceId}:new-work-catalog`;
+            const adultFocusSnap = typeof this.queue.getP1FocusGroupSnapshot === 'function'
+                ? this.queue.getP1FocusGroupSnapshot()
+                : null;
+            const adultLagging = this.getCategoryBalancer().ratePerMin('ADULT_18', 300_000) < 8.5;
+            const adultGapOrFocus = adultFocusSnap?.refreshedAt
+                ? (adultFocusSnap.p1AGapPoolSizeAdult ?? adultFocusSnap.adultFocusPoolSize ?? 0)
+                : 0;
+            const adultOnlyPrefer = (adultFocusSnap?.refreshedAt && adultGapOrFocus < 18) || adultLagging
+                ? ['hipercool', 'instahentai', 'tankouhentai', 'zettahq', 'hentaihome', 'hentaiseason', 'hentaiteca', 'hqdesexo', 'lapkzone', 'quadrinhosdesexo', 'brasilhentai', 'hanamiheaven', 'universohentai', 'mundohentai', 'horahentai']
+                : undefined;
             const discoveryFirstTurn = (this.newWorkTurnCounter = ((this.newWorkTurnCounter || 0) + 1)) % 2 === 0;
             if (pressured || discoveryFirstTurn) {
                 if (pressured)
@@ -3243,20 +3253,13 @@ export class ImporterLiteRuntime {
                     this.pressureDiscoveryTurn = !this.pressureDiscoveryTurn;
                 if (tryDiscoveryFirst && typeof this.queue.claimDueDiscovery === 'function') {
                     this.lastNewWorkDiscoveryAt = Date.now();
-                    const discovery = await this.queue.claimDueDiscovery(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS || CATALOG_TASK_LEASE_SECONDS);
+                    const discovery = await this.queue.claimDueDiscovery(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS || CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
                     if (discovery) {
                         await this.discover(discovery, workerId);
                         return;
                     }
                 }
             }
-            const adultFocusSnap = typeof this.queue.getP1FocusGroupSnapshot === 'function'
-                ? this.queue.getP1FocusGroupSnapshot()
-                : null;
-            const adultLagging = this.getCategoryBalancer().ratePerMin('ADULT_18', 300_000) < 8.5;
-            const adultOnlyPrefer = (adultFocusSnap?.refreshedAt && (adultFocusSnap.adultFocusPoolSize ?? 0) < 18) || adultLagging
-                ? ['hipercool', 'instahentai', 'tankouhentai', 'zettahq', 'hentaihome', 'hentaiseason', 'hentaiteca', 'hqdesexo', 'lapkzone', 'quadrinhosdesexo', 'brasilhentai', 'hanamiheaven', 'universohentai', 'mundohentai', 'horahentai']
-                : undefined;
             const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
             if (task) {
                 await this.withCatalogLeaseHeartbeat(task, workerId, () => this.catalog(task, workerId));

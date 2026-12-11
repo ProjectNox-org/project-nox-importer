@@ -4536,8 +4536,9 @@ export class LiteRepository {
      * sources continuously feed the unmapped NEW_WORK onboarding lane without
      * waiting for the entire historical chapter backlog to drain.
      */
-    async claimDueDiscovery(workerId, leaseSeconds) {
+    async claimDueDiscovery(workerId, leaseSeconds, preferSources) {
         const metaDb = this.sourceMetadataDb || this.db;
+        const preferred = preferSources?.length ? preferSources : null;
         const result = await metaDb.query(`
       WITH picked AS (
         SELECT task.id
@@ -4558,6 +4559,7 @@ export class LiteRepository {
           AND (source.cooldown_until IS NULL OR source.cooldown_until<=now())
           AND (health.cooldown_until IS NULL OR health.cooldown_until<=now())
         ORDER BY
+          ($3::text[] IS NOT NULL AND (task.payload->>'source') = ANY($3::text[])) DESC,
           NOT EXISTS (
             SELECT 1 FROM importer_work_mappings iwm
             WHERE iwm.source = source.id AND iwm.work_id IS NOT NULL
@@ -4576,7 +4578,7 @@ export class LiteRepository {
           (task.state IN ('READY','RETRY_WAIT') AND task.next_run_at<=now())
           OR (task.state='RUNNING' AND task.lease_until<now())
         )
-      RETURNING task.*`, [workerId, `${Math.max(30, leaseSeconds)} seconds`]);
+      RETURNING task.*`, [workerId, `${Math.max(30, leaseSeconds)} seconds`, preferred]);
         return result.rows[0] ? asTask(result.rows[0]) : null;
     }
     /**
