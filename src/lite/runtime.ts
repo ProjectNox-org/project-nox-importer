@@ -4632,7 +4632,7 @@ export class ImporterLiteRuntime {
             ? [...anyMemo.exclSet].every((s) => anyExclSet.has(s))
             : false;
           if (!(anyMemo && anyMemo.focusSig === focusSig && anyNowMs - anyMemo.at < 200 && anySuperset)) {
-            activeExcluded = anyBaseExcl;
+            activeExcluded = hardExcludedForMemo;
             task = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
               focusWorkKeys: effectiveFocusKeys,
               preferFocus: false,
