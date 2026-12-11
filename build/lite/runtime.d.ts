@@ -143,6 +143,7 @@ export declare class ImporterLiteRuntime {
     private idleClaimUntil;
     private lastClaimFilteredByExclusions;
     private emptyTierClaimMemo?;
+    private unfocusedClaimPassAt?;
     private idleMonitorUntil;
     private fairDemandImportPriority;
     private sourceFairnessRefresh;

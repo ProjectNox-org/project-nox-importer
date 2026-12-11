@@ -436,6 +436,7 @@ export class ImporterLiteRuntime {
     idleClaimUntil = 0;
     lastClaimFilteredByExclusions = false;
     emptyTierClaimMemo;
+    unfocusedClaimPassAt;
     idleMonitorUntil = 0;
     // `readyImportSources` is sampled outside the durable claim SQL. When the
     // highest runnable import priority changes, retaining the prior P0-only
@@ -4336,10 +4337,17 @@ export class ImporterLiteRuntime {
                         ? (adultFocusKeys.length > 0 ? adultFocusKeys : effectiveFocusKeys)
                         : (normalFocusKeys.length > 0 ? normalFocusKeys : effectiveFocusKeys);
                     const keys = preferredKeys && preferredKeys.length > 0 ? preferredKeys : catFocusKeys;
+                    const passKey = `${cat}:${requireP1A ? 'A' : 'B'}`;
+                    const passAt = (this.unfocusedClaimPassAt ??= new Map());
+                    const nowPassMs = Date.now();
+                    const allowUnfocusedPass = keys.length === 0 || (nowPassMs - (passAt.get(passKey) || 0) >= 10_000);
+                    if (allowUnfocusedPass && keys.length > 0) {
+                        passAt.set(passKey, nowPassMs);
+                    }
                     return this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: keys,
                         preferFocus: keys.length > 0,
-                        strictFocus: false,
+                        strictFocus: keys.length > 0 && !allowUnfocusedPass,
                         requireP1A,
                         preferredCategory: cat,
                         excludedSources: excluded,
