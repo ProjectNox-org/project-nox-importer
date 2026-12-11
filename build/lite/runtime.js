@@ -4341,10 +4341,7 @@ export class ImporterLiteRuntime {
                     const passAt = (this.unfocusedClaimPassAt ??= new Map());
                     const nowPassMs = Date.now();
                     const allowUnfocusedPass = keys.length === 0 || (nowPassMs - (passAt.get(passKey) || 0) >= 10_000);
-                    if (allowUnfocusedPass && keys.length > 0) {
-                        passAt.set(passKey, nowPassMs);
-                    }
-                    return this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
+                    const claimedTask = await this.queue.claim(workerId, this.config.QUEUE_LEASE_DURATION_SECONDS, {
                         focusWorkKeys: keys,
                         preferFocus: keys.length > 0,
                         strictFocus: keys.length > 0 && !allowUnfocusedPass,
@@ -4353,6 +4350,10 @@ export class ImporterLiteRuntime {
                         excludedSources: excluded,
                         chaptersOnly: true,
                     });
+                    if (!claimedTask && allowUnfocusedPass && keys.length > 0) {
+                        passAt.set(passKey, Date.now());
+                    }
+                    return claimedTask;
                 };
                 const hardExcludedForMemo = typeof this.executor.getHardSaturatedSources === 'function'
                     ? this.executor.getHardSaturatedSources(liveCounts)
