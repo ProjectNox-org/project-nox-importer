@@ -433,7 +433,7 @@ export declare class LiteRepository {
      * canonical work exists, so a sustained P1 repair reserve cannot make new
      * work onboarding wait forever.
      */
-    claimNewWorkCatalog(workerId: string, leaseSeconds: number, preferSources?: string[]): Promise<LiteTask | null>;
+    claimNewWorkCatalog(workerId: string, leaseSeconds: number, preferSources?: string[], restrictToPreferred?: boolean): Promise<LiteTask | null>;
     /**
      * Claims one due DISCOVER task independent of P1 chapter reserve so active
      * sources continuously feed the unmapped NEW_WORK onboarding lane without
