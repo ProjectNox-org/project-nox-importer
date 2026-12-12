@@ -3306,6 +3306,8 @@ export class ImporterLiteRuntime {
     // while ALWAYS honoring P1 > P2 subordination first.
     if (pressured && Date.now() - this.lastNewWorkPressureTurnAt < 120_000) return;
     let allowPacedSlot = false;
+    const adultLagging = this.getCategoryBalancer().ratePerMin('ADULT_18', 300_000) < 3.0;
+    let restrictToAdultPreferred = false;
     if (typeof (this.queue as any).hasExecutableOrRecoverableP1Backlog === 'function') {
       try {
         const p1Backlog = await this.queue.hasExecutableOrRecoverableP1Backlog();
@@ -3319,7 +3321,12 @@ export class ImporterLiteRuntime {
           ? Math.max(0, 14 - ((focusSnap as any).p1AGapPoolSizeAdult ?? focusSnap.adultFocusPoolSize ?? 0))
           : 0;
         const effectiveDeficit = Math.max(p1Deficit, adultDeficit);
-        const allowDeficitReplenishment = p1Backlog.pending && effectiveDeficit > 0;
+        const normalActive = this.getCategoryBalancer().ratePerMin('NORMAL', 300_000) > 0;
+        const allowAdultReplenishment = Boolean(focusSnap?.refreshedAt && normalActive && adultLagging && !pressured);
+        const allowDeficitReplenishment = p1Backlog.pending && (effectiveDeficit > 0 || allowAdultReplenishment);
+        restrictToAdultPreferred = Boolean(
+          p1Backlog.pending && p1Deficit === 0 && adultDeficit === 0 && allowAdultReplenishment,
+        );
         const pacedIntervalMs = this.getP2PacedSlotIntervalMs();
         const lastPaced = this.lastP2PacedSlotAt || 0;
         allowPacedSlot = Boolean(
@@ -3331,11 +3338,13 @@ export class ImporterLiteRuntime {
         );
         this.p2SubordinationState = {
           subordinated: p1Backlog.pending && !allowDeficitReplenishment && !allowPacedSlot,
-          reason: allowDeficitReplenishment
-            ? `P1_DEFICIT_REPLENISHMENT:${effectiveDeficit}`
-            : allowPacedSlot
-              ? 'P2_PACED_SLOT_1_PER_15M'
-              : p1Backlog.reason,
+          reason: allowAdultReplenishment && p1Deficit === 0 && adultDeficit === 0
+            ? 'P2_ADULT_BACKLOG_REPLENISHMENT'
+            : allowDeficitReplenishment
+              ? `P1_DEFICIT_REPLENISHMENT:${effectiveDeficit}`
+              : allowPacedSlot
+                ? 'P2_PACED_SLOT_1_PER_15M'
+                : p1Backlog.reason,
           checkedAt: new Date().toISOString(),
         };
       } catch (error: any) {
@@ -3389,7 +3398,12 @@ export class ImporterLiteRuntime {
           }
         }
       }
-      const task = await this.queue.claimNewWorkCatalog(workerId, CATALOG_TASK_LEASE_SECONDS, adultOnlyPrefer);
+      const task = await this.queue.claimNewWorkCatalog(
+        workerId,
+        CATALOG_TASK_LEASE_SECONDS,
+        adultOnlyPrefer,
+        restrictToAdultPreferred && Boolean(adultOnlyPrefer?.length),
+      );
       if (task) {
         await this.withCatalogLeaseHeartbeat(task, workerId, () => this.catalog(task, workerId));
         if (!allowPacedSlot && adultOnlyPrefer && !this.stopped && this.isRuntimeLeader && !this.shouldPauseLowPriorityMetadata()) {

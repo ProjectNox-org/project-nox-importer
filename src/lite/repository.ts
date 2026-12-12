@@ -2622,6 +2622,7 @@ export class LiteRepository {
       ), runnable_diverse_sources AS MATERIALIZED (
         SELECT src.id AS source,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
+           OR (COALESCE(sh.health, 'HEALTHY') = 'RECOVERING')
            OR (COALESCE(sh.health, 'HEALTHY') = 'DEGRADED' AND COALESCE(sh.consecutive_failures, 0) >= 2)
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
@@ -2838,6 +2839,7 @@ export class LiteRepository {
             AND (sh.cooldown_until IS NULL OR sh.cooldown_until <= now() + interval '30 seconds')
           ) AS is_runnable,
           ((COALESCE(sh.health, 'HEALTHY') = 'RATE_LIMITED' AND sh.cooldown_until > now() + interval '30 seconds')
+           OR (COALESCE(sh.health, 'HEALTHY') = 'RECOVERING')
            OR (COALESCE(sh.health, 'HEALTHY') = 'DEGRADED' AND COALESCE(sh.consecutive_failures, 0) >= 2)
            OR (COALESCE(sh.health, 'HEALTHY') <> 'RATE_LIMITED' AND COALESCE(sh.consecutive_failures, 0) >= 10)) AS is_degraded
         FROM importer_sources src
@@ -5011,7 +5013,12 @@ export class LiteRepository {
    * canonical work exists, so a sustained P1 repair reserve cannot make new
    * work onboarding wait forever.
    */
-  async claimNewWorkCatalog(workerId: string, leaseSeconds: number, preferSources?: string[]): Promise<LiteTask | null> {
+  async claimNewWorkCatalog(
+    workerId: string,
+    leaseSeconds: number,
+    preferSources?: string[],
+    restrictToPreferred = false,
+  ): Promise<LiteTask | null> {
     // Keep the runnable-source fence in this single atomic statement rather
     // than depending solely on a stored function migration. The native app
     // deploy does not execute migrations, and an old cooled source must not
@@ -5020,6 +5027,7 @@ export class LiteRepository {
     // work occurs until after the returned lease has committed.
     const metaDb = this.sourceMetadataDb || this.db;
     const preferred = preferSources?.length ? preferSources : null;
+    const onlyPreferred = Boolean(restrictToPreferred && preferred);
     const result = await metaDb.query<Row>(`
       WITH picked AS (
         SELECT task.id
@@ -5046,8 +5054,10 @@ export class LiteRepository {
           AND (health.cooldown_until IS NULL OR health.cooldown_until<=now())
           AND NOT (task.payload ? 'metadataEnrichment')
           AND NOT (task.payload ? 'metadataSourceRefresh')
+          AND ($4::boolean = false OR (task.payload->>'source') = ANY($3::text[]))
         ORDER BY
           ($3::text[] IS NOT NULL AND (task.payload->>'source') = ANY($3::text[])) DESC,
+          (COALESCE(health.health,'HEALTHY') = 'HEALTHY') DESC,
           (task.work_id IS NULL) DESC,
           NOT EXISTS (
             SELECT 1 FROM importer_work_mappings iwm
@@ -5063,7 +5073,7 @@ export class LiteRepository {
         attempts=task.attempts+1,updated_at=now()
       FROM picked
       WHERE task.id=picked.id
-      RETURNING task.*`, [workerId, `${Math.max(30, leaseSeconds)} seconds`, preferred]);
+      RETURNING task.*`, [workerId, `${Math.max(30, leaseSeconds)} seconds`, preferred, onlyPreferred]);
     return result.rows[0] ? asTask(result.rows[0]) : null;
   }
 
